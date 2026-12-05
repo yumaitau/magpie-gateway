@@ -749,10 +749,12 @@ GIE_CONFORMANCE_ARGS := \
 .PHONY: gie-conformance
 gie-conformance: gie-crds ## Run the Gateway API Inference Extension conformance suite
 	@mkdir -p $(TEST_ASSET_DIR)/conformance
-	CGO_ENABLED=0 go test -mod=mod -ldflags='$(LDFLAGS)' \
+	@# Upstream GIE tests race on a shared ExpectedResponse; run a patched copy (see test/conformance/gie-patches).
+	GIE_MODFILE="$$(test/conformance/gie-patches/build-patched-module.sh "$$(go env GOMOD)" $(TEST_ASSET_DIR)/gie-patched)" && \
+	CGO_ENABLED=0 go test -mod=mod -modfile="$$GIE_MODFILE" -ldflags='$(LDFLAGS)' \
 	    -tags conformance \
 	    -timeout=25m \
-	    -v $(shell go mod download && go list -m -f '{{.Dir}}' sigs.k8s.io/gateway-api-inference-extension/conformance) \
+	    -v sigs.k8s.io/gateway-api-inference-extension/conformance \
 	    -args $(GIE_CONFORMANCE_ARGS)
 
 # An alias to run both Gateway API and Inference Extension conformance tests.
