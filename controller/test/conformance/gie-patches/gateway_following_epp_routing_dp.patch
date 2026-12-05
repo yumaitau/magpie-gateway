@@ -1,0 +1,14 @@
+--- a/tests/gateway_following_epp_routing_dp.go
++++ b/tests/gateway_following_epp_routing_dp.go
+@@ -200,6 +200,11 @@
+ 		g  errgroup.Group
+ 	)
+ 	gwhttp.MakeRequestAndExpectEventuallyConsistentResponse(t, rt, suite.TimeoutConfig, gwAddr, expected)
++	// magpie: MakeRequest mutates *expected (it folds the deprecated
++	// Response.StatusCode into Response.StatusCodes). The goroutines below share
++	// &expected, so normalise it once here to avoid a data race that can panic
++	// with a nil pointer dereference (yumaitau/magpie-gateway#47).
++	_ = gwhttp.MakeRequest(t, &expected, gwAddr, "HTTP", "http")
+ 	g.SetLimit(concurrency)
+ 
+ 	for i := 0; i < totalRequests; i++ {
