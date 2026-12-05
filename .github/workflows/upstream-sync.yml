@@ -29,8 +29,17 @@ jobs:
       - name: Merge upstream main without committing
         run: |
           set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git merge --no-commit --no-ff upstream/main; then
-            echo "Merge conflict with upstream/main. Resolve on a branch. Do not push from this job."
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [ -n "$conflicts" ]; then
+              echo "Merge conflict with upstream/main. Resolve on a branch. Do not push from this job."
+              echo "Conflicted files:"
+              echo "$conflicts"
+            else
+              echo "git merge failed without unmerged conflict paths; inspect the git error output above." >&2
+            fi
             git status --short
             exit 1
           fi
