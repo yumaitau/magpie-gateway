@@ -10,7 +10,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["jemalloc", "mimalloc", "crypto-aws-lc"]
-jemalloc = ["dep:tikv-jemallocator", "dep:jemalloc_pprof"]
+jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["pprof-alloc/allocator-mimalloc"]
 # Crypto provider selection. `crypto-aws-lc` (the default) backs all crypto with
 # aws-lc-rs. `fips` is an operating-mode modifier; it currently requires the
@@ -20,11 +20,10 @@ mimalloc = ["pprof-alloc/allocator-mimalloc"]
 # Note the linked module version is not necessarily CMVP-validated; check the
 # certificate for the exact AWS-LC-FIPS version before making a compliance claim.
 # `crypto-symcrypt` routes TLS/AEAD/hash/RNG through SymCrypt and falls back to
-# aws-lc-rs for JWT and certificate issuance (no SymCrypt hook there).
+# aws-lc-rs for JWT, certificate issuance, and SQLx (no SymCrypt hook there).
 crypto-aws-lc = ["dep:aws-lc-rs", "rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs", "jsonwebtoken/aws_lc_rs"]
 fips = ["aws-lc-rs?/fips", "rustls/fips", "tokio-rustls/fips"]
 crypto-symcrypt = ["dep:symcrypt", "dep:rustls-symcrypt", "dep:aws-lc-rs", "jsonwebtoken/aws_lc_rs"]
-ui = []
 schema = ["schemars", "agent-core/schema", "agent-llm/schema", "agent-policy/schema", "agent-policy-cors/schema"]
 internal_benches = ["divan"]
 assert_size_runtime = ["agent-core/assert_size_runtime"]
@@ -101,9 +100,7 @@ num_cpus.workspace = true
 once_cell.workspace = true
 multer.workspace = true
 openapiv3.workspace = true
-opentelemetry-otlp.workspace = true
 opentelemetry-proto.workspace = true
-opentelemetry-http.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 parking_lot.workspace = true
@@ -136,6 +133,7 @@ rustls-pki-types.workspace = true
 rustls.workspace = true
 schemars = { workspace = true, optional = true }
 secrecy.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_regex.workspace = true
@@ -151,12 +149,14 @@ spiffe.workspace = true
 sse-stream.workspace = true
 subtle.workspace = true
 sqlx.workspace = true
+sqlx-macros.workspace = true
+sqlx-core.workspace = true
 thiserror.workspace = true
 tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
-tokio_sse_codec.workspace = true
 tonic.workspace = true
+tonic-types.workspace = true
 tower-http.workspace = true
 tower-serve-static.workspace = true
 tower.workspace = true
@@ -178,10 +178,10 @@ wiremock.workspace = true
 # Linux only dependencies
 # pprof's "frame-pointer" unwinder only compiles on these arches; elsewhere
 # (e.g. s390x) it must be left off, and pprof falls back to its default unwinder.
-[target.'cfg(all(target_family = "unix", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))'.dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))'.dependencies]
 pprof = { workspace = true, features = ["frame-pointer"] }
 
-[target.'cfg(all(target_family = "unix", not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))))'.dependencies]
+[target.'cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))))'.dependencies]
 pprof.workspace = true
 
 # Windows only dependencies
@@ -191,7 +191,6 @@ which.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
 tikv-jemallocator = { workspace = true, optional = true }
-jemalloc_pprof = { workspace = true, optional = true }
 
 [target.'cfg(all(target_os = "linux", not(all(target_env = "musl", target_arch = "aarch64"))))'.dependencies]
 pprof-alloc = { workspace = true, features = ["allocator-jemalloc"] }
@@ -241,6 +240,9 @@ legacyreqwest = { package = "reqwest", version = "0.12", default-features = fals
     "macos-system-configuration",
     "rustls-tls",
 ] }
+
+[target.'cfg(target_family = "unix")'.dev-dependencies]
+pprof.workspace = true
 
 [lints.clippy]
 # This rule makes code more confusing

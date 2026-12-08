@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/shopspring/decimal"
 )
 
 var modelsDevSourceName = "models.dev"
@@ -23,7 +20,7 @@ func init() {
 		if err != nil {
 			return nil, nil, err
 		}
-		return modelsDevTransform(api, modelsDevSelectProviders(api, opts.providers, opts.excludeProviders), opts.legacy)
+		return modelsDevTransform(api, modelsDevSelectProviders(api, opts.providers, opts.excludeProviders), opts.legacy, time.Now().UTC().Format(time.DateOnly))
 	}
 }
 
@@ -36,6 +33,7 @@ var modelsDevProviderIDs = map[string]string{
 	"google-vertex":  "gcp.vertex_ai",
 	"azure":          "azure",
 	"github-copilot": "copilot",
+	"typesafe":       "typesafe",
 	// TODO: not yet exposed at cost time — proxy resolves these custom-backed providers as "custom".
 	"cohere":           "cohere",
 	"baseten":          "baseten",
@@ -51,54 +49,65 @@ var modelsDevProviderIDs = map[string]string{
 	"fireworks-ai":     "fireworks",
 	"meta":             "meta",
 	"perplexity-agent": "perplexity",
+	"nebius":           "nebius",
+	"wandb":            "coreweave",
+}
+
+// modelsDevTypeEndpoints maps a models.dev model type to the client endpoints serving it.
+var modelsDevTypeEndpoints = map[string][]string{
+	"embedding":     {"/embeddings"},
+	"reranking":     {"/rerank"},
+	"image":         {"/images/generations", "/images/edits"},
+	"speech":        {"/audio/speech"},
+	"transcription": {"/audio/transcriptions"},
 }
 
 type modelsDevProvider struct {
-	ID     string                    `json:"id"`
-	Name   string                    `json:"name"`
 	Models map[string]modelsDevModel `json:"models"`
 }
 
 type modelsDevModel struct {
-	ID               string                     `json:"id"`
-	Name             string                     `json:"name"`
-	Family           string                     `json:"family"`
-	Status           string                     `json:"status"`
-	Cost             *modelsDevCost             `json:"cost"`
-	ReasoningOptions []modelsDevReasoningOption `json:"reasoning_options"`
+	Name         string                     `json:"name"`
+	Family       string                     `json:"family"`
+	Type         string                     `json:"type"`
+	Status       string                     `json:"status"`
+	ReleaseDate  string                     `json:"release_date"`
+	Cost         *modelsDevCost             `json:"cost"`
+	Limit        Limits                     `json:"limit"`
+	Modalities   Modalities                 `json:"modalities"`
+	API          map[string]json.RawMessage `json:"api"`
+	Capabilities struct {
+		Tools struct {
+			Supported *bool `json:"supported"`
+		} `json:"tools"`
+		Reasoning struct {
+			Supported *bool    `json:"supported"`
+			Toggle    *bool    `json:"toggle"`
+			Effort    []string `json:"effort"`
+			Budget    *struct {
+				Min *int64 `json:"min"`
+				Max *int64 `json:"max"`
+			} `json:"budget"`
+		} `json:"reasoning"`
+		StructuredOutput *bool `json:"structured_output"`
+		Temperature      *bool `json:"temperature"`
+	} `json:"capabilities"`
+	Experimental struct {
+		Modes map[string]modelsDevMode `json:"modes"`
+	} `json:"experimental"`
 }
 
-type modelsDevReasoningOption struct {
-	Type string `json:"type"`
-}
-
-type modelsDevRates struct {
-	Input       json.Number `json:"input"`
-	Output      json.Number `json:"output"`
-	CacheRead   json.Number `json:"cache_read"`
-	CacheWrite  json.Number `json:"cache_write"`
-	Reasoning   json.Number `json:"reasoning"`
-	InputAudio  json.Number `json:"input_audio"`
-	OutputAudio json.Number `json:"output_audio"`
-}
-
-type modelsDevCost struct {
-	modelsDevRates
-	Tiers []modelsDevTier `json:"tiers"`
-}
-
-type modelsDevTier struct {
-	modelsDevRates
-	Tier modelsDevTierKind `json:"tier"`
-}
-
-type modelsDevTierKind struct {
-	Type string `json:"type"`
-	Size uint64 `json:"size"`
+type modelsDevMode struct {
+	Cost        *modelsDevCost `json:"cost"`
+	ServiceTier string         `json:"service_tier"`
+	Body        struct {
+		ServiceTier string `json:"service_tier"`
+		Speed       string `json:"speed"`
+	} `json:"body"`
 }
 
 func modelsDevFetchAPI(ctx context.Context) (map[string]modelsDevProvider, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://models.dev/api.json", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://models.dev/experimental/v2.0/api.json", nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request for models.dev api.json: %w", err)
 	}
@@ -151,7 +160,7 @@ func modelsDevMapProviderID(sourceID string) (string, bool) {
 	return gatewayID, ok
 }
 
-func modelsDevTransform(api map[string]modelsDevProvider, providers []string, legacy bool) (*ModelCatalog, []string, error) {
+func modelsDevTransform(api map[string]modelsDevProvider, providers []string, legacy bool, asOf string) (*ModelCatalog, []string, error) {
 	cat := &ModelCatalog{Providers: map[string]Provider{}}
 	warns := []string{}
 	warn := func(format string, args ...any) { warns = append(warns, fmt.Sprintf(format, args...)) }
@@ -170,15 +179,17 @@ func modelsDevTransform(api map[string]modelsDevProvider, providers []string, le
 		}
 		matchedProvider = true
 		models := map[string]Model{}
-		for modelID, m := range src.Models {
+		for _, modelID := range slices.Sorted(maps.Keys(src.Models)) {
+			m := src.Models[modelID]
 			if m.Status == "deprecated" && !legacy {
 				continue
 			}
-			entry, err := modelsDevBuildModel(gwID, modelID, m, warn)
+			entry, err := modelsDevBuildModel(gwID, modelID, m, asOf, warn)
 			if err != nil {
 				return nil, warns, fmt.Errorf("%s/%s: %w", gwID, modelID, err)
 			}
-			if entry.IsZero() {
+			// Metadata alone does not earn a catalog entry; require pricing or tags.
+			if entry.Rates.IsZero() && len(entry.Tiers) == 0 && len(entry.Tags) == 0 {
 				continue
 			}
 			models[modelID] = entry
@@ -203,102 +214,75 @@ func modelsDevTransform(api map[string]modelsDevProvider, providers []string, le
 	return cat, warns, nil
 }
 
-func modelsDevBuildModel(provider, model string, m modelsDevModel, warn func(format string, args ...any)) (Model, error) {
-	label := provider + "/" + model
-	var entry Model
-	if strings.HasPrefix(m.Family, "claude-") {
-		var effort, budgetTokens bool
-		for _, option := range m.ReasoningOptions {
-			switch option.Type {
-			case "effort":
-				effort = true
-			case "budget_tokens":
-				budgetTokens = true
+func modelsDevBuildModel(provider, model string, m modelsDevModel, asOf string, warn func(string, ...any)) (Model, error) {
+	reasoning := m.Capabilities.Reasoning
+	entry := Model{
+		Name:     m.Name,
+		Status:   m.Status,
+		Released: m.ReleaseDate,
+		Limits:   m.Limit,
+		Capabilities: Capabilities{
+			Reasoning:        reasoning.Supported,
+			StructuredOutput: m.Capabilities.StructuredOutput,
+			ToolCall:         m.Capabilities.Tools.Supported,
+			Temperature:      m.Capabilities.Temperature,
+		},
+		Modalities: Modalities{
+			Input:  modelsDevModalities(m.Modalities.Input),
+			Output: modelsDevModalities(m.Modalities.Output),
+		},
+		Reasoning: Reasoning{Toggle: reasoning.Toggle, Effort: reasoning.Effort},
+	}
+	if m.Type != "" && m.Type != "chat" {
+		entry.Endpoints = modelsDevTypeEndpoints[m.Type]
+		if m.Type == "decision" {
+			if _, ok := m.API["systemone"]; ok {
+				entry.Endpoints = []string{"/systemone"}
 			}
 		}
-		if budgetTokens {
+		if _, realtime := m.API["realtime"]; m.Type == "transcription" && realtime {
+			if _, rest := m.API["transcriptions"]; !rest {
+				entry.Endpoints = nil
+			}
+		}
+		if entry.Endpoints == nil {
+			entry.Endpoints = []string{}
+		}
+	}
+	if budget := reasoning.Budget; budget != nil {
+		entry.Reasoning.BudgetTokens = &BudgetTokens{}
+		if budget.Min != nil && *budget.Min >= 0 {
+			entry.Reasoning.BudgetTokens.Min = new(uint64(*budget.Min))
+		}
+		if budget.Max != nil && *budget.Max >= 0 {
+			entry.Reasoning.BudgetTokens.Max = new(uint64(*budget.Max))
+		}
+	}
+	claude := strings.HasPrefix(m.Family, "claude-")
+	if claude {
+		if reasoning.Budget != nil {
 			entry.Tags = append(entry.Tags, "legacy_thinking")
-		} else if effort {
+		} else if len(reasoning.Effort) != 0 {
 			entry.Tags = append(entry.Tags, "adaptive_thinking")
 		}
 	}
-
-	if m.Cost != nil {
-		rates, err := modelsDevBuildRates(&m.Cost.modelsDevRates, label)
-		if err != nil {
-			return Model{}, err
-		}
-		entry.Rates = rates
-
-		tiers, err := modelsDevBuildTiers(m.Cost.Tiers, label, warn)
-		if err != nil {
-			return Model{}, err
-		}
-		entry.Tiers = tiers
-	}
-
-	return entry, nil
+	rates, tiers, err := modelsDevPricing(m.Cost, m.Experimental.Modes, provider, claude, provider+"/"+model, asOf, warn)
+	entry.Rates, entry.Tiers = rates, tiers
+	return entry, err
 }
 
-func modelsDevBuildTiers(src []modelsDevTier, label string, warn func(format string, args ...any)) ([]Tier, error) {
-	var tiers []Tier
-	for _, t := range src {
-		if t.Tier.Type != "context" {
-			warn("%s: skipping unsupported tier type %q", label, t.Tier.Type)
-			continue
+func modelsDevModalities(src []string) []string {
+	var out []string
+	for _, modality := range src {
+		switch {
+		case modality == "application/pdf":
+			modality = "pdf"
+		case strings.HasPrefix(modality, "image/"), strings.HasPrefix(modality, "audio/"), strings.HasPrefix(modality, "video/"), strings.HasPrefix(modality, "text/"):
+			modality, _, _ = strings.Cut(modality, "/")
 		}
-		if t.Tier.Size == 0 {
-			warn("%s: skipping context tier with zero threshold", label)
-			continue
+		if !slices.Contains(out, modality) {
+			out = append(out, modality)
 		}
-		rates, err := modelsDevBuildRates(&t.modelsDevRates, label+" tier")
-		if err != nil {
-			return nil, err
-		}
-		tiers = append(tiers, Tier{ContextOver: t.Tier.Size, Rates: rates})
 	}
-	slices.SortFunc(tiers, func(a, b Tier) int { return cmp.Compare(a.ContextOver, b.ContextOver) })
-	return tiers, nil
-}
-
-func modelsDevBuildRates(src *modelsDevRates, label string) (Rates, error) {
-	var r Rates
-	for _, f := range []struct {
-		dst  *Money
-		src  json.Number
-		name string
-	}{
-		{&r.Input, src.Input, "input"},
-		{&r.Output, src.Output, "output"},
-		{&r.CacheRead, src.CacheRead, "cacheRead"},
-		{&r.CacheWrite, src.CacheWrite, "cacheWrite"},
-		{&r.Reasoning, src.Reasoning, "reasoning"},
-		{&r.InputAudio, src.InputAudio, "inputAudio"},
-		{&r.OutputAudio, src.OutputAudio, "outputAudio"},
-	} {
-		m, err := modelsDevNormalizeMoney(f.src, label+" "+f.name)
-		if err != nil {
-			return Rates{}, err
-		}
-		*f.dst = m
-	}
-	return r, nil
-}
-
-func modelsDevNormalizeMoney(n json.Number, label string) (Money, error) {
-	s := n.String()
-	if s == "" {
-		return "", nil
-	}
-	d, err := decimal.NewFromString(s)
-	if err != nil {
-		return "", fmt.Errorf("rate %s %q: %w", label, s, err)
-	}
-	if d.IsNegative() {
-		return "", fmt.Errorf("rate %s is negative: %q", label, s)
-	}
-	if d.Exponent() < -maxFractionalDigits {
-		d = d.Round(maxFractionalDigits)
-	}
-	return Money(d.String()), nil
+	return out
 }

@@ -20,6 +20,7 @@ import (
 	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
+	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klabels "k8s.io/apimachinery/pkg/labels"
@@ -29,6 +30,7 @@ import (
 	gwv1b1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	"github.com/agentgateway/agentgateway/api"
+	apisettings "github.com/agentgateway/agentgateway/controller/api/settings"
 	"github.com/agentgateway/agentgateway/controller/api/v1alpha1/agentgateway"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/plugins"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/utils"
@@ -744,6 +746,15 @@ func ToInternalParentReference(p gwv1.ParentReference, localNamespace string, al
 	if !allowed.Contains(ref) {
 		return utils.TypedNamespacedName{}, fmt.Errorf("unsupported Parent: %v/%v", p.Group, p.Kind)
 	}
+	// Parent resolution keys omit the group, so built-in parent kinds are reserved.
+	for _, builtin := range []schema.GroupKind{
+		wellknown.GatewayGVK.GroupKind(), wellknown.ListenerSetGVK.GroupKind(),
+		wellknown.ServiceGVK.GroupKind(), wellknown.ServiceEntryGVK.GroupKind(),
+	} {
+		if ref.Kind == builtin.Kind && ref.Group != builtin.Group {
+			return utils.TypedNamespacedName{}, fmt.Errorf("unsupported Parent: %s: kind is reserved for group %q", ref, builtin.Group)
+		}
+	}
 	return utils.TypedNamespacedName{
 		Kind: ref.Kind,
 		Name: string(p.Name),
@@ -806,57 +817,52 @@ func ReferenceAllowed(
 			}
 		}
 
-		// AgentgatewayModels attach to listeners, but have no hostname matching
-		// surface. Their attachment is therefore independent of the listener's
-		// hostname; section, port, and allowedRoutes still apply below.
-		if routeKind != wellknown.AgentgatewayModelGVK {
-			// This is a bi-directional wildcard match. Only one route hostname must
-			// match for it to be allowed (but the others will be filtered at runtime).
-			// If either is empty it is treated as a wildcard which always matches.
-			if len(hostnames) == 0 {
-				hostnames = []gwv1.Hostname{"*"}
-			}
-			if len(parent.Hostnames) > 0 {
-				matched := false
-				hostMatched := false
-			out:
-				for _, routeHostname := range hostnames {
-					for _, parentHostNamespace := range parent.Hostnames {
-						var parentNamespace, parentHostname string
-						if strings.Contains(parentHostNamespace, "/") {
-							spl := strings.Split(parentHostNamespace, "/")
-							parentNamespace, parentHostname = spl[0], spl[1]
-						} else {
-							parentNamespace, parentHostname = "*", parentHostNamespace
-						}
+		// This is a bi-directional wildcard match. Only one route hostname must
+		// match for it to be allowed (but the others will be filtered at runtime).
+		// If either is empty it is treated as a wildcard which always matches.
+		if len(hostnames) == 0 {
+			hostnames = []gwv1.Hostname{"*"}
+		}
+		if len(parent.Hostnames) > 0 {
+			matched := false
+			hostMatched := false
+		out:
+			for _, routeHostname := range hostnames {
+				for _, parentHostNamespace := range parent.Hostnames {
+					var parentNamespace, parentHostname string
+					if strings.Contains(parentHostNamespace, "/") {
+						spl := strings.Split(parentHostNamespace, "/")
+						parentNamespace, parentHostname = spl[0], spl[1]
+					} else {
+						parentNamespace, parentHostname = "*", parentHostNamespace
+					}
 
-						hostnameMatch := host.Name(parentHostname).Matches(host.Name(routeHostname))
-						namespaceMatch := parentNamespace == "*" || parentNamespace == localNamespace
+					hostnameMatch := host.Name(parentHostname).Matches(host.Name(routeHostname))
+					namespaceMatch := parentNamespace == "*" || parentNamespace == localNamespace
 
-						hostMatched = hostMatched || hostnameMatch
-						if hostnameMatch && namespaceMatch {
-							matched = true
-							break out
-						}
+					hostMatched = hostMatched || hostnameMatch
+					if hostnameMatch && namespaceMatch {
+						matched = true
+						break out
 					}
 				}
-				if !matched {
-					if hostMatched {
-						return &ParentError{
-							Reason: ParentErrorNotAllowed,
-							Message: fmt.Sprintf(
-								"hostnames matched parent hostname %q, but namespace %q is not allowed by the parent",
-								parent.OriginalHostname, localNamespace,
-							),
-						}
-					}
+			}
+			if !matched {
+				if hostMatched {
 					return &ParentError{
-						Reason: ParentErrorNoHostname,
+						Reason: ParentErrorNotAllowed,
 						Message: fmt.Sprintf(
-							"no hostnames matched parent hostname %q",
-							parent.OriginalHostname,
+							"hostnames matched parent hostname %q, but namespace %q is not allowed by the parent",
+							parent.OriginalHostname, localNamespace,
 						),
 					}
+				}
+				return &ParentError{
+					Reason: ParentErrorNoHostname,
+					Message: fmt.Sprintf(
+						"no hostnames matched parent hostname %q",
+						parent.OriginalHostname,
+					),
 				}
 			}
 		}
@@ -873,13 +879,41 @@ func ReferenceAllowed(
 	if !matched {
 		return &ParentError{
 			Reason:  ParentErrorNotAllowed,
-			Message: fmt.Sprintf("kind %v is not allowed", routeKind),
+			Message: kindNotAllowedMessage(routeKind, parent, parentRef),
 		}
 	}
 	return nil
 }
 
-func extractParentReferenceInfo(ctx RouteContext, parents ParentResolver, obj controllers.Object) []RouteParentReference {
+// kindNotAllowedMessage names the rejecting parent and the kinds it does accept, e.g.
+// "kind AgentgatewayModel is not allowed by ServiceEntry default/egress (allowed kinds: HTTPRoute, GRPCRoute)".
+func kindNotAllowedMessage(routeKind schema.GroupVersionKind, parent *ParentInfo, parentRef ParentReference) string {
+	target := fmt.Sprintf("%s %s/%s", parentRef.Kind, parentRef.Namespace, parentRef.Name)
+	if parent.SectionName != "" {
+		target += fmt.Sprintf(" listener %q", parent.SectionName)
+	}
+	allowed := make([]string, 0, len(parent.AllowedKinds))
+	for _, ak := range parent.AllowedKinds {
+		allowed = append(allowed, string(ak.Kind))
+	}
+	allowedText := "none"
+	if len(allowed) > 0 {
+		allowedText = strings.Join(allowed, ", ")
+	}
+	return fmt.Sprintf("kind %s is not allowed by %s (allowed kinds: %s)", routeKind.Kind, target, allowedText)
+}
+
+func extractParentReferenceInfo(ctx RouteContext, obj controllers.Object) []RouteParentReference {
+	// Several collections resolve the parents of the same route, so use the precomputed ones.
+	_, _, kind := GetCommonRouteInfo(obj)
+	key := utils.TypedNamespacedName{Kind: kind.Kind, Namespace: obj.GetNamespace(), Name: obj.GetName()}
+	if refs := krt.FetchOne(ctx.Krt, ctx.ParentRefs, krt.FilterKey(key.String())); refs != nil {
+		return refs.Refs
+	}
+	return nil
+}
+
+func resolveParentReferenceInfo(ctx RouteContext, parents ParentResolver, obj controllers.Object) []RouteParentReference {
 	routeRefs, hostnames, kind := GetCommonRouteInfo(obj)
 	localNamespace := obj.GetNamespace()
 	allowed := ctx.References.AllowedParentReferences
@@ -933,8 +967,13 @@ func extractParentReferenceInfo(ctx RouteContext, parents ParentResolver, obj co
 		}
 	}
 	// Ensure stable order
-	slices.SortBy(parentRefs, func(a RouteParentReference) string {
-		return ParentRefString(a.OriginalReference)
+	slices.SortFunc(parentRefs, func(a, b RouteParentReference) int {
+		return cmp.Or(
+			strings.Compare(ParentRefString(a.OriginalReference), ParentRefString(b.OriginalReference)),
+			strings.Compare(a.ListenerKey, b.ListenerKey),
+			strings.Compare(ptr.OrEmpty(a.ServiceKey).String(), ptr.OrEmpty(b.ServiceKey).String()),
+			strings.Compare(a.Hostname, b.Hostname),
+		)
 	})
 	return parentRefs
 }
@@ -1095,7 +1134,10 @@ func BuildListener(
 	ctx krt.HandlerContext,
 	secrets krt.Collection[*corev1.Secret],
 	configMaps krt.Collection[*corev1.ConfigMap],
+	clusterTrustBundles krt.Collection[*certificatesv1.ClusterTrustBundle],
 	grants ReferenceGrants,
+	references plugins.ReferenceTypes,
+	backendRefGrantMode apisettings.BackendRefGrantMode,
 	namespaces krt.Collection[*corev1.Namespace],
 	obj controllers.Object,
 	status []gwv1.ListenerStatus,
@@ -1104,8 +1146,8 @@ func BuildListener(
 	listenerIndex int,
 	portErr error,
 	forListenerSet bool,
-	enableAgentgatewayModels bool,
-) ([]string, *TLSInfo, []gwv1.ListenerStatus, bool) {
+	modelKinds []schema.GroupVersionKind,
+) ([]string, *TLSInfo, ListenerFilterResult, []gwv1.ListenerStatus, bool) {
 	listenerConditions := map[string]*Condition{
 		string(gwv1.ListenerConditionAccepted): {
 			Reason:  string(gwv1.ListenerReasonAccepted),
@@ -1128,7 +1170,7 @@ func BuildListener(
 
 	ok := true
 	gwFrontendTLS, gwBackendTLS := resolveGatewayTLS(l.Port, gw.TLS)
-	tlsInfo, err := buildTLS(ctx, secrets, configMaps, grants, gwFrontendTLS, l.TLS, obj)
+	tlsInfo, err := buildTLS(ctx, secrets, configMaps, clusterTrustBundles, grants, gwFrontendTLS, l.TLS, obj)
 	var backendTLSErr *ConfigError
 	if err == nil {
 		// Resolve backend client cert references for status/reporting. Actual backend TLS behavior
@@ -1194,8 +1236,73 @@ func BuildListener(
 		ok = false
 	}
 
-	updatedStatus := reportListenerCondition(listenerIndex, l, obj, status, listenerConditions, enableAgentgatewayModels)
-	return hostnames, tlsInfo, updatedStatus, ok
+	parentGVK := wellknown.GatewayGVK
+	if forListenerSet {
+		parentGVK = wellknown.ListenerSetGVK
+	}
+	filterCtx := RouteContext{Krt: ctx, Grants: grants, References: references, BackendRefGrantMode: backendRefGrantMode}
+	filterPolicies, filterCondition, filterErr := buildListenerFilterPolicies(filterCtx, l.Filters, obj.GetNamespace(), parentGVK)
+	filterResult := ListenerFilterResult{Policies: filterPolicies}
+	if filterErr != nil {
+		filterResult.Error = filterErr.Message
+		listenerConditions[string(filterCondition)].Error = filterErr
+		listenerConditions[string(gwv1.ListenerConditionProgrammed)].Error = &ConfigError{
+			Reason:  string(gwv1.ListenerReasonInvalid),
+			Message: filterErr.Message,
+		}
+		ok = false
+	}
+
+	updatedStatus := reportListenerCondition(listenerIndex, l, obj, status, listenerConditions, modelKinds)
+	return hostnames, tlsInfo, filterResult, updatedStatus, ok
+}
+
+// ListenerFilterResult is the translation of a listener's filters.
+type ListenerFilterResult struct {
+	Policies []*api.TrafficPolicySpec
+	// Error is set if the filters could not be translated.
+	Error string
+}
+
+// buildListenerFilterPolicies translates the listener's filters into inline listener policies, which run before route
+// selection. On failure, it returns the listener condition to report the error on.
+func buildListenerFilterPolicies(
+	ctx RouteContext,
+	filters *gwv1.ListenerFilters,
+	ns string,
+	k schema.GroupVersionKind,
+) ([]*api.TrafficPolicySpec, gwv1.ListenerConditionType, *ConfigError) {
+	if filters == nil {
+		return nil, "", nil
+	}
+	var policies []*api.TrafficPolicySpec
+	for i, f := range filters.Requests {
+		if f.Type != gwv1.ListenerFilterExternalAuth {
+			return nil, gwv1.ListenerConditionAccepted, &ConfigError{
+				Reason:  string(gwv1.ListenerReasonUnsupportedValue),
+				Message: fmt.Sprintf("filters.requests[%d]: unsupported listener filter type %q", i, f.Type),
+			}
+		}
+		if len(policies) > 0 {
+			return nil, gwv1.ListenerConditionAccepted, &ConfigError{
+				Reason:  "InvalidListenerFilter",
+				Message: fmt.Sprintf("filters.requests[%d]: at most one ExternalAuth listener filter is supported", i),
+			}
+		}
+		pol, err := CreateAgwExternalAuthFilter(ctx, f.ExternalAuth, ns, k)
+		if err != nil {
+			reason := "InvalidListenerFilterRef"
+			if err.Reason == gwv1.RouteReasonRefNotPermitted {
+				reason = string(gwv1.ListenerReasonRefNotPermitted)
+			}
+			return nil, gwv1.ListenerConditionResolvedRefs, &ConfigError{
+				Reason:  reason,
+				Message: fmt.Sprintf("filters.requests[%d]: %s", i, err.Message),
+			}
+		}
+		policies = append(policies, pol)
+	}
+	return policies, "", nil
 }
 
 func resolveGatewayTLS(port gwv1.PortNumber, gw *gwv1.GatewayTLSConfig) (*gwv1.TLSConfig, *gwv1.GatewayBackendTLS) {
@@ -1263,6 +1370,7 @@ func ListenerProtocolAndTLSConfig(obj *GatewayListener) (api.Protocol, *api.TLSC
 			tlsConfig.CertificateSource = api.TLSConfig_DYNAMIC_CA
 		} else if obj.TLSInfo.Spiffe {
 			tlsConfig.CertificateSource = api.TLSConfig_SPIFFE
+			tlsConfig.SpiffeAdditionalTrustDomains = obj.TLSInfo.SpiffeAdditionalTrustDomains
 		}
 		if len(obj.TLSInfo.CaCert) > 0 {
 			tlsConfig.Root = obj.TLSInfo.CaCert
@@ -1348,7 +1456,25 @@ var dummyTls = &TLSInfo{
 const (
 	gatewayTLSTerminateModeKey          = "gateway.istio.io/tls-terminate-mode"
 	agentgatewayTLSCertificateSourceKey = "agentgateway.dev/tls-certificate-source"
+	// Comma-separated federated trust domains accepted for inbound client SVIDs. Only valid on a
+	// listener whose certificate source is SPIFFE; the local trust domain is always implicit.
+	agentgatewaySpiffeAdditionalTrustDomainsKey = "agentgateway.dev/spiffe-additional-trust-domains"
 )
+
+// parseAdditionalTrustDomains splits a comma-separated trust-domain list, trimming whitespace and
+// dropping empty entries. (Ordering/duplication are not semantically meaningful end-to-end; the dataplane canonicalizes.)
+func parseAdditionalTrustDomains(csv string) []string {
+	if csv == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(csv, ",") {
+		if td := strings.TrimSpace(part); td != "" {
+			out = append(out, td)
+		}
+	}
+	return out
+}
 
 func updateError(statusErr *ConfigError, newErr *ConfigError) *ConfigError {
 	if statusErr == nil {
@@ -1364,6 +1490,7 @@ func bundleCaCertificates(
 	ctx krt.HandlerContext,
 	secrets krt.Collection[*corev1.Secret],
 	configMaps krt.Collection[*corev1.ConfigMap],
+	clusterTrustBundles krt.Collection[*certificatesv1.ClusterTrustBundle],
 	grants ReferenceGrants,
 	gw controllers.Object,
 	caCertRefs []gwv1.ObjectReference,
@@ -1374,7 +1501,7 @@ func bundleCaCertificates(
 	var statusErr *ConfigError
 
 	for _, ref := range caCertRefs {
-		cred, err := buildCaCertificateReference(ctx, ref, gw, configMaps, secrets)
+		cred, err := buildCaCertificateReference(ctx, ref, gw, configMaps, clusterTrustBundles, secrets)
 		if err != nil {
 			statusErr = updateError(statusErr, err)
 			continue
@@ -1389,7 +1516,14 @@ func bundleCaCertificates(
 		}
 
 		sameNamespace := cred.Source.Namespace == namespace
-		if !sameNamespace && !grants.SecretAllowed(ctx, GvkFromObject(gw), cred.Source, namespace) {
+		if !sameNamespace && !grants.referenceAllowed(
+			ctx,
+			GvkFromObject(gw).GroupKind(),
+			gwv1.Namespace(namespace),
+			NormalizeReference(&ref.Group, &ref.Kind, schema.GroupKind{}),
+			gwv1.Namespace(cred.Source.Namespace),
+			cred.Source.Name,
+		) {
 			statusErr = updateError(statusErr, &ConfigError{
 				Reason: InvalidListenerRefNotPermitted,
 				Message: fmt.Sprintf(
@@ -1412,6 +1546,7 @@ func buildTLS(
 	ctx krt.HandlerContext,
 	secrets krt.Collection[*corev1.Secret],
 	configMaps krt.Collection[*corev1.ConfigMap],
+	clusterTrustBundles krt.Collection[*certificatesv1.ClusterTrustBundle],
 	grants ReferenceGrants,
 	gatewayTLS *gwv1.TLSConfig,
 	tls *gwv1.ListenerTLSConfig,
@@ -1446,7 +1581,17 @@ func buildTLS(
 						Message: "certificateRefs cannot be configured with SPIFFE TLS certificate source",
 					}
 				}
-				return &TLSInfo{Spiffe: true}, nil
+				return &TLSInfo{
+					Spiffe:                       true,
+					SpiffeAdditionalTrustDomains: parseAdditionalTrustDomains(string(tls.Options[agentgatewaySpiffeAdditionalTrustDomainsKey])),
+				}, nil
+			}
+			// Accepted trust domains only make sense when the identity is SPIFFE-sourced.
+			if tls.Options[agentgatewaySpiffeAdditionalTrustDomainsKey] != "" {
+				return dummyTls, &ConfigError{
+					Reason:  InvalidTLS,
+					Message: fmt.Sprintf("%s is only valid when %s is SPIFFE", agentgatewaySpiffeAdditionalTrustDomainsKey, agentgatewayTLSCertificateSourceKey),
+				}
 			}
 			switch terminateMode {
 			case "ISTIO_SIMPLE":
@@ -1492,7 +1637,7 @@ func buildTLS(
 
 		if gatewayTLS != nil && gatewayTLS.Validation != nil && len(gatewayTLS.Validation.CACertificateRefs) > 0 {
 			// TODO: add 'Mode'
-			caBundle, err := bundleCaCertificates(ctx, secrets, configMaps, grants, gw, gatewayTLS.Validation.CACertificateRefs)
+			caBundle, err := bundleCaCertificates(ctx, secrets, configMaps, clusterTrustBundles, grants, gw, gatewayTLS.Validation.CACertificateRefs)
 			if caBundle == nil && err != nil {
 				return dummyTls, err
 			}
@@ -1549,6 +1694,7 @@ func buildCaCertificateReference(
 	ref gwv1.ObjectReference,
 	gw controllers.Object,
 	configMaps krt.Collection[*corev1.ConfigMap],
+	clusterTrustBundles krt.Collection[*certificatesv1.ClusterTrustBundle],
 	secrets krt.Collection[*corev1.Secret],
 ) (*SecretReference, *ConfigError) {
 	namespace := ptr.OrDefault((*string)(ref.Namespace), gw.GetNamespace())
@@ -1596,10 +1742,28 @@ func buildCaCertificateReference(
 			}
 		}
 		res.Info.CaCert = certInfo.Cert
+	case wellknown.ClusterTrustBundleGVK.GroupKind():
+		if clusterTrustBundles == nil {
+			return nil, &ConfigError{
+				Reason:  InvalidTLSCAKind,
+				Message: fmt.Sprintf("invalid CA certificate reference %v, the cluster does not serve the ClusterTrustBundle API", plainObjectReferenceString(ref)),
+			}
+		}
+		// ClusterTrustBundles are cluster scoped; keep the Gateway namespace so no ReferenceGrant is required.
+		res.Kind = wellknown.ClusterTrustBundleGVK.Kind
+		res.Source.Namespace = gw.GetNamespace()
+		bundle := ptr.Flatten(krt.FetchOne(ctx, clusterTrustBundles, krt.FilterKey(name)))
+		if bundle == nil {
+			return nil, &ConfigError{
+				Reason:  InvalidTLSCA,
+				Message: fmt.Sprintf("invalid CA certificate reference, clustertrustbundle %v not found", name),
+			}
+		}
+		res.Info.CaCert = []byte(bundle.Spec.TrustBundle)
 	default:
 		return nil, &ConfigError{
 			Reason:  InvalidTLSCAKind,
-			Message: fmt.Sprintf("invalid CA certificate reference %v, only secret and configmap are allowed", plainObjectReferenceString(ref)),
+			Message: fmt.Sprintf("invalid CA certificate reference %v, only secret, configmap, and clustertrustbundle are allowed", plainObjectReferenceString(ref)),
 		}
 	}
 
@@ -1763,7 +1927,7 @@ func GetCommonRouteInfo(spec any) ([]gwv1.ParentReference, []gwv1.Hostname, sche
 	case *gwv1.GRPCRoute:
 		return t.Spec.ParentRefs, t.Spec.Hostnames, wellknown.GRPCRouteGVK
 	case *agentgateway.AgentgatewayModel:
-		return t.Spec.ParentRefs, nil, wellknown.AgentgatewayModelGVK
+		return t.Spec.ParentRefs, nil, modelGVK(t)
 	default:
 		log.Fatalf("unknown type %T", t)
 		return nil, nil, schema.GroupVersionKind{}

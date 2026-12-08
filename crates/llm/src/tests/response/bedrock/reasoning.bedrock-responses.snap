@@ -34,7 +34,7 @@ info:
             "text": "Two plus two is four."
           }
         ],
-        "encrypted_content": "SIG-xyz==",
+        "encrypted_content": "[{\"type\":\"thinking\",\"thinking\":\"Two plus two is four.\",\"signature\":\"SIG-xyz==\"}]",
         "status": "completed"
       },
       {
@@ -73,6 +73,9 @@ info:
     "total_tokens": 64,
     "reasoning_tokens": 0,
     "cached_input_tokens": 0,
-    "provider_model": "input-model"
+    "provider_model": "input-model",
+    "finish_reasons": [
+      "end_turn"
+    ]
   }
 }

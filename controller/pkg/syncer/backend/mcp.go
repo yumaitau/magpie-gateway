@@ -6,16 +6,19 @@ import (
 
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/ptr"
+	"istio.io/istio/pkg/slices"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
+	gwv1b1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	"github.com/agentgateway/agentgateway/api"
 	apiannotations "github.com/agentgateway/agentgateway/controller/api/annotations"
 	"github.com/agentgateway/agentgateway/controller/api/v1alpha1/agentgateway"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/plugins"
 	"github.com/agentgateway/agentgateway/controller/pkg/utils/kubeutils"
+	"github.com/agentgateway/agentgateway/controller/pkg/wellknown"
 )
 
 const (
@@ -36,7 +39,7 @@ func TranslateMCPSelectorTargets(
 	ctx plugins.PolicyCtx,
 	namespace string,
 	selector *agentgateway.McpSelector,
-) ([]*api.MCPTarget, error) {
+) ([]mcpServiceTarget, error) {
 	// Krt only allows 1 filter per type, so we build a composite filter here
 	generic := func(svc any) bool {
 		return true
@@ -92,7 +95,23 @@ func TranslateMCPSelectorTargets(
 	}
 
 	matchingServices := krt.Fetch(ctx.Krt, ctx.Collections.Services, opts...)
-	var mcpTargets []*api.MCPTarget
+	if selector.Namespace != nil {
+		matchingServices = slices.Filter(matchingServices, func(service *corev1.Service) bool {
+			return service.Namespace == namespace || ctx.Grants.BackendAllowed(
+				ctx.Krt,
+				wellknown.AgentgatewayBackendGVK,
+				gwv1b1.ObjectName(service.Name),
+				gwv1b1.Namespace(service.Namespace),
+				namespace,
+				wellknown.ServiceGVK.GroupKind(),
+				ctx.Collections.Settings.BackendRefGrantMode,
+			)
+		})
+	}
+	matchingServices = slices.SortBy(matchingServices, func(s *corev1.Service) string {
+		return s.Namespace + "/" + s.Name
+	})
+	var mcpTargets []mcpServiceTarget
 	for _, service := range matchingServices {
 		for _, port := range service.Spec.Ports {
 			appProtocol := ptr.OrEmpty(port.AppProtocol)
@@ -124,7 +143,7 @@ func TranslateMCPSelectorTargets(
 			}
 
 			svcHostname := kubeutils.ServiceFQDN(service.ObjectMeta)
-			mcpTargets = append(mcpTargets, &api.MCPTarget{
+			mcpTargets = append(mcpTargets, mcpServiceTarget{service: service, target: &api.MCPTarget{
 				Name: targetName,
 				Backend: &api.BackendReference{
 					Kind: &api.BackendReference_Service_{
@@ -137,10 +156,71 @@ func TranslateMCPSelectorTargets(
 				},
 				Protocol: toMCPProtocol(appProtocol),
 				Path:     path,
-			})
+			}})
 		}
 	}
 	return mcpTargets, nil
+}
+
+type mcpServiceTarget struct {
+	service *corev1.Service
+	target  *api.MCPTarget
+}
+
+// dedupeMCPTargets drops targets whose name is already used by a preferred target.
+// Static targets always win; among Services, prefer the Backend's namespace, then
+// Services without the target name annotation, then the oldest.
+func dedupeMCPTargets(
+	namespace string,
+	targets []*api.MCPTarget,
+	services map[*api.MCPTarget]*corev1.Service,
+) ([]*api.MCPTarget, []error) {
+	winners := map[string]*api.MCPTarget{}
+	for _, t := range targets {
+		cur, ok := winners[t.Name]
+		if !ok || preferMCPService(namespace, services[t], services[cur]) {
+			winners[t.Name] = t
+		}
+	}
+	var errs []error
+	res := make([]*api.MCPTarget, 0, len(winners))
+	for _, t := range targets {
+		w := winners[t.Name]
+		if w == t {
+			res = append(res, t)
+			continue
+		}
+		svc := services[t]
+		winner := "static target"
+		if ws := services[w]; ws != nil {
+			winner = "Service " + ws.Namespace + "/" + ws.Name
+		}
+		errs = append(errs, fmt.Errorf(
+			"MCP target %q from Service %s/%s conflicts with %s; ignored", t.Name, svc.Namespace, svc.Name, winner))
+	}
+	return res, errs
+}
+
+// preferMCPService reports whether a should replace b. A nil Service is a static target.
+func preferMCPService(namespace string, a, b *corev1.Service) bool {
+	if b == nil {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if aLocal, bLocal := a.Namespace == namespace, b.Namespace == namespace; aLocal != bLocal {
+		return aLocal
+	}
+	aRenamed := a.Annotations[apiannotations.MCPServiceTargetName] != ""
+	bRenamed := b.Annotations[apiannotations.MCPServiceTargetName] != ""
+	if aRenamed != bRenamed {
+		return bRenamed
+	}
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Namespace+"/"+a.Name < b.Namespace+"/"+b.Name
 }
 
 func ResolveMCPBackendRefHost(

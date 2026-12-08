@@ -153,3 +153,24 @@
 	height: 24px;
 	flex: 0 0 24px;
 }
+
+/* The mobile dropdown holds the essential menu and the collapsed Advanced section. */
+.mobile-nav-panel {
+	width: min(320px, calc(100vw - 32px));
+	max-height: min(520px, calc(100vh - 82px));
+	overflow: auto;
+	border-radius: 8px;
+	background: var(--surface);
+	box-shadow: var(--shadow-popover);
+}
+
+.mobile-nav-panel .ant-dropdown-menu {
+	width: auto;
+	max-height: none;
+	overflow: visible;
+	box-shadow: none;
+}
+
+.mobile-nav-panel .advanced-navigation {
+	margin: 0 4px 4px;
+}

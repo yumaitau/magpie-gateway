@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-import { mockGateway } from './fixtures';
+import { mockGateway } from '../fixtures';
 
 test('first model setup uses defaults and reveals the next steps after saving', async ({
 	page
@@ -129,9 +129,9 @@ test('API key is immediately available while alternative credential sources stay
 	await page.getByRole('combobox', { name: 'Provider', exact: true }).click();
 	await page.getByRole('option', { name: 'OpenAI', exact: true }).click();
 	await expect(page.getByPlaceholder('sk-...')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Env var', exact: true })).not.toBeVisible();
+	await expect(page.getByRole('radio', { name: 'Env var', exact: true })).not.toBeVisible();
 	await page.getByText('Advanced credentials', { exact: true }).click();
-	await page.getByRole('button', { name: 'Env var', exact: true }).click();
+	await page.getByText('Env var', { exact: true }).click();
 	await page.getByPlaceholder('ENV_VAR_NAME').fill('OPENAI_API_KEY');
 	await page.getByRole('button', { name: 'Save model', exact: true }).click();
 	await expect(page.getByText('Configuration saved', { exact: true })).toBeVisible();

@@ -31,12 +31,19 @@ spec:
         app.kubernetes.io/instance: test-release
     spec:
       serviceAccountName: test-release-agentgateway
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: controller
           securityContext:
             allowPrivilegeEscalation: false
+            privileged: false
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop:
               - ALL
@@ -104,8 +111,6 @@ spec:
               value: "true"
             - name: LOG_FORMAT
               value: "json"
-            - name: AGW_ENABLE_AGENTGATEWAY_MODELS
-              value: "true"
             - name: AGW_XDS_MODE
               value: "tls"
             - name: AGW_GATEWAY_CLASS_PARAMETERS_REFS

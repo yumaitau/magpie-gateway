@@ -10,12 +10,7 @@ export function resolveModelName(
 	if (!model) return explicitModel?.trim() || '';
 	if (!isWildcardModelName(model.name)) return model.name;
 	const trimmed = explicitModel?.trim() ?? '';
-	const prefix = wildcardModelPrefix(model.name);
-	if (trimmed) {
-		if (prefix && trimmed.startsWith(prefix)) return trimmed;
-		return model.name.replace('*', trimmed);
-	}
-	return model.name;
+	return wildcardMatchesModel(model.name, trimmed) ? trimmed : model.name;
 }
 
 export function modelProviderLabel(model: LlmModel, providers: LlmProvider[] = []) {
@@ -36,6 +31,17 @@ export function resolvedProviderLabel(
 	return resolvedProviderLabel(shared.provider, providers, seen);
 }
 
+/** The model catalog provider key the gateway uses for a model, mirroring its provider resolution. */
+export function catalogProviderName(provider: ModelProvider, providers: LlmProvider[] = []) {
+	const reference = providerReferenceName(provider);
+	const shared = reference ? providers.find(item => item.name === reference) : undefined;
+	const resolved = shared?.provider ?? provider;
+	if (typeof resolved === 'object' && 'custom' in resolved) {
+		return resolved.custom.providerOverride ?? shared?.name ?? 'custom';
+	}
+	return resolvedProviderLabel(provider, providers);
+}
+
 export function isWildcardModelName(name: string) {
 	return name.includes('*');
 }
@@ -43,6 +49,18 @@ export function isWildcardModelName(name: string) {
 export function wildcardModelPrefix(name: string) {
 	const wildcardIndex = name.indexOf('*');
 	return wildcardIndex >= 0 ? name.slice(0, wildcardIndex) : name;
+}
+
+/**
+ * The prefix that turns a catalog model ID into a name clients request from a wildcard model, or
+ * undefined when catalog IDs do not map to requestable names (a fixed or custom upstream model).
+ */
+export function wildcardCatalogPrefix(model: LlmModel): string | undefined {
+	if (model.params?.model) return undefined;
+	const expression = model.transformation?.model;
+	if (!expression) return '';
+	const prefix = wildcardModelPrefix(model.name);
+	return expression === `llmRequest.model.stripPrefix("${prefix}")` ? prefix : undefined;
 }
 
 export function wildcardResolvedSuffix(targetModel: string, wildcardName: string, prefix: string) {
@@ -75,7 +93,7 @@ export function concreteModelName(configuredModelName: string, specificModel: st
 	return `${wildcardModelPrefix(configuredModelName)}${specificModel}`;
 }
 
-function wildcardMatchesModel(pattern: string, model: string) {
+export function wildcardMatchesModel(pattern: string, model: string) {
 	if (pattern === '*') return Boolean(model.trim());
 	const wildcardIndex = pattern.indexOf('*');
 	if (wildcardIndex < 0) return pattern === model;
@@ -120,6 +138,15 @@ export function modelCatalogProvider(
 		} catch {
 			return 'custom';
 		}
+	}
+	const custom = model.provider;
+	if (
+		typeof custom === 'object' &&
+		custom &&
+		'custom' in custom &&
+		custom.custom.providerOverride
+	) {
+		return custom.custom.providerOverride;
 	}
 	const reference = providerReferenceName(model.provider);
 	if (!reference) {

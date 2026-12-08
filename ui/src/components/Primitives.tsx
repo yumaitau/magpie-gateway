@@ -1,8 +1,20 @@
+import { createLink } from '@tanstack/react-router';
+import {
+	Alert,
+	Drawer as AntDrawer,
+	Tooltip as AntTooltip,
+	Button,
+	Empty,
+	Modal,
+	Segmented,
+	Select
+} from 'antd';
 import { dump } from 'js-yaml';
 import {
 	AlertTriangle,
 	CheckCircle2,
 	ChevronDown,
+	Code,
 	HelpCircle,
 	Info,
 	Loader2,
@@ -10,14 +22,145 @@ import {
 	XCircle
 } from 'lucide-react';
 import type {
-	CSSProperties,
+	ComponentProps,
+	ReactElement,
 	KeyboardEvent as ReactKeyboardEvent,
 	MouseEvent as ReactMouseEvent,
-	ReactNode
+	ReactNode,
+	SyntheticEvent
 } from 'react';
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+	cloneElement,
+	createContext,
+	useCallback,
+	useContext,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState
+} from 'react';
 
-const drawerStack: symbol[] = [];
+import { SchemaHelpPanel } from '@/components/SchemaHelpPanel';
+import { parseSchemaYamlEditorValue, SchemaYamlEditor } from '@/components/SchemaYamlEditor';
+import {
+	type ConfigValueError,
+	configSchemaNode,
+	configValueError,
+	configValueErrors,
+	schemaRequires
+} from '@/configValidation';
+import { contentKeys } from '@/contentKeys';
+import { useSchemaHelp } from '@/schemaHelp';
+
+// antd marks select search inputs autocomplete="new-password", which opens browser and
+// password manager suggestions on every searchable dropdown.
+function NoAutofillInput(props: ComponentProps<'input'>) {
+	return <input {...props} autoComplete="off" />;
+}
+export const selectComponents = { input: NoAutofillInput };
+
+// Router link styled as an antd Button. It drops `type`, so use `color="primary" variant="solid"`.
+export const ButtonLink = createLink(Button);
+
+// Lets a drawer's form edit its value as raw YAML instead.
+export type DrawerRaw = {
+	// Config schema node for the value, such as ['$defs', 'LocalLLMVirtualModel'].
+	// Only edits valid against it reach the form.
+	schemaPath: string[];
+	// The form's current value, or undefined while the form is invalid.
+	value: () => unknown;
+	// Raw mode opened with `value`.
+	onOpen?: (value: unknown) => void;
+	// Each valid raw edit. The form reloads from the last one when raw mode closes.
+	onChange: (value: unknown) => void;
+	// The value of a blank form. Clearing the raw text loads it, so the form can
+	// start over.
+	empty?: unknown;
+	// The value checked against `schemaPath`, for a saved value that may omit
+	// fields the schema requires.
+	validationValue?: (value: unknown) => unknown;
+};
+
+// Provided by a drawer with raw mode; pins it to raw with a reason.
+export const PinRawContext = createContext<((reason: string) => void) | null>(null);
+
+// Checks a drawer's form value against its config schema before saving: false
+// (with the errors shown on the form) when it is invalid.
+export const DrawerCheckContext = createContext<(() => boolean) | null>(null);
+
+// A drawer footer's primary button, which checks the form first (see
+// DrawerCheckContext).
+export function DrawerSaveButton(props: {
+	disabled?: boolean;
+	onClick: () => void;
+	children: ReactNode;
+}) {
+	const check = useContext(DrawerCheckContext);
+	return (
+		<Button
+			type="primary"
+			disabled={props.disabled}
+			onClick={() => {
+				if (!check || check()) props.onClick();
+			}}
+		>
+			{props.children}
+		</Button>
+	);
+}
+
+// Schema errors for a drawer's form, which Field and FieldGroup show for their
+// `path`.
+const FieldErrorsContext = createContext<{
+	schemaPath: string[];
+	// Errors for the current value once a save was attempted; null before.
+	errors: () => ConfigValueError[] | null;
+	register: (path: string) => () => void;
+	// Fields the form needs that are empty (see Field's `missing`).
+	missing: Set<symbol>;
+} | null>(null);
+
+// Forms hold unset text fields as '' (or whitespace), which the schema would
+// accept as set. Only the check sees this; the saved value is unchanged.
+function withoutEmptyStrings(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(withoutEmptyStrings);
+	if (!value || typeof value !== 'object') return value;
+	return Object.fromEntries(
+		Object.entries(value).flatMap(([key, item]) =>
+			typeof item === 'string' && !item.trim() ? [] : [[key, withoutEmptyStrings(item)]]
+		)
+	);
+}
+
+function pathsOverlap(error: string, field: string) {
+	return (
+		error !== '' &&
+		(error === field || error.startsWith(`${field}.`) || field.startsWith(`${error}.`))
+	);
+}
+
+function useFieldError(path: string | undefined, missing: boolean | undefined) {
+	const context = useContext(FieldErrorsContext);
+	const [id] = useState(() => Symbol('field'));
+	useLayoutEffect(() => (path && context ? context.register(path) : undefined), [context, path]);
+	useLayoutEffect(() => {
+		if (!context || !missing) return;
+		context.missing.add(id);
+		return () => {
+			context.missing.delete(id);
+		};
+	}, [context, missing, id]);
+	if (!context) return { required: false, error: undefined };
+	const errors = context.errors();
+	return {
+		required: missing !== undefined || (path ? schemaRequires(context.schemaPath, path) : false),
+		error:
+			(path ? errors?.find(error => pathsOverlap(error.path, path))?.message : undefined) ??
+			(errors && missing ? 'Required' : undefined)
+	};
+}
 
 export function PageHeader(props: { title: string; description?: string; actions?: ReactNode }) {
 	return (
@@ -61,18 +204,23 @@ export function useDismissiblePopover<T extends HTMLElement>(open: boolean, onCl
 	return ref;
 }
 
+type DropdownOption = {
+	value: string;
+	label: ReactNode;
+	description?: ReactNode;
+	icon?: ReactNode;
+	searchText?: string;
+};
+
 export function Dropdown(props: {
+	/** Caps how many matching options the menu renders, for very long catalogs. */
 	resultLimit?: number;
+	/** Replaces the default substring search; receives the option's search text and the query. */
 	searchMatcher?: (value: string, query: string) => boolean;
 	value: string;
-	options: Array<{
-		value: string;
-		label: ReactNode;
-		description?: ReactNode;
-		icon?: ReactNode;
-		searchText?: string;
-	}>;
+	options: DropdownOption[];
 	onChange: (value: string) => void;
+	id?: string;
 	ariaLabel: string;
 	placeholder?: ReactNode;
 	searchable?: boolean;
@@ -80,260 +228,94 @@ export function Dropdown(props: {
 	allowEmpty?: boolean;
 	disabled?: boolean;
 }) {
-	const id = useId();
-	const [open, setOpen] = useState(false);
-	const [query, setQuery] = useState('');
-	const [activeIndex, setActiveIndex] = useState(0);
-	const triggerRef = useRef<HTMLButtonElement>(null);
-	const searchRef = useRef<HTMLInputElement>(null);
-	const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
-	const typeaheadRef = useRef('');
-	const typeaheadTimerRef = useRef<number | null>(null);
 	const selected =
 		props.options.find(option => option.value === props.value) ??
 		(props.allowEmpty ? undefined : props.options[0]);
-	const matchingOptions = useMemo(() => {
-		if (!props.searchable || !query.trim()) return props.options;
-		const normalized = query.trim().toLowerCase();
-		return props.options.filter(option =>
-			props.searchMatcher
-				? props.searchMatcher(optionSearchText(option), normalized)
-				: optionSearchText(option).includes(normalized)
-		);
-	}, [props.options, props.searchable, props.searchMatcher, query]);
-	const filteredOptions = useMemo(
-		() => (props.resultLimit ? matchingOptions.slice(0, props.resultLimit) : matchingOptions),
-		[matchingOptions, props.resultLimit]
+	const byValue = useMemo(
+		() => new Map(props.options.map(option => [option.value, option])),
+		[props.options]
 	);
-	const activeOption = open ? filteredOptions[activeIndex] : undefined;
-	const activeOptionId = activeOption ? `${id}-option-${activeIndex}` : undefined;
-
-	useEffect(() => {
-		if (open && props.searchable) searchRef.current?.focus();
-		if (!open) setQuery('');
-	}, [open, props.searchable]);
-
-	useEffect(
-		() => () => {
-			if (typeaheadTimerRef.current) window.clearTimeout(typeaheadTimerRef.current);
+	const [query, setQuery] = useState('');
+	const matches = useCallback(
+		(option: DropdownOption, input: string) => {
+			const normalized = input.trim().toLowerCase();
+			if (!normalized) return true;
+			const text = optionSearchText(option);
+			return props.searchMatcher
+				? props.searchMatcher(text, normalized)
+				: text.includes(normalized);
 		},
-		[]
+		[props.searchMatcher]
 	);
-
-	useEffect(() => {
-		const selectedIndex = filteredOptions.findIndex(option => option.value === selected?.value);
-		setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
-	}, [filteredOptions, selected?.value]);
-
-	useEffect(() => {
-		if (!open) return;
-		optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
-	}, [activeIndex, open]);
-
-	function selectOption(option: { value: string } | undefined) {
-		if (!option) return;
-		props.onChange(option.value);
-		setOpen(false);
-		window.requestAnimationFrame(() => triggerRef.current?.focus());
-	}
-
-	function openAtSelected() {
-		const selectedIndex = filteredOptions.findIndex(option => option.value === selected?.value);
-		setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
-		setOpen(true);
-	}
-
-	function moveActive(delta: number) {
-		setActiveIndex(current => {
-			if (!filteredOptions.length) return 0;
-			return (current + delta + filteredOptions.length) % filteredOptions.length;
-		});
-	}
-
-	function setActiveBoundary(position: 'first' | 'last') {
-		setActiveIndex(position === 'first' ? 0 : Math.max(filteredOptions.length - 1, 0));
-	}
-
-	function clearTypeaheadLater() {
-		if (typeaheadTimerRef.current) window.clearTimeout(typeaheadTimerRef.current);
-		typeaheadTimerRef.current = window.setTimeout(() => {
-			typeaheadRef.current = '';
-		}, 700);
-	}
-
-	function runTypeahead(key: string) {
-		if (!key.trim()) return;
-		const nextQuery = `${typeaheadRef.current}${key}`.toLowerCase();
-		typeaheadRef.current = nextQuery;
-		clearTypeaheadLater();
-		const options = props.searchable ? filteredOptions : props.options;
-		if (!options.length) return;
-		const current = open
-			? activeIndex
-			: options.findIndex(option => option.value === selected?.value);
-		const start = current >= 0 ? current + 1 : 0;
-		const ordered = [...options.slice(start), ...options.slice(0, start)];
-		const match = ordered.find(
-			option =>
-				optionSearchText(option).startsWith(nextQuery) ||
-				optionSearchText(option).includes(` ${nextQuery}`)
-		);
-		if (!match) return;
-		const index = options.findIndex(option => option.value === match.value);
-		if (index >= 0) {
-			setActiveIndex(index);
-			setOpen(true);
-		}
-	}
-
-	function onComboboxKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
-		if (event.altKey || event.ctrlKey || event.metaKey) return;
-		if (event.key === 'ArrowDown') {
-			event.preventDefault();
-			if (!open) openAtSelected();
-			else moveActive(1);
-			return;
-		}
-		if (event.key === 'ArrowUp') {
-			event.preventDefault();
-			if (!open) openAtSelected();
-			else moveActive(-1);
-			return;
-		}
-		if (event.key === 'Home' && open) {
-			event.preventDefault();
-			setActiveBoundary('first');
-			return;
-		}
-		if (event.key === 'End' && open) {
-			event.preventDefault();
-			setActiveBoundary('last');
-			return;
-		}
-		if (event.key === 'Enter') {
-			event.preventDefault();
-			if (open) selectOption(filteredOptions[activeIndex]);
-			else openAtSelected();
-			return;
-		}
-		if (event.key === ' ') {
-			if (props.searchable && document.activeElement === searchRef.current) return;
-			event.preventDefault();
-			if (open) selectOption(filteredOptions[activeIndex]);
-			else openAtSelected();
-			return;
-		}
-		if (event.key === 'Escape') {
-			if (!open) return;
-			event.preventDefault();
-			setOpen(false);
-			triggerRef.current?.focus();
-			return;
-		}
-		if (
-			event.key.length === 1 &&
-			props.searchable &&
-			document.activeElement !== searchRef.current
-		) {
-			event.preventDefault();
-			typeaheadRef.current = '';
-			setQuery(event.key);
-			setOpen(true);
-			return;
-		}
-		if (event.key.length === 1 && !props.searchable) {
-			runTypeahead(event.key);
-		}
-	}
-
+	// With a result limit, filter here so the cap applies to the matches rather than the catalog.
+	const limited = Boolean(props.searchable && props.resultLimit);
+	const matchingOptions = useMemo(
+		() => (limited ? props.options.filter(option => matches(option, query)) : props.options),
+		[limited, matches, props.options, query]
+	);
+	const shownOptions = useMemo(() => {
+		if (!limited || !props.resultLimit) return matchingOptions;
+		const head = matchingOptions.slice(0, props.resultLimit);
+		// Keep the selected option available so the trigger can still render its label.
+		if (selected && !head.some(option => option.value === selected.value)) head.push(selected);
+		return head;
+	}, [limited, matchingOptions, props.resultLimit, selected]);
+	const hiddenCount =
+		matchingOptions.length - Math.min(matchingOptions.length, props.resultLimit ?? Infinity);
 	return (
-		// biome-ignore lint/a11y/noStaticElementInteractions: Existing lint violation; remove this suppression when the underlying issue is fixed.
-		<div
+		<Select
+			components={selectComponents}
 			className={['custom-select', props.className].filter(Boolean).join(' ')}
-			onBlur={event => {
-				if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+			id={props.id}
+			aria-label={props.ariaLabel}
+			value={selected?.value}
+			disabled={props.disabled}
+			placeholder={props.placeholder ?? 'No options'}
+			options={shownOptions.map(option => ({ value: option.value, label: option.label }))}
+			showSearch={
+				props.searchable
+					? limited
+						? { filterOption: false, searchValue: query, onSearch: setQuery }
+						: {
+								filterOption: (input, option) =>
+									matches(byValue.get(String(option?.value)) ?? { value: '', label: '' }, input)
+							}
+					: false
+			}
+			onOpenChange={open => {
+				if (!open) setQuery('');
 			}}
-		>
-			<button
-				className="custom-select-trigger"
-				type="button"
-				role="combobox"
-				ref={triggerRef}
-				aria-haspopup="listbox"
-				aria-expanded={open}
-				aria-controls={`${id}-listbox`}
-				aria-activedescendant={activeOptionId}
-				aria-label={props.ariaLabel}
-				disabled={props.disabled}
-				onClick={() => setOpen(current => !current)}
-				onKeyDown={onComboboxKeyDown}
-			>
-				{selected ? (
-					<DropdownOptionContent option={selected} />
-				) : (
-					<span className="muted">{props.placeholder ?? 'No options'}</span>
-				)}
-				<ChevronDown size={16} />
-			</button>
-			{open ? (
-				<div
-					className="custom-select-menu"
-					role="listbox"
-					id={`${id}-listbox`}
-					aria-label={props.ariaLabel}
-				>
-					{props.searchable ? (
-						<input
-							className="custom-select-search"
-							ref={searchRef}
-							role="combobox"
-							aria-expanded={open}
-							aria-controls={`${id}-listbox`}
-							aria-activedescendant={activeOptionId}
-							aria-label={`Search ${props.ariaLabel}`}
-							value={query}
-							onChange={event => setQuery(event.target.value)}
-							onKeyDown={onComboboxKeyDown}
-							placeholder={`Search ${props.ariaLabel.toLowerCase()}...`}
-						/>
-					) : null}
-					{matchingOptions.length > filteredOptions.length && (
-						<div className="custom-select-empty">
-							Showing first {filteredOptions.length} of {matchingOptions.length.toLocaleString()}{' '}
-							matches. Search to narrow the list.
-						</div>
-					)}
-					{filteredOptions.map((option, index) => (
-						// biome-ignore lint/a11y/useKeyWithClickEvents: Existing lint violation; remove this suppression when the underlying issue is fixed.
-						<div
-							className={[
-								'custom-select-option',
-								index === activeIndex ? 'active' : null,
-								option.value === selected?.value ? 'selected' : null
-							]
-								.filter(Boolean)
-								.join(' ')}
-							role="option"
-							aria-selected={option.value === selected?.value}
-							id={`${id}-option-${index}`}
-							key={option.value}
-							ref={node => {
-								optionRefs.current[index] = node;
-							}}
-							tabIndex={-1}
-							onMouseEnter={() => setActiveIndex(index)}
-							onMouseDown={event => event.preventDefault()}
-							onClick={() => selectOption(option)}
-						>
-							<DropdownOptionContent option={option} showDescription />
-						</div>
-					))}
-					{filteredOptions.length === 0 ? (
-						<div className="custom-select-empty">No matches</div>
-					) : null}
-				</div>
-			) : null}
-		</div>
+			popupRender={
+				limited && hiddenCount > 0
+					? menu => (
+							<>
+								<div className="custom-select-empty">
+									Showing first {props.resultLimit} of {matchingOptions.length.toLocaleString()}{' '}
+									matches. Search to narrow the list.
+								</div>
+								{menu}
+							</>
+						)
+					: undefined
+			}
+			suffixIcon={<ChevronDown size={16} />}
+			classNames={{ popup: { root: 'custom-select-menu' } }}
+			popupMatchSelectWidth={false}
+			// The old menu capped at 280px including its padding and border.
+			listHeight={270}
+			// Opens without the slide; theme motion: false still runs one hidden frame.
+			transitionName=""
+			labelRender={item => {
+				const option = byValue.get(String(item.value));
+				return option ? <DropdownOptionContent option={option} /> : item.label;
+			}}
+			optionRender={item => {
+				const option = byValue.get(String(item.value));
+				return option ? <DropdownOptionContent option={option} showDescription /> : item.label;
+			}}
+			notFoundContent="No matches"
+			onChange={value => props.onChange(value)}
+		/>
 	);
 }
 
@@ -379,26 +361,22 @@ export function SegmentedControl<T extends string>(props: {
 	className?: string;
 }) {
 	return (
-		<div
-			className={['segmented-control', props.className].filter(Boolean).join(' ')}
-			role="radiogroup"
+		<Segmented<T>
+			block
+			className={['segmented-buttons', props.className].filter(Boolean).join(' ')}
 			aria-label={props.ariaLabel}
-		>
-			{props.options.map(option => (
-				// biome-ignore lint/a11y/useSemanticElements: Existing lint violation; remove this suppression when the underlying issue is fixed.
-				<button
-					className={option.value === props.value ? 'active' : ''}
-					type="button"
-					role="radio"
-					aria-checked={option.value === props.value}
-					key={option.value}
-					onClick={() => props.onChange(option.value)}
-				>
-					<span>{option.label}</span>
-					{option.description ? <small>{option.description}</small> : null}
-				</button>
-			))}
-		</div>
+			value={props.value}
+			onChange={props.onChange}
+			options={props.options.map(option => ({
+				value: option.value,
+				label: (
+					<span className="segmented-option">
+						<span>{option.label}</span>
+						{option.description ? <small>{option.description}</small> : null}
+					</span>
+				)
+			}))}
+		/>
 	);
 }
 
@@ -407,128 +385,46 @@ export function Tooltip(props: {
 	children: ReactNode;
 	side?: 'top' | 'right' | 'bottom' | 'left';
 }) {
-	const id = useId();
-	const anchorRef = useRef<HTMLSpanElement>(null);
-	const popoverRef = useRef<HTMLSpanElement>(null);
-	const [open, setOpen] = useState(false);
-	const [style, setStyle] = useState<CSSProperties>({
-		left: 0,
-		top: 0,
-		visibility: 'hidden'
-	});
-
-	useLayoutEffect(() => {
-		if (!open) return;
-
-		function updatePosition() {
-			const anchor = anchorRef.current;
-			const popover = popoverRef.current;
-			if (!anchor || !popover) return;
-
-			const anchorRect = anchor.getBoundingClientRect();
-			const popoverRect = popover.getBoundingClientRect();
-			const gap = 8;
-			const margin = 8;
-			const viewportWidth = window.innerWidth;
-			const viewportHeight = window.innerHeight;
-
-			const candidates = orderedSides(props.side ?? 'top').map(side => {
-				if (side === 'top') {
-					return {
-						side,
-						left: anchorRect.left + anchorRect.width / 2 - popoverRect.width / 2,
-						top: anchorRect.top - popoverRect.height - gap
-					};
-				}
-				if (side === 'bottom') {
-					return {
-						side,
-						left: anchorRect.left + anchorRect.width / 2 - popoverRect.width / 2,
-						top: anchorRect.bottom + gap
-					};
-				}
-				if (side === 'right') {
-					return {
-						side,
-						left: anchorRect.right + gap,
-						top: anchorRect.top + anchorRect.height / 2 - popoverRect.height / 2
-					};
-				}
-				return {
-					side,
-					left: anchorRect.left - popoverRect.width - gap,
-					top: anchorRect.top + anchorRect.height / 2 - popoverRect.height / 2
-				};
-			});
-
-			const fitting =
-				candidates.find(
-					candidate =>
-						candidate.left >= margin &&
-						candidate.top >= margin &&
-						candidate.left + popoverRect.width <= viewportWidth - margin &&
-						candidate.top + popoverRect.height <= viewportHeight - margin
-				) ?? candidates[0];
-
-			setStyle({
-				left: clamp(fitting.left, margin, viewportWidth - popoverRect.width - margin),
-				top: clamp(fitting.top, margin, viewportHeight - popoverRect.height - margin),
-				visibility: 'visible'
-			});
-		}
-
-		updatePosition();
-		window.addEventListener('resize', updatePosition);
-		window.addEventListener('scroll', updatePosition, true);
-		return () => {
-			window.removeEventListener('resize', updatePosition);
-			window.removeEventListener('scroll', updatePosition, true);
-		};
-	}, [open, props.side]);
-
+	// A zero focus/blur delay makes the trigger call flushSync from inside focus events that
+	// React fires mid-commit (a drawer focusing itself or restoring focus); a tiny delay defers it.
+	const focusDelays = { focusDelay: 0.01, blurDelay: 0.01 };
 	return (
-		// biome-ignore lint/a11y/noStaticElementInteractions: Existing lint violation; remove this suppression when the underlying issue is fixed.
-		<span
-			className="tooltip-wrap"
-			onMouseEnter={() => setOpen(true)}
-			onMouseLeave={() => setOpen(false)}
-			onFocus={() => setOpen(true)}
-			onBlur={event => {
-				if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
-			}}
+		<AntTooltip
+			motion={{ motionName: '' }}
+			title={formatTooltipContent(props.content)}
+			placement={props.side ?? 'top'}
+			arrow={false}
+			trigger={['hover', 'focus']}
+			{...focusDelays}
 		>
-			<span className="tooltip-anchor" aria-describedby={open ? id : undefined} ref={anchorRef}>
-				{props.children}
-			</span>
-			{open ? (
-				<span className="tooltip-popover" role="tooltip" id={id} ref={popoverRef} style={style}>
-					{formatTooltipContent(props.content)}
-				</span>
-			) : null}
-		</span>
+			<span className="tooltip-wrap">{props.children}</span>
+		</AntTooltip>
 	);
 }
 
 function formatTooltipContent(content: ReactNode) {
 	if (typeof content !== 'string') return content;
 	const parts = content.split(/(`[^`]+`)/g);
+	const keys = contentKeys(parts);
 	return parts.map((part, index) => {
 		if (part.startsWith('`') && part.endsWith('`') && part.length > 1) {
-			// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-			return <code key={index}>{part.slice(1, -1)}</code>;
+			return <code key={keys[index]}>{part.slice(1, -1)}</code>;
 		}
-		// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-		return <span key={index}>{part}</span>;
+		return <span key={keys[index]}>{part}</span>;
 	});
 }
 
-function orderedSides(preferred: 'top' | 'right' | 'bottom' | 'left') {
-	const all = ['top', 'bottom', 'right', 'left'] as const;
-	return [preferred, ...all.filter(side => side !== preferred)];
-}
-
-function clamp(value: number, min: number, max: number) {
-	return Math.min(Math.max(value, min), max);
+function checkRaw(text: string, raw: DrawerRaw): { value?: unknown; error: string | null } {
+	if (!text.trim() && 'empty' in raw) return { value: raw.empty, error: null };
+	try {
+		const value = parseSchemaYamlEditorValue(text);
+		return {
+			value,
+			error: configValueError(raw.schemaPath, raw.validationValue?.(value) ?? value) || null
+		};
+	} catch (err) {
+		return { error: err instanceof Error ? err.message : 'Invalid YAML' };
+	}
 }
 
 export function Drawer(props: {
@@ -540,50 +436,118 @@ export function Drawer(props: {
 	variant?: 'default' | 'nested';
 	dirty?: boolean;
 	saving?: boolean;
+	raw?: DrawerRaw;
+	// Save errors, shown in form and raw mode alike.
+	error?: string | null;
 }) {
-	const drawerRef = useRef<HTMLElement>(null);
-	const drawerId = useRef(Symbol('drawer'));
-	const [formChanged, setFormChanged] = useState(false);
-	const [confirmClose, setConfirmClose] = useState(false);
-	const dirty = props.dirty ?? formChanged;
-	const closeStateRef = useRef({
-		dirty,
-		saving: props.saving,
-		confirmClose,
-		onClose: props.onClose
-	});
-	closeStateRef.current = {
-		dirty,
-		saving: props.saving,
-		confirmClose,
-		onClose: props.onClose
-	};
+	const [rawText, setRawText] = useState<string | null>(null);
+	const [rawPinned, setRawPinned] = useState<string | null>(null);
+	// Raw mode was asked for while the form had no value to show.
+	const [rawBlocked, setRawBlocked] = useState(false);
+	// Raw edits can change fields an editor's own `dirty` check does not see.
+	const [rawEdited, setRawEdited] = useState(false);
+	const schemaHelp = useSchemaHelp();
+	const rawRef = useRef(props.raw);
+	rawRef.current = props.raw;
+	const pinRaw = useCallback((reason: string) => {
+		setRawPinned(reason);
+		setRawText(
+			text => text ?? dump(rawRef.current?.value() ?? {}, { noRefs: true, lineWidth: 100 })
+		);
+	}, []);
 
-	function requestClose() {
-		const state = closeStateRef.current;
-		if (state.dirty && !state.saving) setConfirmClose(true);
-		else state.onClose();
+	function toggleRaw() {
+		// Leaving raw drops any invalid text; the form holds the last valid value.
+		if (rawText !== null) {
+			setRawText(null);
+			return;
+		}
+		const value = props.raw?.value();
+		setRawBlocked(value === undefined);
+		if (value === undefined) return;
+		props.raw?.onOpen?.(value);
+		setRawText(dump(value ?? {}, { noRefs: true, lineWidth: 100 }));
 	}
 
-	useEffect(() => {
-		const id = drawerId.current;
-		drawerStack.push(id);
-		function closeOnEscape(event: KeyboardEvent) {
-			if (event.key !== 'Escape') return;
-			if (drawerStack.at(-1) !== id) return;
-			const state = closeStateRef.current;
-			if (state.confirmClose) return;
-			event.preventDefault();
-			if (state.dirty && !state.saving) setConfirmClose(true);
-			else state.onClose();
+	// Form fields that show errors for a path, which also pick the shape errors
+	// are reported against (see configValueErrors).
+	const fieldPaths = useRef(new Map<string, number>());
+	const missingFields = useRef(new Set<symbol>());
+	const lastErrors = useRef<{ value: unknown; errors: ConfigValueError[] } | null>(null);
+	const [checked, setChecked] = useState(false);
+	const formErrors = useCallback(() => {
+		const raw = rawRef.current;
+		if (!raw) return [];
+		const value = raw.value();
+		// No value: the editor's own validation reports why.
+		if (value === undefined || value === null) return [];
+		if (lastErrors.current?.value !== value) {
+			lastErrors.current = {
+				value,
+				errors: configValueErrors(
+					raw.schemaPath,
+					withoutEmptyStrings(raw.validationValue?.(value) ?? value),
+					[...fieldPaths.current.keys()]
+				)
+			};
 		}
-		document.addEventListener('keydown', closeOnEscape);
-		return () => {
-			document.removeEventListener('keydown', closeOnEscape);
-			const index = drawerStack.indexOf(id);
-			if (index >= 0) drawerStack.splice(index, 1);
-		};
+		return lastErrors.current.errors;
 	}, []);
+	const schemaPathKey = props.raw?.schemaPath.join('/');
+	const fieldErrors = useMemo(
+		() =>
+			schemaPathKey !== undefined && rawRef.current
+				? {
+						schemaPath: rawRef.current.schemaPath,
+						errors: () => (checked ? formErrors() : null),
+						register(path: string) {
+							fieldPaths.current.set(path, (fieldPaths.current.get(path) ?? 0) + 1);
+							return () => {
+								const count = (fieldPaths.current.get(path) ?? 1) - 1;
+								if (count) fieldPaths.current.set(path, count);
+								else fieldPaths.current.delete(path);
+							};
+						},
+						missing: missingFields.current
+					}
+				: null,
+		[checked, formErrors, schemaPathKey]
+	);
+	function check() {
+		// Raw text is validated as it is edited.
+		if (rawText !== null) return true;
+		lastErrors.current = null;
+		setChecked(true);
+		return !formErrors().length && !missingFields.current.size;
+	}
+	const unshownErrors =
+		checked && rawText === null
+			? formErrors().filter(
+					error => ![...fieldPaths.current.keys()].some(path => pathsOverlap(error.path, path))
+				)
+			: [];
+
+	// Derived from the text, so the value raw mode opens with is checked too.
+	const rawError = rawText !== null && props.raw ? checkRaw(rawText, props.raw).error : null;
+
+	function editRaw(text: string) {
+		setRawText(text);
+		setRawEdited(true);
+		if (!props.raw) return;
+		const checked = checkRaw(text, props.raw);
+		if (checked.error) return;
+		// The form may be able to show the new value; if not, it pins raw again.
+		setRawPinned(null);
+		props.raw.onChange(checked.value);
+	}
+	const [formChanged, setFormChanged] = useState(false);
+	const [confirmClose, setConfirmClose] = useState(false);
+	const dirty = (props.dirty ?? formChanged) || rawEdited;
+
+	function requestClose() {
+		if (dirty && !props.saving) setConfirmClose(true);
+		else props.onClose();
+	}
 
 	useEffect(() => {
 		if (!dirty || props.saving) return;
@@ -595,91 +559,148 @@ export function Drawer(props: {
 		return () => window.removeEventListener('beforeunload', preventUnload);
 	}, [dirty, props.saving]);
 
-	function trackButtonChange(event: ReactMouseEvent<HTMLElement>) {
-		const target = event.target as HTMLElement;
-		if (target.closest('[role="option"], [role="radio"], .segmented-control button, .choice-pill'))
-			setFormChanged(true);
+	// Events from a nested drawer bubble here through its portal; they are not this form's edits.
+	function ownEvent(event: SyntheticEvent<HTMLElement>) {
+		return event.currentTarget.contains(event.target as Node);
 	}
 
-	useEffect(() => {
-		const previousFocus =
-			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		drawerRef.current?.focus({ preventScroll: true });
-		return () => {
-			const scrollX = window.scrollX;
-			const scrollY = window.scrollY;
-			previousFocus?.focus({ preventScroll: true });
-			window.scrollTo(scrollX, scrollY);
-		};
-	}, []);
-
-	function trapFocus(event: ReactKeyboardEvent<HTMLElement>) {
-		if (event.key !== 'Tab') return;
-		const drawer = drawerRef.current;
-		if (!drawer) return;
-		const focusable = Array.from(
-			drawer.querySelectorAll<HTMLElement>(
-				'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
-			)
-		).filter(element => !element.hasAttribute('disabled') && element.offsetParent !== null);
-		if (!focusable.length) return;
-		const first = focusable[0];
-		const last = focusable[focusable.length - 1];
-		if (event.shiftKey && document.activeElement === first) {
-			event.preventDefault();
-			last.focus();
-		} else if (!event.shiftKey && document.activeElement === last) {
-			event.preventDefault();
-			first.focus();
+	function trackButtonChange(event: ReactMouseEvent<HTMLElement>) {
+		const target = event.target as HTMLElement;
+		// Select options, toggle buttons and number steppers change values without a change event.
+		if (
+			ownEvent(event) &&
+			target.closest('[role="option"], [aria-pressed], .ant-input-number-action')
+		) {
+			setFormChanged(true);
 		}
 	}
 
+	function trackKeyChange(event: ReactKeyboardEvent<HTMLElement>) {
+		const target = event.target as HTMLElement;
+		if (
+			ownEvent(event) &&
+			(event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+			target.closest('.ant-input-number')
+		) {
+			setFormChanged(true);
+		}
+	}
+
+	useRestoreFocus();
+
+	// A nested drawer gets its own transparent mask, so outside clicks close only it.
+	const nested = props.variant === 'nested';
 	return (
 		<>
-			{/** biome-ignore lint/a11y/noStaticElementInteractions: Existing lint violation; remove this suppression when the underlying issue is fixed. */}
-			<div
-				className={props.variant === 'nested' ? 'drawer-backdrop nested' : 'drawer-backdrop'}
-				role="presentation"
-				onMouseDown={requestClose}
-			>
-				<aside
-					className={props.variant === 'nested' ? 'drawer nested' : 'drawer'}
-					role="dialog"
-					aria-modal="true"
-					aria-labelledby="drawer-title"
-					tabIndex={-1}
-					ref={drawerRef}
-					onKeyDown={trapFocus}
-					onChangeCapture={() => setFormChanged(true)}
-					onClickCapture={trackButtonChange}
-					onMouseDown={event => event.stopPropagation()}
-				>
-					<div className="drawer-header">
-						<h3 id="drawer-title">{props.title}</h3>
-						<div className="drawer-header-actions">
-							{props.headerActions}
-							<Tooltip content="Close">
-								<button
-									className="icon-button"
-									type="button"
-									aria-label="Close"
-									onClick={requestClose}
-								>
-									<X size={17} />
-								</button>
+			<AntDrawer
+				open
+				placement="right"
+				size={760}
+				push={false}
+				mask={{ closable: true }}
+				styles={nested ? { mask: { background: 'transparent' } } : undefined}
+				keyboard={!confirmClose}
+				closable={false}
+				title={<h3>{props.title}</h3>}
+				onClose={requestClose}
+				classNames={{
+					section: nested ? 'drawer nested' : 'drawer',
+					header: 'drawer-header',
+					body: 'drawer-body',
+					footer: 'drawer-footer'
+				}}
+				extra={
+					<div className="drawer-header-actions">
+						{props.headerActions}
+						{props.raw ? (
+							<Tooltip content={rawPinned ?? 'Raw'}>
+								<Button
+									type={rawText === null ? 'default' : 'primary'}
+									ghost={rawText !== null}
+									aria-label="Raw"
+									aria-pressed={rawText !== null}
+									disabled={Boolean(rawPinned)}
+									onClick={toggleRaw}
+									icon={<Code size={17} />}
+								/>
 							</Tooltip>
-						</div>
+						) : null}
+						<Tooltip content="Close">
+							<Button aria-label="Close" onClick={requestClose} icon={<X size={17} />} />
+						</Tooltip>
 					</div>
-					<div className="drawer-body">{props.children}</div>
-					{props.footer ? (
-						<div className="drawer-footer">
-							{typeof props.footer === 'function'
-								? props.footer(requestClose, dirty)
-								: props.footer}
+				}
+				footer={
+					props.footer ? (
+						// Invalid raw text has not reached the form, so saving now would save stale values.
+						<fieldset className="drawer-footer-actions" disabled={Boolean(rawError)}>
+							<DrawerCheckContext.Provider value={props.raw ? check : null}>
+								{typeof props.footer === 'function'
+									? props.footer(requestClose, dirty)
+									: props.footer}
+							</DrawerCheckContext.Provider>
+						</fieldset>
+					) : null
+				}
+			>
+				<div
+					className="drawer-content"
+					onChangeCapture={event => {
+						if (ownEvent(event)) setFormChanged(true);
+					}}
+					onClickCapture={trackButtonChange}
+					onKeyDownCapture={trackKeyChange}
+				>
+					{props.raw && rawText !== null ? (
+						<div className="policy-yaml-fallback">
+							<SchemaHelpPanel schema={configSchemaNode(props.raw.schemaPath)} help={schemaHelp} />
+							{rawError ? (
+								<StatusBanner state="bad" title="Invalid configuration">
+									{rawError}
+								</StatusBanner>
+							) : null}
+							<SchemaYamlEditor
+								className="policy-yaml-editor"
+								invalid={Boolean(rawError)}
+								path="agentgateway-drawer-raw.yaml"
+								schema={configSchemaNode(props.raw.schemaPath) ?? {}}
+								showLineNumbers={false}
+								value={rawText}
+								onChange={editRaw}
+							/>
+						</div>
+					) : (
+						<PinRawContext.Provider value={props.raw ? pinRaw : null}>
+							<FieldErrorsContext.Provider value={fieldErrors}>
+								{props.children}
+							</FieldErrorsContext.Provider>
+						</PinRawContext.Provider>
+					)}
+					{rawBlocked && rawText === null ? (
+						<StatusBanner state="warn" title="Raw mode is unavailable">
+							Part of the form is not valid yet. Fix it to edit as raw YAML.
+						</StatusBanner>
+					) : null}
+					{unshownErrors.length ? (
+						<StatusBanner state="bad" title="Invalid configuration">
+							{unshownErrors.map(error => (
+								<div key={error.path}>
+									{error.path ? <code>{error.path}</code> : null}
+									{error.path ? ': ' : null}
+									{error.message}
+								</div>
+							))}
+						</StatusBanner>
+					) : null}
+					{props.error ? (
+						<div className="drawer-save-error">
+							<StatusBanner state="bad" title="Save failed">
+								{props.error}
+							</StatusBanner>
 						</div>
 					) : null}
-				</aside>
-			</div>
+				</div>
+			</AntDrawer>
 			{confirmClose ? (
 				<ConfirmDialog
 					title="Discard unsaved changes?"
@@ -698,6 +719,23 @@ export function Drawer(props: {
 	);
 }
 
+// Overlays unmount instead of closing, so antd never restores focus.
+// Capture it during render, before antd's focus lock moves it inside.
+function useRestoreFocus() {
+	const [previousFocus] = useState(() =>
+		document.activeElement instanceof HTMLElement ? document.activeElement : null
+	);
+	useEffect(
+		() => () => {
+			const scrollX = window.scrollX;
+			const scrollY = window.scrollY;
+			previousFocus?.focus({ preventScroll: true });
+			window.scrollTo(scrollX, scrollY);
+		},
+		[previousFocus]
+	);
+}
+
 export function ConfirmDialog(props: {
 	title: string;
 	children?: ReactNode;
@@ -708,82 +746,53 @@ export function ConfirmDialog(props: {
 	onCancel: () => void;
 	onConfirm: () => void;
 }) {
-	const dialogRef = useRef<HTMLDivElement>(null);
-
-	useEffect(() => {
-		const previousFocus =
-			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		dialogRef.current?.focus({ preventScroll: true });
-		return () => previousFocus?.focus({ preventScroll: true });
-	}, []);
-
-	useEffect(() => {
-		function closeOnEscape(event: KeyboardEvent) {
-			if (event.key !== 'Escape') return;
-			event.preventDefault();
-			props.onCancel();
-		}
-		document.addEventListener('keydown', closeOnEscape);
-		return () => document.removeEventListener('keydown', closeOnEscape);
-	}, [props]);
-
-	function trapFocus(event: ReactKeyboardEvent<HTMLDivElement>) {
-		if (event.key !== 'Tab') return;
-		const dialog = dialogRef.current;
-		if (!dialog) return;
-		const focusable = Array.from(
-			dialog.querySelectorAll<HTMLElement>(
-				'button:not([disabled]), [tabindex]:not([tabindex="-1"])'
-			)
-		).filter(element => element.offsetParent !== null);
-		if (!focusable.length) return;
-		const first = focusable[0];
-		const last = focusable[focusable.length - 1];
-		if (event.shiftKey && document.activeElement === first) {
-			event.preventDefault();
-			last.focus();
-		} else if (!event.shiftKey && document.activeElement === last) {
-			event.preventDefault();
-			first.focus();
-		}
-	}
-
+	useRestoreFocus();
 	return (
-		// biome-ignore lint/a11y/noStaticElementInteractions: Existing lint violation; remove this suppression when the underlying issue is fixed.
-		<div className="confirm-backdrop" role="presentation" onMouseDown={props.onCancel}>
-			<div
-				className="confirm-dialog"
-				role="alertdialog"
-				aria-modal="true"
-				aria-labelledby="confirm-dialog-title"
-				tabIndex={-1}
-				ref={dialogRef}
-				onKeyDown={trapFocus}
-				onMouseDown={event => event.stopPropagation()}
-			>
-				<div className="confirm-dialog-header">
-					<h3 id="confirm-dialog-title">{props.title}</h3>
-				</div>
-				{props.children ? <div className="confirm-dialog-body">{props.children}</div> : null}
-				<div className="confirm-dialog-footer">
+		<Modal
+			open
+			transitionName=""
+			maskTransitionName=""
+			// Above antd's deepest drawer stack (base 1000 + up to 1000), so a confirm is never hidden.
+			zIndex={2100}
+			width={420}
+			centered
+			closable={false}
+			title={props.title}
+			onCancel={props.onCancel}
+			classNames={{
+				container: 'confirm-dialog',
+				header: 'confirm-dialog-header',
+				body: 'confirm-dialog-body',
+				footer: 'confirm-dialog-footer'
+			}}
+			footer={
+				<>
 					{props.cancelLabel === null ? null : (
-						<button className="button" type="button" onClick={props.onCancel}>
-							{props.cancelLabel ?? 'Cancel'}
-						</button>
+						<Button onClick={props.onCancel}>{props.cancelLabel ?? 'Cancel'}</Button>
 					)}
-					<button
-						className={props.destructive ? 'button danger' : 'button primary'}
-						type="button"
+					<Button
+						type={props.destructive ? 'default' : 'primary'}
+						danger={props.destructive}
 						disabled={props.confirmDisabled}
 						onClick={props.onConfirm}
 					>
 						{props.confirmLabel ?? 'Confirm'}
-					</button>
-				</div>
-			</div>
-		</div>
+					</Button>
+				</>
+			}
+		>
+			{props.children}
+		</Modal>
 	);
 }
+
+const bannerTypes = {
+	ok: ['success', CheckCircle2],
+	warn: ['warning', AlertTriangle],
+	bad: ['error', XCircle],
+	info: ['info', Info],
+	loading: ['info', Loader2]
+} as const;
 
 export function StatusBanner(props: {
 	state: 'ok' | 'warn' | 'bad' | 'loading' | 'info';
@@ -791,62 +800,104 @@ export function StatusBanner(props: {
 	children?: ReactNode;
 	action?: ReactNode;
 }) {
-	const Icon =
-		props.state === 'loading'
-			? Loader2
-			: props.state === 'ok'
-				? CheckCircle2
-				: props.state === 'warn'
-					? AlertTriangle
-					: props.state === 'info'
-						? Info
-						: XCircle;
+	const [type, Icon] = bannerTypes[props.state];
 	return (
-		<div className={`status-banner ${props.state}`}>
-			<Icon size={18} className={props.state === 'loading' ? 'spin' : undefined} />
-			<div>
-				<strong>{props.title}</strong>
-				{props.children ? <div>{props.children}</div> : null}
-			</div>
-			{props.action ? <div className="status-banner-action">{props.action}</div> : null}
-		</div>
+		<Alert
+			className={`status-banner ${props.state}`}
+			type={type}
+			showIcon
+			icon={<Icon size={18} className={props.state === 'loading' ? 'spin' : undefined} />}
+			title={props.title}
+			description={props.children}
+			action={props.action}
+		/>
 	);
 }
 
 export function EmptyState(props: { title: string; description: string; action?: ReactNode }) {
 	return (
-		<div className="empty-state">
-			<h3>{props.title}</h3>
-			<p>{props.description}</p>
+		<Empty
+			className="empty-state"
+			image={false}
+			styles={{ root: { margin: 0, lineHeight: 'normal' }, image: { display: 'none' } }}
+			description={
+				<>
+					<h3>{props.title}</h3>
+					<p>{props.description}</p>
+				</>
+			}
+		>
 			{props.action}
-		</div>
+		</Empty>
 	);
 }
 
 export function Field(props: {
 	label: string;
-	children: ReactNode;
+	children:
+		| ReactElement<{ id?: string; 'aria-describedby'?: string; 'aria-invalid'?: boolean }>
+		| ((id: string, hintId?: string, invalid?: boolean) => ReactNode);
 	hint?: string;
 	className?: string;
 	tooltip?: string;
+	// The dotted path this field edits within its drawer's value, such as
+	// `jwks.url`: it is marked when the schema requires it, and shows schema
+	// errors for it after a save attempt.
+	path?: string;
+	// Set on a field the form needs beyond the schema (e.g. a name identifying
+	// the item): whether it is empty. It is marked as required, and saving
+	// fails while it is empty.
+	missing?: boolean;
 }) {
-	return (
-		// biome-ignore lint/a11y/noLabelWithoutControl: Existing lint violation; remove this suppression when the underlying issue is fixed.
-		<label className={props.className ? `field ${props.className}` : 'field'}>
+	const generatedId = useId();
+	const hintId = useId();
+	const field = useFieldError(props.path, props.missing);
+	const hint = field.error ?? props.hint;
+	const describedBy = hint ? hintId : undefined;
+	const id =
+		typeof props.children === 'function' ? generatedId : (props.children.props.id ?? generatedId);
+	const className = ['field', props.className, field.error ? 'invalid' : null]
+		.filter(Boolean)
+		.join(' ');
+	const control = (
+		<div className={props.tooltip ? 'field field-control' : className}>
 			<span className="field-label">
-				{props.label}
-				{props.tooltip ? (
-					<Tooltip content={props.tooltip} side="right">
-						{/** biome-ignore lint/a11y/noNoninteractiveTabindex: Existing lint violation; remove this suppression when the underlying issue is fixed. */}
-						<span className="help-icon" role="img" tabIndex={0} aria-label={props.tooltip}>
-							<HelpCircle size={13} aria-hidden="true" />
-						</span>
-					</Tooltip>
-				) : null}
+				<label htmlFor={id} className={field.required ? 'field-required' : undefined}>
+					{props.label}
+				</label>
 			</span>
-			{props.children}
-			{props.hint ? <small>{props.hint}</small> : null}
-		</label>
+			{typeof props.children === 'function'
+				? props.children(id, describedBy, Boolean(field.error))
+				: cloneElement(props.children, {
+						id,
+						'aria-describedby':
+							[props.children.props['aria-describedby'], describedBy].filter(Boolean).join(' ') ||
+							undefined,
+						'aria-invalid': field.error ? true : props.children.props['aria-invalid']
+					})}
+			{hint ? <small id={hintId}>{hint}</small> : null}
+		</div>
+	);
+	if (!props.tooltip) return control;
+	return (
+		<div className={`${className} field-with-help`}>
+			<Tooltip content={props.tooltip} side="right">
+				<HelpButton label={props.tooltip} />
+			</Tooltip>
+			{control}
+		</div>
+	);
+}
+
+function HelpButton(props: { label: string }) {
+	return (
+		<Button
+			className="help-icon"
+			type="text"
+			size="small"
+			aria-label={props.label}
+			icon={<HelpCircle size={13} aria-hidden="true" />}
+		/>
 	);
 }
 
@@ -856,22 +907,28 @@ export function FieldGroup(props: {
 	hint?: string;
 	className?: string;
 	tooltip?: string;
+	// As for Field.
+	path?: string;
+	missing?: boolean;
 }) {
+	const field = useFieldError(props.path, props.missing);
+	const hint = field.error ?? props.hint;
 	return (
-		<div className={props.className ? `field ${props.className}` : 'field'}>
+		<div
+			className={['field', props.className, field.error ? 'invalid' : null]
+				.filter(Boolean)
+				.join(' ')}
+		>
 			<span className="field-label">
-				{props.label}
+				{field.required ? <span className="field-required">{props.label}</span> : props.label}
 				{props.tooltip ? (
 					<Tooltip content={props.tooltip} side="right">
-						{/** biome-ignore lint/a11y/noNoninteractiveTabindex: Existing lint violation; remove this suppression when the underlying issue is fixed. */}
-						<span className="help-icon" role="img" tabIndex={0} aria-label={props.tooltip}>
-							<HelpCircle size={13} aria-hidden="true" />
-						</span>
+						<HelpButton label={props.tooltip} />
 					</Tooltip>
 				) : null}
 			</span>
 			{props.children}
-			{props.hint ? <small>{props.hint}</small> : null}
+			{hint ? <small>{hint}</small> : null}
 		</div>
 	);
 }
@@ -888,6 +945,7 @@ export function YamlBlock(props: { value: unknown }) {
 export function YamlTextBlock(props: { value: string; className?: string }) {
 	const text = props.value.replace(/\n$/, '');
 	const lines = text.split('\n');
+	const keys = contentKeys(lines);
 	return (
 		<pre
 			className={
@@ -895,13 +953,7 @@ export function YamlTextBlock(props: { value: string; className?: string }) {
 			}
 		>
 			{lines.map((line, index) => (
-				<span
-					className="yaml-line"
-					key={`${
-						// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-						index
-					}-${line}`}
-				>
+				<span className="yaml-line" key={keys[index]}>
 					{highlightYamlLine(line)}
 					{index < lines.length - 1 ? '\n' : null}
 				</span>

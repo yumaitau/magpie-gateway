@@ -249,12 +249,13 @@ pub struct Tool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FunctionDeclaration {
 	pub name: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub description: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub parameters: Option<serde_json::Value>,
+	pub parameters_json_schema: Option<serde_json::Value>,
 	#[serde(flatten, default)]
 	pub rest: serde_json::Value,
 }
@@ -305,8 +306,12 @@ pub struct GenerationConfig {
 	pub seed: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub response_mime_type: Option<String>,
+	/// Legacy OpenAPI-subset schema; Google recommends `response_json_schema` instead.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub response_schema: Option<serde_json::Value>,
+	/// Raw JSON Schema. Mutually exclusive with `response_schema`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub response_json_schema: Option<serde_json::Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub thinking_config: Option<ThinkingConfig>,
 	#[serde(flatten, default)]
@@ -356,6 +361,12 @@ pub struct GenerateContentResponse {
 	pub rest: serde_json::Value,
 }
 
+impl GenerateContentResponse {
+	pub fn finish_reasons(&self) -> Option<Vec<agent_core::strng::Strng>> {
+		super::finish_reasons(self.candidates.iter().map(|c| c.finish_reason.as_deref()))
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -382,6 +393,10 @@ pub struct PromptFeedback {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageMetadata {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub traffic_type: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub service_tier: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prompt_token_count: Option<u64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,6 +439,11 @@ pub struct EmbedContentRequest {
 	pub embed_content_config: Option<EmbedContentConfig>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct BatchEmbedContentsRequest {
+	pub requests: Vec<EmbedContentRequest>,
+}
+
 /// embedContent also accepts these four fields at the top level of the request, but Vertex
 /// marks that form deprecated in favour of this nested config.
 #[derive(Debug, Serialize, Clone)]
@@ -442,7 +462,11 @@ pub struct EmbedContentConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedContentResponse {
-	pub embedding: EmbedContentEmbedding,
+	/// Set by `embedContent`.
+	pub embedding: Option<EmbedContentEmbedding>,
+	/// Set by `batchEmbedContents`.
+	#[serde(default)]
+	pub embeddings: Vec<EmbedContentEmbedding>,
 	#[serde(default)]
 	pub usage_metadata: Option<UsageMetadata>,
 	#[serde(flatten, default)]

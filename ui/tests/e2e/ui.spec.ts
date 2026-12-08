@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 import {
 	configWithClaudeSubscriptionKey,
 	emptyConfig,
+	fileResources,
 	mockGateway,
 	mockXdsGateway,
 	populatedConfig,
@@ -10,7 +11,7 @@ import {
 	xdsDump,
 	xdsDumpModels,
 	xdsWildcardModel
-} from './fixtures';
+} from '../fixtures';
 
 const pages = [
 	['/', 'Gateway Overview'],
@@ -70,6 +71,17 @@ test('log detail renders the normalized conversation', async ({ page }) => {
 	await expect(page.locator('.log-markdown strong')).toHaveText('pong');
 	await expect(page.locator('.log-markdown a, .log-markdown img')).toHaveCount(0);
 	await expect(page.locator('.log-msg.system .log-markdown')).toContainText('docs [image: probe]');
+	const systemMarkdown = page.locator('.log-msg.system .log-markdown');
+	await expect(systemMarkdown).toContainText('<img src="x" onerror=');
+	await expect(systemMarkdown).toContainText('raw-html-probe<script>');
+	await expect(systemMarkdown.locator('img, script, [onerror], [src]')).toHaveCount(0);
+	expect(await page.evaluate(() => '__logMarkdownProbe' in window)).toBe(false);
+	await expect(systemMarkdown).toHaveClass(/collapsed/);
+	const systemHeading = await systemMarkdown.locator('h1').elementHandle();
+	await page.locator('.log-msg.system .log-msg-toggle').click();
+	await expect(systemMarkdown).not.toHaveClass(/collapsed/);
+	await expect(systemMarkdown.locator('h1')).toHaveCount(1);
+	expect(await systemHeading?.evaluate(node => node.isConnected)).toBe(true);
 	await expect(page.locator('.log-tool-block.call')).toHaveCount(1);
 	await expect(page.locator('.log-tool-block.result')).toHaveCount(1);
 	await expect(page.locator('.log-tool-block.reasoning')).toHaveCount(2);
@@ -232,16 +244,7 @@ test('hybrid settings shows file diff without applying it', async ({ page }) => 
 	const gateway = await mockGateway(page, {
 		gateways: { public: { port: 8080 } }
 	});
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
+	gateway.useHybridStore();
 	await page.goto('/settings/ui');
 
 	await page.getByRole('combobox', { name: 'Public UI gateway' }).click();
@@ -254,6 +257,7 @@ test('hybrid settings shows file diff without applying it', async ({ page }) => 
 	await expect(diff).toBeVisible();
 	const save = diff.getByRole('button', { name: 'Save' });
 	await expect(save).toBeDisabled();
+	await expect(save).toBeInViewport();
 	await save.hover({ force: true });
 	await expect(page.getByRole('tooltip').getByText(/read-only in hybrid mode/)).toBeVisible();
 	expect(gateway.postedConfigs).toHaveLength(0);
@@ -269,17 +273,8 @@ test('hybrid settings shows file diff without applying it', async ({ page }) => 
 });
 
 test('raw configuration lists hybrid database resources with masked keys', async ({ page }) => {
-	await mockGateway(page, {});
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
+	const gateway = await mockGateway(page, {});
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources', route =>
 		route.fulfill({
 			status: 200,
@@ -290,6 +285,7 @@ test('raw configuration lists hybrid database resources with masked keys', async
 						kind: 'llm.model',
 						id: 'model-id',
 						value: { id: 'model-id', name: 'test-model' },
+						source: 'database',
 						revision: 2,
 						createdAt: '2026-07-10T00:00:00Z',
 						updatedAt: '2026-07-10T01:00:00Z'
@@ -305,6 +301,7 @@ test('raw configuration lists hybrid database resources with masked keys', async
 								name: 'Test key'
 							}
 						},
+						source: 'database',
 						revision: 1,
 						createdAt: '2026-07-10T00:00:00Z',
 						updatedAt: '2026-07-10T01:00:00Z'
@@ -363,6 +360,24 @@ test('onboards LLM and MCP onto the UI gateway when present', async ({ page }) =
 	await expect(page.locator('.nav-list').getByRole('link', { name: 'Gateways' })).toBeVisible();
 });
 
+// #4608: neither surface sets gateways or port, so both land on the default gateway rather than
+// the legacy 4000/3000 ports.
+test('home labels surfaces on the implicit default gateway', async ({ page }) => {
+	await mockGateway(page, {
+		config: {},
+		gateways: { default: { port: 8080 } },
+		ui: { gateways: 'default' },
+		llm: { models: [{ name: 'gpt-4', provider: 'openAI' }] },
+		mcp: { targets: [{ name: 'time', mcp: { host: 'http://localhost:3001/mcp' } }] }
+	});
+	await page.goto('/');
+	await page.locator('.gateway-settings > summary').click();
+
+	const surfaces = page.getByRole('region', { name: 'Gateway surfaces' });
+	await expect(surfaces.getByText('Port 8080')).toHaveCount(2);
+	await expect(surfaces.getByText(/Port (3000|4000)/)).toHaveCount(0);
+});
+
 test('attaches traffic routes to gateways', async ({ page }) => {
 	const gateway = await mockGateway(page, {
 		gateways: {
@@ -382,8 +397,7 @@ test('attaches traffic routes to gateways', async ({ page }) => {
 	expect(gateway.postedConfigs[0].routes).toMatchObject([
 		{
 			gateways: 'default',
-			name: 'api',
-			matches: [{ path: { pathPrefix: '/' } }]
+			name: 'api'
 		}
 	]);
 });
@@ -439,6 +453,60 @@ test('migrates legacy HTTP binds to gateways', async ({ page }) => {
 	);
 	expect(saved.binds).toBeUndefined();
 });
+
+for (const [name, eol] of [
+	['LF', '\n'],
+	['CRLF', '\r\n']
+] as const) {
+	test(`raw configuration round-trips comments in a ${name} configuration file`, async ({
+		page
+	}) => {
+		const original = [
+			'# Workshop gateway',
+			'binds:',
+			'- port: 8080 # inline',
+			'  listeners: []',
+			''
+		].join(eol);
+		const gateway = await mockGateway(page);
+		await page.route('**/api/config/raw', async route => {
+			if (route.request().method() !== 'GET' || gateway.postedRawConfigs.length > 0) {
+				await route.fallback();
+				return;
+			}
+			await route.fulfill({ status: 200, contentType: 'text/plain', body: original });
+		});
+		await page.goto('/raw-config');
+
+		const save = page.getByRole('button', { name: 'Save', exact: true });
+		await expect
+			.poll(async () => page.evaluate(() => window.__rawConfigEditor?.getModel()?.getValue()), {
+				timeout: 15_000
+			})
+			.toBe(original);
+		await expect(save).toBeDisabled();
+		expect(await page.evaluate(() => window.__rawConfigEditor?.getModel()?.getEOL())).toBe(eol);
+
+		// Type a line through the editor so the appended text uses the model's line ending.
+		await page.evaluate(() => {
+			const editor = window.__rawConfigEditor;
+			const model = editor?.getModel();
+			if (!editor || !model) return;
+			const lineNumber = model.getLineCount();
+			editor.setPosition({ lineNumber, column: 1 });
+			editor.focus();
+		});
+		await page.keyboard.type('# typed in Raw Configuration');
+		await page.keyboard.press('Enter');
+		const edited = `${original}# typed in Raw Configuration${eol}`;
+		await expect(save).toBeEnabled();
+		await save.click();
+
+		await expect.poll(() => gateway.postedRawConfigs).toEqual([edited]);
+		await expect(page.getByText('Configuration saved')).toBeVisible();
+		await expect(save).toBeDisabled();
+	});
+}
 
 test('raw configuration editor shows schema diagnostics', async ({ page }) => {
 	await mockGateway(page);
@@ -496,7 +564,7 @@ test('creates a weighted virtual model with a concrete wildcard target', async (
 	await page.getByLabel('Virtual model name').fill('balanced');
 	await expect(page.getByRole('button', { name: 'Save virtual model' })).toBeDisabled();
 
-	await page.getByRole('textbox', { name: 'Specific model' }).fill('gpt-5.4-nano');
+	await page.getByRole('combobox', { name: 'Specific model' }).fill('gpt-5.4-nano');
 	await page.getByRole('button', { name: 'Save virtual model' }).click();
 
 	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
@@ -514,10 +582,114 @@ test('creates a weighted virtual model with a concrete wildcard target', async (
 		name: 'balanced',
 		routing: {
 			weighted: {
-				targets: [{ model: 'openai/gpt-5.4-nano', weight: 1 }]
+				targets: [{ model: 'openai/gpt-5.4-nano' }]
 			}
 		}
 	});
+});
+
+test('dropdown menu fits its longest option', async ({ page }) => {
+	await mockGateway(page, populatedConfig());
+	await page.goto('/llm/client-setup');
+	// A compact dropdown whose trigger only fits a short selected label.
+	await page.addStyleTag({ content: '.client-recipe-select { width: 64px; }' });
+
+	await page.getByRole('combobox', { name: 'Integration' }).click();
+	const menu = page.locator('.custom-select-menu');
+	await expect(menu).toBeVisible();
+	// antd animates the menu in; measure it once the appear transition ends.
+	await expect(menu).not.toHaveClass(/ant-slide-up-appear/);
+	const box = await menu.boundingBox();
+	expect(box?.width).toBeGreaterThan(64);
+	expect(box?.width).toBeLessThanOrEqual(420);
+	const truncated = await menu
+		.locator('.custom-select-copy > span')
+		.evaluateAll(labels => labels.filter(label => label.scrollWidth > label.clientWidth).length);
+	expect(truncated).toBe(0);
+
+	// Searching down to one short option keeps the menu steady.
+	await page.getByRole('combobox', { name: 'Integration' }).fill('OpenAI JavaScript');
+	await expect(page.getByRole('option')).toHaveCount(1);
+	expect((await menu.boundingBox())?.width).toBe(box?.width);
+});
+
+test('dropdown menu stays on screen at the right edge', async ({ page }) => {
+	await mockGateway(page, populatedConfig());
+	await page.goto('/llm/client-setup');
+	await page.addStyleTag({
+		content: '.client-recipe-select { position: fixed; top: 80px; right: 8px; width: 64px; }'
+	});
+
+	await page.getByRole('combobox', { name: 'Integration' }).click();
+	await expect(page.locator('.custom-select-menu')).toBeVisible();
+	// antd animates the menu in; measure it once the appear transition ends.
+	await expect(page.locator('.custom-select-menu')).not.toHaveClass(/ant-slide-up-appear/);
+	const box = await page.locator('.custom-select-menu').boundingBox();
+	expect(box?.width).toBeGreaterThan(64);
+	expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 0);
+	expect(box?.x).toBeGreaterThanOrEqual(0);
+});
+
+test('dropdown menu in a drawer', async ({ page }) => {
+	await mockGateway(page, populatedConfig());
+	await page.goto('/llm/models');
+	await page.getByRole('button', { name: 'Add model' }).first().click();
+	const provider = page.getByRole('combobox', { name: 'Provider', exact: true });
+	const menu = page.locator('.custom-select-menu:visible');
+	const trigger = page.locator('.custom-select').filter({ has: provider });
+	const drawerBody = page.locator('.drawer-body');
+
+	// A full-width form dropdown keeps a menu matching its trigger.
+	await provider.click();
+	await expect(menu).toBeVisible();
+	// antd animates the menu in; measure it once the appear transition ends.
+	await expect(menu).not.toHaveClass(/ant-slide-up-appear/);
+	expect((await menu.boundingBox())?.width).toBe((await trigger.boundingBox())?.width);
+	await provider.press('Escape');
+	await expect(menu).toHaveCount(0);
+
+	// A compact one at the drawer's right edge stays inside without adding a horizontal scrollbar.
+	await page.addStyleTag({
+		content:
+			'.drawer-body .custom-select:has(input[aria-label="Provider"]) { width: 64px; margin-left: auto; }'
+	});
+	await provider.click();
+	await expect(menu).toBeVisible();
+	// antd animates the menu in; measure it once the appear transition ends.
+	await expect(menu).not.toHaveClass(/ant-slide-up-appear/);
+	const box = await menu.boundingBox();
+	const bodyBox = await drawerBody.boundingBox();
+	expect(box?.width).toBeGreaterThan(64);
+	expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(
+		(bodyBox?.x ?? 0) + (bodyBox?.width ?? 0)
+	);
+	const scrolls = await drawerBody.evaluate(body => body.scrollWidth > body.clientWidth);
+	expect(scrolls).toBe(false);
+});
+
+test('trims whitespace from a new model name and explicit model', async ({ page }) => {
+	const gateway = await mockGateway(page, populatedConfig());
+	await page.goto('/llm/models');
+
+	await page.getByRole('button', { name: 'Add model' }).first().click();
+	await page.getByRole('combobox', { name: 'Provider' }).click();
+	await page.getByRole('option', { name: 'openai-shared configured' }).click();
+	await page.locator('.model-routing > summary').click();
+	await page.getByLabel('Incoming model match').fill('  my-model ');
+	await page
+		.locator('label')
+		.filter({ has: page.getByRole('radio', { name: 'Explicit', exact: true }) })
+		.click();
+	await page.getByRole('combobox', { name: 'Explicit outgoing model' }).fill('  gpt-4o-mini ');
+	await page.getByRole('button', { name: 'Save model' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const latest = gateway.postedConfigs[0] as {
+		llm?: { models?: Array<{ name: string; params?: { model?: string | null } }> };
+	};
+	const added = latest.llm?.models?.find(model => model.name.trim() === 'my-model');
+	expect(added?.name).toBe('my-model');
+	expect(added?.params?.model).toBe('gpt-4o-mini');
 });
 
 test('XDS mode lists models from the config dump as read-only', async ({ page }) => {
@@ -569,6 +741,76 @@ test('XDS mode shows an empty model inventory', async ({ page }) => {
 	await expect(page.locator('.dump-models-table')).toHaveCount(0);
 });
 
+test('XDS mode counts targetRef policies on dump routes', async ({ page }) => {
+	const route = (name: string, ruleName: string | null, path: string) => ({
+		key: `demo-ns/${name}.${ruleName ?? 'default'}.demo-listener`,
+		name,
+		namespace: 'demo-ns',
+		ruleName,
+		kind: 'HTTPRoute',
+		matches: [{ path: { pathPrefix: path } }],
+		backends: []
+	});
+	const routes = [
+		route('demo-route', 'rule-a', '/a'),
+		route('demo-route', 'rule-b', '/b'),
+		route('other-route', null, '/other')
+	];
+	const dump = xdsDump([]);
+	dump.binds = [
+		{
+			key: '8080/demo-ns/demo-gw',
+			address: '[::]:8080',
+			protocol: 'http',
+			tunnelProtocol: 'direct',
+			mode: 'standard',
+			listeners: {
+				'demo-ns/demo-gw.demo-listener': {
+					key: 'demo-ns/demo-gw.demo-listener',
+					gatewayName: 'demo-gw',
+					gatewayNamespace: 'demo-ns',
+					listenerName: 'demo-listener',
+					hostname: '',
+					protocol: 'HTTP',
+					routes: Object.fromEntries(routes.map(r => [r.key, r]))
+				}
+			}
+		}
+	];
+	dump.policies = [
+		{
+			key: 'traffic/demo-ns/demo-route-authz',
+			target: { route: { name: 'demo-route', namespace: 'demo-ns', kind: 'HTTPRoute' } }
+		},
+		{
+			key: 'traffic/demo-ns/demo-rule-a-timeout',
+			target: {
+				route: { name: 'demo-route', namespace: 'demo-ns', ruleName: 'rule-a', kind: 'HTTPRoute' }
+			}
+		}
+	];
+	await mockXdsGateway(page, dump);
+	await page.goto('/traffic/routes');
+
+	const policyCount = (name: string) =>
+		page
+			.getByRole('row')
+			.filter({ has: page.getByText(name, { exact: true }) })
+			.getByRole('cell')
+			.nth(5);
+	await expect(policyCount('rule-a')).toHaveText('2');
+	await expect(policyCount('rule-b')).toHaveText('1');
+	await expect(policyCount('other-route')).toHaveText('0');
+
+	await page.getByRole('button', { name: 'View rule-a' }).click();
+	await expect(
+		page
+			.getByRole('dialog', { name: 'rule-a' })
+			.locator('.drawer-summary-list > div', { hasText: 'Policies' })
+			.locator('strong')
+	).toHaveText('2');
+});
+
 test('XDS mode offers Client Setup with models from the config dump', async ({ page }) => {
 	const gateway = await mockXdsGateway(page);
 	await page.goto('/llm/client-setup');
@@ -578,10 +820,10 @@ test('XDS mode offers Client Setup with models from the config dump', async ({ p
 	await expect(page.getByText('This page configures the client only')).toBeVisible();
 	await expect(page.getByText('Enter the gateway base URL')).toBeVisible();
 
-	const modelInput = page.getByRole('textbox', { name: 'Model', exact: true });
+	const modelInput = page.getByRole('combobox', { name: 'Model', exact: true });
 	await expect(modelInput).toHaveValue('gpt-4o');
 	await page.getByRole('button', { name: 'Show Model options' }).click();
-	const modelOptions = page.getByRole('listbox', { name: 'Model' });
+	const modelOptions = page.getByRole('listbox');
 	await expect(modelOptions.getByRole('option')).toHaveText([
 		'gpt-4o',
 		'resilient',
@@ -610,7 +852,7 @@ test('XDS mode Client Setup keeps a cleared model and asks for a concrete name',
 	await page.goto('/llm/client-setup');
 	await page.getByLabel('Gateway base URL').fill('https://gw.example.com');
 
-	const modelInput = page.getByRole('textbox', { name: 'Model', exact: true });
+	const modelInput = page.getByRole('combobox', { name: 'Model', exact: true });
 	const summary = page.locator('.client-setup-summary');
 
 	await modelInput.fill('');
@@ -639,6 +881,99 @@ test('Client Setup hides client snippets until the gateway URL is set', async ({
 	await expect(page.locator('.client-setup-summary')).toContainText('Not set');
 });
 
+test('native Field hint describes its input and label focuses it', async ({ page }) => {
+	await mockGateway(page);
+	await page.goto('/llm/client-setup');
+
+	const baseUrl = page.getByLabel('Gateway base URL');
+	await expect(baseUrl).toHaveAccessibleDescription('SDK snippets use this URL with /v1 appended.');
+	await page.getByText('Gateway base URL', { exact: true }).click();
+	await expect(baseUrl).toBeFocused();
+});
+
+test('Field without a hint has no description reference', async ({ page }) => {
+	await mockGateway(page);
+	await page.goto('/llm/playground');
+
+	const userMessage = page.getByLabel('User message');
+	await expect(userMessage).toBeVisible();
+	await expect(userMessage).not.toHaveAttribute('aria-describedby');
+});
+
+test('render-prop Field hint describes its input', async ({ page }) => {
+	await mockXdsGateway(page, xdsDump([...xdsDumpModels(), xdsWildcardModel()]));
+	await page.goto('/llm/client-setup');
+
+	const model = page.getByRole('combobox', { name: 'Model', exact: true });
+	await model.fill('gpt-5-*');
+	await model.press('Escape');
+	await expect(page.getByRole('textbox', { name: 'Specific model' })).toHaveAccessibleDescription(
+		'The dump lists a pattern; clients have to request a concrete model.'
+	);
+});
+
+test('catalog composite describes its focused input and label focuses it', async ({ page }) => {
+	const config = populatedConfig();
+	const llm = config.llm as { models: Array<Record<string, unknown>>; virtualModels: unknown[] };
+	llm.models = llm.models.slice(0, 1);
+	llm.virtualModels = [];
+	await mockGateway(page, config);
+	await page.goto('/llm/client-setup');
+
+	const specificModel = page.getByRole('combobox', { name: 'Specific model' });
+	await expect(specificModel).toHaveAccessibleDescription(
+		'Model uses a wildcard; specify the specific model.'
+	);
+	await page.getByText('Specific model', { exact: true }).click();
+	await expect(specificModel).toBeFocused();
+	await expect(page.getByRole('listbox')).toBeVisible();
+});
+
+test('region composite describes its focused input and label focuses it', async ({ page }) => {
+	const config = populatedConfig();
+	const llm = config.llm as { providers: unknown[] };
+	llm.providers = [
+		{
+			name: 'vertex-native',
+			provider: 'vertex',
+			params: { vertexProject: 'project', vertexRegion: 'us-central1' }
+		}
+	];
+	await mockGateway(page, config);
+	await page.goto('/llm/providers');
+	await page
+		.getByRole('row', { name: /vertex-native/ })
+		.getByRole('button', { name: 'Edit provider' })
+		.click();
+
+	const region = page.getByRole('combobox', { name: 'Vertex region' });
+	await expect(region).toHaveAccessibleDescription('Optional. If unset, Vertex uses global.');
+	await page.getByText('Vertex region', { exact: true }).click();
+	await expect(region).toBeFocused();
+});
+
+test('Playground Specific model hint describes the wildcard input', async ({ page }) => {
+	await mockGateway(page);
+	await page.goto('/llm/playground');
+
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
+	await page.getByRole('option', { name: 'openai/*' }).click();
+	await expect(page.getByRole('combobox', { name: 'Specific model' })).toHaveAccessibleDescription(
+		'Model uses a wildcard; specify the specific model.'
+	);
+});
+
+test('OIDC empty Issuer validation describes the Issuer input', async ({ page }) => {
+	await mockGateway(page);
+	await page.goto('/llm/policies');
+
+	await page.getByText('OIDC', { exact: true }).click();
+	await page.getByRole('button', { name: 'Save policy' }).click();
+	await expect(page.getByRole('textbox', { name: 'Issuer' })).toHaveAccessibleDescription(
+		'Required'
+	);
+});
+
 test('hybrid model edits use the unified resource API', async ({ page }) => {
 	const config = emptyConfig();
 	const llm = config.llm as { models: Array<Record<string, unknown>> };
@@ -651,7 +986,7 @@ test('hybrid model edits use the unified resource API', async ({ page }) => {
 	];
 	delete (llm as Record<string, unknown>).providers;
 	delete (llm as Record<string, unknown>).virtualModels;
-	await mockGateway(page, config);
+	const gateway = await mockGateway(page, config);
 	const resourceWrites: Array<Record<string, unknown>> = [];
 	const dbResource = {
 		kind: 'llm.model',
@@ -662,43 +997,24 @@ test('hybrid model edits use the unified resource API', async ({ page }) => {
 			provider: 'openai',
 			params: { model: 'gpt-db' }
 		},
+		source: 'database',
 		revision: 1,
 		createdAt: '2026-07-10T00:00:00Z',
 		updatedAt: '2026-07-10T00:00:00Z'
 	};
 
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {
-					version: 'test',
-					gitRevision: 'test',
-					rustVersion: 'test',
-					buildProfile: 'test',
-					buildTarget: 'test'
-				},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
-	await page.route('**/api/config/effective', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				...config,
-				llm: { ...llm, models: [...llm.models, dbResource.value] }
-			})
-		})
-	);
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources**', async route => {
 		if (route.request().method() === 'GET') {
+			const kind = new URL(route.request().url()).pathname.split('/').at(-1);
+			const filter = kind === 'resources' ? undefined : kind;
+			const resources = fileResources(config, filter);
 			await route.fulfill({
 				status: 200,
 				contentType: 'application/json',
-				body: JSON.stringify({ resources: [dbResource] })
+				body: JSON.stringify({
+					resources: !filter || filter === dbResource.kind ? [...resources, dbResource] : resources
+				})
 			});
 			return;
 		}
@@ -731,7 +1047,7 @@ test('hybrid model edits use the unified resource API', async ({ page }) => {
 	await page.getByLabel('Incoming model match').fill('file-model-renamed');
 	await page.getByRole('button', { name: 'View diff' }).click();
 	const diffDrawer = page.locator('.drawer.nested');
-	await expect(diffDrawer.getByRole('heading', { name: 'Model config diff' })).toBeVisible();
+	await expect(diffDrawer.getByRole('heading', { name: 'Model resource diff' })).toBeVisible();
 	await expect(diffDrawer.getByRole('button', { name: 'Save' })).toBeDisabled();
 	expect(resourceWrites).toHaveLength(0);
 	await diffDrawer.getByRole('button', { name: 'Close' }).first().click();
@@ -752,7 +1068,7 @@ test('hybrid model edits use the unified resource API', async ({ page }) => {
 	});
 
 	await page.goto('/llm/client-setup');
-	await page.getByRole('combobox', { name: 'Model' }).click();
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
 	await expect(page.getByRole('option', { name: 'db-model-renamed' })).toBeVisible();
 	await page.getByRole('option', { name: 'db-model-renamed' }).click();
 	const clientRecipe = page.locator('.client-recipe-card');
@@ -763,13 +1079,15 @@ test('hybrid model edits use the unified resource API', async ({ page }) => {
 	await expect(clientRecipe).toContainText('dummy_key');
 
 	await page.goto('/llm/playground');
-	await page.getByRole('combobox', { name: 'Model' }).click();
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
 	await expect(page.getByRole('option', { name: 'db-model-renamed' })).toBeVisible();
 });
 
 test('database-backed MCP servers are available across hybrid UI pages', async ({ page }) => {
 	const config = emptyConfig();
-	delete config.mcp;
+	const fileTarget = { name: 'db-weather', mcp: { host: 'http://file-weather.example/mcp' } };
+	const endpoints = [{ path: '/ops/mcp', targets: [fileTarget] }];
+	config.mcp = { endpoints };
 	const gateway = await mockGateway(page, config);
 	const resources = [
 		{
@@ -779,6 +1097,7 @@ test('database-backed MCP servers are available across hybrid UI pages', async (
 				name: 'db-weather',
 				mcp: { host: 'http://weather.example/mcp' }
 			},
+			source: 'database',
 			revision: 1,
 			createdAt: '2026-07-23T00:00:00Z',
 			updatedAt: '2026-07-23T00:00:00Z'
@@ -787,50 +1106,42 @@ test('database-backed MCP servers are available across hybrid UI pages', async (
 			kind: 'mcp.settings',
 			id: 'default',
 			value: { port: 3000 },
+			source: 'database',
 			revision: 1,
 			createdAt: '2026-07-23T00:00:00Z',
 			updatedAt: '2026-07-23T00:00:00Z'
+		},
+		{
+			kind: 'mcp.policy',
+			id: '/policy/mcp:cors',
+			value: { allowOrigins: ['*'] },
+			source: 'database'
 		}
 	];
 	const writes: Array<Record<string, unknown>> = [];
 
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
-	await page.route('**/api/config/effective', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				...config,
-				mcp: {
-					port: 3000,
-					targets: [resources[0].value],
-					policies: {}
-				}
-			})
-		})
-	);
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources**', async route => {
+		const pathname = new URL(route.request().url()).pathname;
 		if (route.request().method() === 'GET') {
+			const kind = pathname.split('/api/config/resources/')[1];
+			const listed = [
+				{
+					kind: 'mcp.target',
+					id: '/ops/mcp:db-weather',
+					source: 'file',
+					value: { ...fileTarget, endpoint: '/ops/mcp' }
+				},
+				...resources
+			].filter(resource => !kind || resource.kind === kind);
 			await route.fulfill({
 				status: 200,
 				contentType: 'application/json',
-				body: JSON.stringify({ resources })
+				body: JSON.stringify({ resources: listed })
 			});
 			return;
 		}
-		if (
-			route.request().method() === 'PUT' &&
-			new URL(route.request().url()).pathname.endsWith('/mcp.target')
-		) {
+		if (route.request().method() === 'PUT' && pathname.endsWith('/mcp.target')) {
 			const request = route.request().postDataJSON() as {
 				resources: Array<{ value: Record<string, unknown> }>;
 			};
@@ -850,11 +1161,22 @@ test('database-backed MCP servers are available across hybrid UI pages', async (
 
 	await page.goto('/');
 	await page.locator('.gateway-settings > summary').click();
-	await expect(page.getByText('1 configured server')).toBeVisible();
+	await expect(page.getByText('2 configured servers')).toBeVisible();
 
 	await page.goto('/mcp/servers');
-	await expect(page.getByRole('row', { name: /db-weather/ })).toBeVisible();
-	await page.getByRole('button', { name: 'Add server' }).click();
+	const defaultGroup = page.locator('.mcp-endpoint-panel').filter({
+		has: page.getByRole('heading', { name: '/mcp', exact: true })
+	});
+	const fileGroup = page.locator('.mcp-endpoint-panel').filter({
+		has: page.getByRole('heading', { name: '/ops/mcp', exact: true })
+	});
+	await expect(defaultGroup.getByRole('button', { name: 'Delete server' })).toBeEnabled();
+	await expect(fileGroup.getByRole('button', { name: 'Delete server' })).toBeDisabled();
+	const policyGroup = page.locator('.mcp-endpoint-panel').filter({
+		has: page.getByRole('heading', { name: '/policy/mcp' })
+	});
+	await expect(policyGroup.getByText('1 override')).toBeVisible();
+	await defaultGroup.getByRole('button', { name: 'Add server' }).click();
 	await page.getByLabel('Server name').fill('db-search');
 	await expect(page.getByRole('button', { name: 'Save server' })).toBeEnabled();
 	await page.getByRole('button', { name: 'Save server' }).click();
@@ -870,14 +1192,26 @@ test('creates an OpenAPI MCP target', async ({ page }) => {
 
 	await page.getByRole('button', { name: 'Add server' }).first().click();
 	await page.getByLabel('Server name').fill('weather');
-	await page.getByRole('radio', { name: 'OpenAPI' }).click();
 	await page
-		.locator('label.field', { hasText: 'URL' })
-		.getByRole('textbox')
-		.fill('http://localhost:8101/mcp');
+		.locator('label')
+		.filter({ has: page.getByRole('radio', { name: 'OpenAPI' }) })
+		.click();
+	for (const name of ['URL', 'Schema']) {
+		const formControls = await page.evaluate(text => {
+			const span = [...document.querySelectorAll('.field-label')].find(
+				el => el.textContent?.trim() === text
+			);
+			const label = span?.querySelector('label') ?? span?.closest('label');
+			return (
+				label?.querySelectorAll('button, input, meter, output, progress, select, textarea')
+					.length ?? -1
+			);
+		}, name);
+		expect(formControls, `${name} visible label contains no form controls`).toBe(0);
+	}
+	await page.getByRole('textbox', { name: 'URL', exact: true }).fill('http://localhost:8101/mcp');
 	await page
-		.locator('label.field', { hasText: 'Schema' })
-		.getByRole('textbox')
+		.getByRole('textbox', { name: 'Schema', exact: true })
 		.fill('https://example.com/weather-openapi.json');
 	await page.getByRole('button', { name: 'Save server' }).click();
 
@@ -934,36 +1268,40 @@ test('hybrid MCP settings only lock file-owned fields', async ({ page }) => {
 	const gateway = await mockGateway(page, config);
 	const writes: Array<Record<string, unknown>> = [];
 
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
-	await page.route('**/api/config/effective', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify(config)
-		})
-	);
+	gateway.useHybridStore();
+	const legacyRequests: string[] = [];
+	await page.route(/\/api\/config(?:\/(?:raw|effective))?$/, route => {
+		legacyRequests.push(new URL(route.request().url()).pathname);
+		return route.fulfill({ status: 503 });
+	});
 	await page.route('**/api/config/resources**', async route => {
+		const pathname = new URL(route.request().url()).pathname;
 		if (route.request().method() === 'GET') {
 			await route.fulfill({
 				status: 200,
 				contentType: 'application/json',
-				body: JSON.stringify({ resources: [] })
+				body: JSON.stringify({
+					resources: pathname.endsWith('/mcp.settings')
+						? [
+								{
+									kind: 'mcp.settings',
+									id: 'default',
+									source: 'file',
+									value: { port: 3000 }
+								},
+								{
+									kind: 'mcp.settings',
+									id: 'default',
+									source: 'database',
+									value: { statefulMode: 'stateful' }
+								}
+							]
+						: []
+				})
 			});
 			return;
 		}
-		if (
-			route.request().method() === 'PUT' &&
-			new URL(route.request().url()).pathname.endsWith('/mcp.settings')
-		) {
+		if (route.request().method() === 'PUT' && pathname.endsWith('/mcp.settings')) {
 			const request = route.request().postDataJSON() as {
 				resources: Array<{ value: Record<string, unknown> }>;
 			};
@@ -981,32 +1319,89 @@ test('hybrid MCP settings only lock file-owned fields', async ({ page }) => {
 	await page.goto('/mcp/servers');
 	await page.getByRole('button', { name: 'Settings' }).click();
 	await expect(page.getByRole('textbox', { name: /Port/ })).toBeDisabled();
+	await page.getByRole('button', { name: /MCP behavior/ }).click();
 	await expect(page.getByRole('combobox', { name: 'State mode' })).toBeEnabled();
+	await expect(page.getByText('Stateful', { exact: true })).toBeVisible();
 	await page.getByRole('combobox', { name: 'State mode' }).click();
-	await page.getByRole('option', { name: 'Stateful' }).click();
+	await page.getByRole('option', { name: 'Stateless' }).click();
 	await page.getByRole('button', { name: 'Save settings' }).click();
 
 	await expect.poll(() => writes.length).toBe(1);
-	expect(writes[0]).toMatchObject({ statefulMode: 'stateful' });
-	expect(writes[0]).not.toHaveProperty('port');
+	expect(writes[0]).toEqual({ statefulMode: 'stateless' });
 	expect(gateway.postedConfigs).toHaveLength(0);
+	expect(legacyRequests).toEqual([]);
 });
+
+for (const filePort of [false, true]) {
+	test(`hybrid LLM settings save to the database (filePort=${filePort})`, async ({ page }) => {
+		// The file may set the port; tls only comes from the llm.settings row.
+		const config = populatedConfig();
+		const fileLlm = config.llm as Record<string, unknown>;
+		if (!filePort) delete fileLlm.port;
+		const settings = [
+			{
+				kind: 'llm.settings',
+				id: 'default',
+				value: { port: 4000, tls: { cert: 'cert.pem', key: 'key.pem' } },
+				source: 'database'
+			},
+			...(filePort
+				? [{ kind: 'llm.settings', id: 'default', value: { port: fileLlm.port }, source: 'file' }]
+				: [])
+		];
+		const gateway = await mockGateway(page, config);
+		const writes: Array<Record<string, unknown>> = [];
+
+		gateway.useHybridStore();
+		await page.route('**/api/config/resources**', async route => {
+			const { pathname } = new URL(route.request().url());
+			if (route.request().method() === 'GET' && pathname.endsWith('/llm.settings')) {
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({ resources: settings })
+				});
+				return;
+			}
+			if (route.request().method() === 'PUT' && pathname.endsWith('/llm.settings')) {
+				const request = route.request().postDataJSON() as {
+					resources: Array<{ value: Record<string, unknown> }>;
+				};
+				writes.push(request.resources[0].value);
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({ resources: [] })
+				});
+				return;
+			}
+			await route.fallback();
+		});
+
+		await page.goto('/');
+		await page.locator('.gateway-settings > summary').click();
+		await page.getByRole('button', { name: 'Settings' }).first().click();
+		const port = page.getByRole('textbox', { name: /Port/ });
+		if (filePort) {
+			await expect(port).toBeDisabled();
+			await expect(page.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+			expect(writes).toHaveLength(0);
+		} else {
+			await port.fill('4100');
+			await page.getByRole('button', { name: 'Save settings' }).click();
+			await expect.poll(() => writes.length).toBe(1);
+			expect(writes[0]).toEqual({ port: 4100, tls: { cert: 'cert.pem', key: 'key.pem' } });
+		}
+		expect(gateway.postedConfigs).toHaveLength(0);
+	});
+}
 
 test('hybrid file-owned API key policy is read-only', async ({ page }) => {
 	const config = emptyConfig();
 	const policies = (config.llm as Record<string, unknown>).policies as Record<string, unknown>;
 	policies.apiKey = { mode: 'strict', keys: [] };
 	const gateway = await mockGateway(page, config);
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
+	gateway.useHybridStore();
 
 	await page.goto('/llm/keys');
 	const disablePolicy = page.getByRole('button', {
@@ -1030,6 +1425,7 @@ test('new hybrid traffic gateways save as database resources', async ({ page }) 
 			kind: 'traffic.gateway',
 			id: 'db-public',
 			value: { name: 'db-public', port: 8080 },
+			source: 'database',
 			revision: 1,
 			createdAt: '2026-07-23T00:00:00Z',
 			updatedAt: '2026-07-23T00:00:00Z'
@@ -1037,26 +1433,7 @@ test('new hybrid traffic gateways save as database resources', async ({ page }) 
 	];
 	const writes: Array<Record<string, unknown>> = [];
 
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
-	await page.route('**/api/config/effective', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				...emptyConfig(),
-				gateways: { 'db-public': { port: 8080 } }
-			})
-		})
-	);
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources**', async route => {
 		if (route.request().method() === 'GET') {
 			await route.fulfill({
@@ -1112,6 +1489,7 @@ test('hybrid LLM and UI policies are stored as individual resources', async ({ p
 			kind: 'ui.policy',
 			id: 'oidc',
 			value: { issuer: 'https://idp.example.com' },
+			source: 'database',
 			revision: 1,
 			createdAt: '2026-07-23T00:00:00Z',
 			updatedAt: '2026-07-23T00:00:00Z'
@@ -1120,6 +1498,7 @@ test('hybrid LLM and UI policies are stored as individual resources', async ({ p
 			kind: 'llm.policy',
 			id: 'apiKey',
 			value: { mode: 'optional' },
+			source: 'database',
 			revision: 1,
 			createdAt: '2026-07-23T00:00:00Z',
 			updatedAt: '2026-07-23T00:00:00Z'
@@ -1127,41 +1506,22 @@ test('hybrid LLM and UI policies are stored as individual resources', async ({ p
 	];
 	const writes: Array<{ kind: string; id: string; value: unknown }> = [];
 
-	await page.route('**/api/config/effective', route => {
-		const effective = structuredClone(config);
-		for (const resource of resources) {
-			const kind = String(resource.kind);
-			if (!kind.endsWith('.policy')) continue;
-			const sectionName = kind.split('.')[0];
-			effective[sectionName] ??= {};
-			const section = effective[sectionName] as Record<string, unknown>;
-			section.policies ??= {};
-			const policies = section.policies as Record<string, unknown>;
-			policies[String(resource.id)] = resource.value;
-		}
-		return route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify(effective)
-		});
-	});
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources**', async route => {
 		const request = route.request();
 		if (request.method() === 'GET') {
+			// A kind lists its file resources along with the database ones.
+			const [, kind] = new URL(request.url()).pathname.split('/api/config/resources/');
+			const listed = kind ? decodeURIComponent(kind) : undefined;
 			await route.fulfill({
 				status: 200,
 				contentType: 'application/json',
-				body: JSON.stringify({ resources })
+				body: JSON.stringify({
+					resources: [
+						...fileResources(config, listed),
+						...resources.filter(resource => !listed || resource.kind === listed)
+					]
+				})
 			});
 			return;
 		}
@@ -1175,6 +1535,7 @@ test('hybrid LLM and UI policies are stored as individual resources', async ({ p
 				kind,
 				id,
 				value,
+				source: 'database',
 				revision: 1,
 				createdAt: '2026-07-23T00:00:00Z',
 				updatedAt: '2026-07-23T00:00:00Z'
@@ -1217,17 +1578,8 @@ test('hybrid LLM and UI policies are stored as individual resources', async ({ p
 });
 
 test('hybrid pages surface configuration database errors', async ({ page }) => {
-	await mockGateway(page);
-	await page.route('**/api/runtime', route =>
-		route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				build: {},
-				ui: { gatewayMode: 'standalone', configStoreMode: 'hybrid' }
-			})
-		})
-	);
+	const gateway = await mockGateway(page);
+	gateway.useHybridStore();
 	await page.route('**/api/config/resources**', route =>
 		route.fulfill({
 			status: 503,
@@ -1263,6 +1615,63 @@ test('warns that API key budgets require the primary database', async ({ page })
 	await expect(warning).toContainText('API key budgets require config.database to be configured.');
 });
 
+test('clearing a budget rolling window saves a budget that never resets', async ({ page }) => {
+	const gateway = await mockGateway(page);
+	await page.goto('/llm/keys');
+
+	await page.getByRole('button', { name: 'Edit key' }).click();
+	await page.getByRole('button', { name: /^Budgets/ }).click();
+	await page.getByRole('button', { name: 'Add budget' }).click();
+	const budget = page.locator('.api-key-budget-card');
+	await budget.getByRole('textbox', { name: 'Name' }).fill('total-spend');
+	const rolling = budget.getByRole('textbox', { name: 'Rolling window' });
+	await expect(rolling).toHaveValue('30d');
+	await rolling.fill('');
+	await expect(rolling).toHaveValue('');
+	await page.getByRole('button', { name: 'Save key' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		llm?: {
+			policies?: { apiKey?: { keys?: Array<{ budgets?: Array<Record<string, unknown>> }> } };
+		};
+	};
+	const budgets = saved.llm?.policies?.apiKey?.keys?.[0].budgets;
+	expect(budgets).toHaveLength(1);
+	expect(budgets?.[0]).toMatchObject({ name: 'total-spend' });
+	expect(budgets?.[0]).not.toHaveProperty('window');
+});
+
+test('removing an earlier budget keeps the later budget row', async ({ page }) => {
+	const gateway = await mockGateway(page);
+	await page.goto('/llm/keys');
+
+	await page.getByRole('button', { name: 'Edit key' }).click();
+	await page.getByRole('button', { name: /^Budgets/ }).click();
+	const cards = page.locator('.api-key-budget-card');
+	for (const name of ['first', 'second']) {
+		await page.getByRole('button', { name: 'Add budget' }).click();
+		await cards.last().getByRole('textbox', { name: 'Name' }).fill(name);
+	}
+	// Index keys would reuse the first card for the second budget and drop the last card.
+	const second = await cards.nth(1).elementHandle();
+	await page.getByRole('button', { name: 'Remove budget 1' }).click();
+	await expect(cards).toHaveCount(1);
+	expect(await second?.evaluate(node => node.isConnected)).toBe(true);
+	await expect(cards.getByRole('textbox', { name: 'Name' })).toHaveValue('second');
+	await page.getByRole('button', { name: 'Save key' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		llm?: {
+			policies?: { apiKey?: { keys?: Array<{ budgets?: Array<Record<string, unknown>> }> } };
+		};
+	};
+	expect(saved.llm?.policies?.apiKey?.keys?.[0].budgets).toEqual([
+		expect.objectContaining({ name: 'second' })
+	]);
+});
+
 test('shows a banner when the last configuration reload failed', async ({ page }) => {
 	await mockGateway(page);
 	await page.route('**/api/runtime', route =>
@@ -1290,11 +1699,69 @@ test('shows a banner when the last configuration reload failed', async ({ page }
 	await expect(banner).toContainText('still running the previous configuration');
 });
 
+test('LLM playground waits for the listener after applying CORS', async ({ page }) => {
+	const config = populatedConfig();
+	(config.llm as { policies: { cors?: unknown } }).policies.cors = {
+		allowOrigins: ['http://127.0.0.1:19100'],
+		allowHeaders: ['Content-Type'],
+		allowMethods: ['GET', 'POST']
+	};
+	const gateway = await mockGateway(page, config);
+	let listenerReady = false;
+	let probes = 0;
+	await page.route('**/v1/models', async route => {
+		probes++;
+		expect(route.request().method()).toBe('POST');
+		expect(route.request().headers().authorization).toBe('Bearer cors-probe');
+		if (!listenerReady) return route.abort('failed');
+		await route.fulfill({ status: 401, body: 'API key required' });
+	});
+	await page.goto('/llm/playground');
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
+	await page.getByRole('option', { name: /resilient/ }).click();
+	await page.getByLabel('User message').fill('ping');
+	await page.getByRole('button', { name: 'Apply CORS', exact: true }).click();
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+	await expect(page.getByRole('button', { name: 'Apply CORS', exact: true })).toBeVisible();
+	await expect.poll(() => probes).toBeGreaterThan(1);
+	expect(gateway.chatRequests).toHaveLength(0);
+	listenerReady = true;
+	await expect(page.getByRole('button', { name: 'Apply CORS', exact: true })).toHaveCount(0);
+	await page.getByRole('button', { name: 'Send', exact: true }).click();
+	await expect.poll(() => gateway.chatRequests.length).toBe(1);
+});
+
+test('LLM playground can retry when the CORS listener stays unavailable', async ({ page }) => {
+	const config = populatedConfig();
+	(config.llm as { policies: { cors?: unknown } }).policies.cors = undefined;
+	await mockGateway(page, config);
+	let listenerReady = false;
+	await page.route('**/v1/models', async route => {
+		if (!listenerReady) return route.abort('failed');
+		await route.fulfill({ status: 200, body: '{}' });
+	});
+	await page.goto('/llm/playground');
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
+	await page.getByRole('option', { name: /resilient/ }).click();
+	await page.getByLabel('User message').fill('ping');
+	const apply = page.getByRole('button', { name: 'Apply CORS', exact: true });
+	await apply.click();
+	await expect(
+		page.getByText('The CORS policy was saved, but the LLM listener is not reachable. Try again.')
+	).toBeVisible({ timeout: 15_000 });
+	await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+	listenerReady = true;
+	await apply.click();
+	await expect(apply).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+});
+
 test('LLM playground sends selected virtual model name', async ({ page }) => {
 	const gateway = await mockGateway(page);
 	await page.goto('/llm/playground');
 
-	await page.getByRole('combobox', { name: 'Model' }).click();
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
 	await page.getByRole('option', { name: /resilient/ }).click();
 	await page.getByLabel('User message').fill('ping');
 	await page.getByRole('button', { name: 'Send' }).click();
@@ -1314,7 +1781,9 @@ test('MCP playground initializes, lists tools, and calls a tool', async ({ page 
 
 	await page.getByRole('button', { name: 'Initialize', exact: true }).click();
 	await expect(page.getByText('initialized')).toBeVisible();
-	await expect(page.getByRole('combobox', { name: 'Tool' })).toContainText('echo');
+	await expect(
+		page.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: 'Tool' }) })
+	).toContainText('echo');
 
 	await page.getByLabel('text *').fill('hello');
 	await page.getByRole('button', { name: 'Call tool' }).click();
@@ -1328,6 +1797,72 @@ test('MCP playground initializes, lists tools, and calls a tool', async ({ page 
 	expect(gateway.mcpHeaders.every(headers => headers.authorization === 'Bearer mcp-secret')).toBe(
 		true
 	);
+});
+
+test('MCP playground displays tool execution errors', async ({ page }) => {
+	await mockGateway(page);
+	await page.route('**/mcp', async route => {
+		const body = route.request().postDataJSON() as { method?: string };
+		if (body.method !== 'tools/call') {
+			await route.fallback();
+			return;
+		}
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				jsonrpc: '2.0',
+				id: 3,
+				result: {
+					content: [{ type: 'text', text: 'tool failed' }],
+					isError: true
+				}
+			})
+		});
+	});
+	await page.goto('/mcp/playground');
+
+	await page.getByRole('button', { name: 'Initialize', exact: true }).click();
+	await page.getByLabel('text *').fill('hello');
+	await page.getByRole('button', { name: 'Call tool' }).click();
+
+	const status = page.locator('.mcp-result-status .ant-tag');
+	await expect(status).toHaveText('tool error');
+	await expect(status).toHaveClass(/ant-tag-error/);
+	await expect(page.locator('.mcp-result-card > strong')).toHaveText('Tool error');
+	await expect(page.locator('.mcp-text-output')).toHaveText('tool failed');
+});
+
+test('MCP playground displays empty tool execution errors', async ({ page }) => {
+	await mockGateway(page);
+	await page.route('**/mcp', async route => {
+		const body = route.request().postDataJSON() as { method?: string };
+		if (body.method !== 'tools/call') {
+			await route.fallback();
+			return;
+		}
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				jsonrpc: '2.0',
+				id: 3,
+				result: { isError: true }
+			})
+		});
+	});
+	await page.goto('/mcp/playground');
+
+	await page.getByRole('button', { name: 'Initialize', exact: true }).click();
+	await page.getByLabel('text *').fill('hello');
+	await page.getByRole('button', { name: 'Call tool' }).click();
+
+	const status = page.locator('.mcp-result-status .ant-tag');
+	await expect(status).toHaveText('tool error');
+	await expect(status).toHaveClass(/ant-tag-error/);
+	const card = page.locator('.mcp-result-card');
+	await expect(page.locator('.mcp-result-card > strong')).toHaveText('Tool error');
+	await expect(card.locator('.json-block')).toContainText('"isError": true');
 });
 
 test('MCP playground uses relative requests when UI shares the gateway', async ({ page }) => {
@@ -1498,11 +2033,114 @@ test('edits listener and route policies from traffic drawers', async ({ page }) 
 	);
 });
 
+test('adds a route backend in the form editor', async ({ page }) => {
+	const gateway = await mockGateway(page);
+	await page.goto('/traffic/routes');
+
+	await page.getByRole('row', { name: /api/ }).getByRole('button', { name: 'Edit route' }).click();
+	await page.getByRole('button', { name: 'Add backend' }).click();
+	await expect(page.getByRole('button', { name: 'Raw' })).toHaveAttribute('aria-pressed', 'false');
+	const hosts = page.locator('.route-backend-row').getByRole('textbox', { name: 'Host' });
+	await expect(hosts).toHaveCount(2);
+	await expect(hosts.nth(1)).toBeVisible();
+	await hosts.nth(1).fill('localhost:9001');
+	await page.getByRole('button', { name: 'Save route' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		binds?: Array<{ listeners: Array<{ routes?: Array<{ backends?: unknown[] }> }> }>;
+	};
+	expect(saved.binds?.[0].listeners[0].routes?.[0].backends).toEqual([
+		{ host: 'localhost:9000' },
+		{ host: 'localhost:9001' }
+	]);
+});
+
+test('clearing a route method saves a route that matches any method', async ({ page }) => {
+	const config = populatedConfig();
+	const binds = config.binds as Array<{
+		listeners: Array<{ routes: Array<{ matches: Array<{ method?: string }> }> }>;
+	}>;
+	binds[0].listeners[0].routes[0].matches[0].method = 'GET';
+	const gateway = await mockGateway(page, config);
+	await page.goto('/traffic/routes');
+
+	await page.getByRole('row', { name: /api/ }).getByRole('button', { name: 'Edit route' }).click();
+	const method = page.getByRole('textbox', { name: 'Method' });
+	await expect(method).toHaveValue('GET');
+	await method.fill('');
+	await expect(method).toHaveValue('');
+	await page.getByRole('button', { name: 'Save route' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		binds?: Array<{
+			listeners: Array<{ routes?: Array<{ matches?: Array<Record<string, unknown>> }> }>;
+		}>;
+	};
+	const match = saved.binds?.[0].listeners[0].routes?.[0].matches?.[0];
+	expect(match).toEqual({ path: { pathPrefix: '/api' } });
+	expect(match).not.toHaveProperty('method');
+});
+
+test('removing an earlier route backend keeps the later backend row', async ({ page }) => {
+	const gateway = await mockGateway(page);
+	await page.goto('/traffic/routes');
+
+	await page.getByRole('row', { name: /api/ }).getByRole('button', { name: 'Edit route' }).click();
+	await page.getByRole('button', { name: 'Add backend' }).click();
+	const rows = page.locator('.route-backend-row');
+	await rows.nth(1).getByRole('textbox', { name: 'Host' }).fill('localhost:9001');
+	// Index keys would reuse the first row for the second backend and drop the last row.
+	const second = await rows.nth(1).elementHandle();
+	await rows.nth(0).getByRole('button', { name: 'Remove backend' }).click();
+	await expect(rows).toHaveCount(1);
+	expect(await second?.evaluate(node => node.isConnected)).toBe(true);
+	await expect(rows.getByRole('textbox', { name: 'Host' })).toHaveValue('localhost:9001');
+	await page.getByRole('button', { name: 'Save route' }).click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		binds?: Array<{ listeners: Array<{ routes?: Array<{ backends?: unknown[] }> }> }>;
+	};
+	expect(saved.binds?.[0].listeners[0].routes?.[0].backends).toEqual([{ host: 'localhost:9001' }]);
+});
+
+test('removing an earlier authorization rule keeps the later rule cards', async ({ page }) => {
+	const config = populatedConfig();
+	(config.llm as { policies: Record<string, unknown> }).policies.authorization = {
+		rules: [{ allow: 'first' }, { deny: 'second' }, { allow: 'third' }]
+	};
+	const gateway = await mockGateway(page, config);
+	await page.goto('/llm/policies#authorization');
+
+	const cards = page.locator('.authz-rule-card');
+	await expect(cards).toHaveCount(3);
+	// Index keys would reuse the earlier cards for the later rules and drop the last card.
+	const third = await cards.nth(2).elementHandle();
+	await cards.nth(0).getByRole('button', { name: 'Delete' }).click();
+	await expect(cards).toHaveCount(2);
+	expect(await third?.evaluate(node => node.isConnected)).toBe(true);
+	await expect(cards.locator('code')).toHaveText(['second', 'third']);
+	await page
+		.getByRole('dialog', { name: 'Authorization' })
+		.getByRole('button', { name: 'Save' })
+		.click();
+
+	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+	const saved = gateway.postedConfigs[0] as {
+		llm?: { policies?: { authorization?: unknown } };
+	};
+	expect(saved.llm?.policies?.authorization).toEqual({
+		rules: [{ deny: 'second' }, { allow: 'third' }]
+	});
+});
+
 test('Playground shows Claude subscription key warning', async ({ page }) => {
 	await mockGateway(page, configWithClaudeSubscriptionKey());
 	await page.goto('/llm/playground');
 
-	await page.getByRole('combobox', { name: 'Model' }).click();
+	await page.getByRole('combobox', { name: 'Model', exact: true }).click();
 	await page.getByRole('option', { name: /claude-sub/ }).click();
 
 	await expect(page.getByText('Claude subscription key detected')).toBeVisible();
@@ -1597,4 +2235,81 @@ test('login loads without protected API requests and preserves the return destin
 	await page.getByRole('link', { name: 'Sign in with SSO' }).click();
 	await expect(page).toHaveURL(/\/api\/auth\/login\?returnTo=%2Fui%2Fllm%2Fmodels%3Ftab%3Dall$/);
 	await expect(page.getByText('OAuth started')).toBeVisible();
+});
+
+test('group by collapses extra values into a +n tag without clipping', async ({ page }) => {
+	await mockGateway(page);
+	const summary = page.waitForResponse('**/api/logs/analytics/summary');
+	await page.goto('/llm/analytics');
+	await summary;
+	const field = page.locator('.multi-check', { hasText: 'Group by' });
+	await field.getByRole('combobox').click();
+	const labels = ['Model', 'User', 'Group', 'Provider', 'User agent'];
+	for (const label of labels) await page.getByRole('option', { name: label, exact: true }).click();
+	await page.keyboard.press('Escape');
+
+	const rest = field.locator('.ant-select-content-item-rest');
+	const tags = field.locator(
+		'.ant-select-content-item:not([aria-hidden]):not(.ant-select-content-item-rest) .ant-select-selection-item-content'
+	);
+	await expect(rest).toHaveText(/^\+\d+$/);
+	await expect
+		.poll(async () => (await tags.count()) + Number((await rest.innerText()).slice(1)))
+		.toBe(labels.length);
+	expect(
+		await tags.evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth))
+	).toBe(true);
+	await expect(rest.locator('[title]')).toHaveAttribute(
+		'title',
+		labels.slice(await tags.count()).join(', ')
+	);
+});
+
+test('multiselect popup fits long options inside the filter row', async ({ page }) => {
+	const longModel = 'anthropic/claude-sonnet-4-5-20250929-long-deployment-name';
+	const longProvider = 'azure-openai-eastus2-production-deployment-pool';
+	const tooLong = `${'very-long-model-name-'.repeat(20)}end`;
+	await mockGateway(page);
+	await page.route('**/api/logs/analytics/summary', route =>
+		route.fulfill({
+			json: {
+				timeRange: { from: '2025-01-01T00:00:00Z', to: '2025-01-01T01:00:00Z' },
+				bucketSeconds: 900,
+				buckets: [],
+				groups: [],
+				filterOptions: {
+					requestModel: ['gpt-4o', longModel, tooLong],
+					provider: ['openai', longProvider]
+				}
+			}
+		})
+	);
+	const summary = page.waitForResponse('**/api/logs/analytics/summary');
+	await page.goto('/llm/analytics');
+	await summary;
+	const row = page.locator('.analytics-controls-left');
+	await expect(row.locator('.multi-check')).toHaveCount(6);
+	const rowBox = await row.boundingBox();
+	if (!rowBox) throw new Error('filter row is not visible');
+	const popup = page.locator('.ant-select-dropdown:visible');
+
+	// A long provider reads in full, even from a field near the row's right edge.
+	await row.getByRole('combobox', { name: 'Providers' }).click();
+	const provider = popup.getByRole('option', { name: longProvider });
+	await expect(provider).toBeVisible();
+	expect(
+		await provider
+			.locator('.ant-select-item-option-content')
+			.evaluate(node => node.scrollWidth <= node.clientWidth)
+	).toBe(true);
+	const providerBox = await popup.boundingBox();
+	if (!providerBox) throw new Error('popup is not visible');
+	expect(providerBox.x + providerBox.width).toBeLessThanOrEqual(rowBox.x + rowBox.width + 1);
+	await page.keyboard.press('Escape');
+	await expect(popup).toHaveCount(0);
+
+	// A name wider than the row is capped at the row, and hovering still gives it in full.
+	await row.getByRole('combobox', { name: 'Models' }).click();
+	await expect(popup.getByRole('option', { name: tooLong })).toHaveAttribute('title', tooLong);
+	expect((await popup.boundingBox())?.width).toBeLessThanOrEqual(rowBox.width + 1);
 });

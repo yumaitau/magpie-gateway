@@ -33,6 +33,7 @@ use crate::mcp::guardrails::McpGuardrailsDynamicMetadata;
 use crate::mcp::{MCPInfo, MCPTool, MCPView};
 use crate::proxy::dtrace;
 use crate::serdes::schema;
+use crate::telemetry::metrics::GuardrailAction;
 use crate::transport::tls::TlsInfo;
 use crate::{apply, llm};
 
@@ -59,7 +60,7 @@ pub struct Executor<'a> {
 	#[dynamic(rename = "basicAuth")]
 	pub basic_auth: ExtensionOrDirect<'a, basicauth::Claims>,
 
-	pub llm: ExtensionOrDirect<'a, LLMContext>,
+	pub llm: LLMView<'a>,
 
 	#[dynamic(rename = "llmRequest")]
 	pub llm_request: Option<&'a serde_json::Value>,
@@ -79,6 +80,8 @@ pub struct Executor<'a> {
 	pub mcp_guardrails: ExtensionOrDirect<'a, McpGuardrailsDynamicMetadata>,
 
 	pub guardrails: Option<&'a Vec<GuardrailInfo>>,
+
+	pub upstream_calls: Option<&'a Vec<crate::telemetry::upstream::UpstreamCall>>,
 
 	pub metadata: ExtensionOrDirect<'a, TransformationMetadata>,
 }
@@ -573,12 +576,16 @@ impl<'a> VariableResolver<'a> for ExecutorResolver<'a> {
 impl<'a> Executor<'a> {
 	fn set_request(&mut self, req: &'a crate::http::Request) {
 		self.request = Some(req.into());
+		self.llm_request = req
+			.body()
+			.extension::<crate::json::ParsedJson>()
+			.map(|body| &body.0);
 		self.set_request_extensions(req.extensions());
 	}
 	fn set_request_extensions(&mut self, ext: &'a Extensions) {
 		self.api_key = ExtensionOrDirect::Extension(ext);
 		self.jwt = ExtensionOrDirect::Extension(ext);
-		self.llm = ExtensionOrDirect::Extension(ext);
+		self.llm = LLMView::new(ext.get::<LLMContext>(), ext.get::<RequestModel>());
 		self.mcp = ext.get::<MCPInfo>().map(MCPView::new);
 		self.basic_auth = ExtensionOrDirect::Extension(ext);
 		self.extauthz = ExtensionOrDirect::Extension(ext);
@@ -594,7 +601,7 @@ impl<'a> Executor<'a> {
 		self.request = Some(req.into());
 		self.api_key = ExtensionOrDirect::Direct(req.api_key.as_ref());
 		self.jwt = ExtensionOrDirect::Direct(req.jwt.as_ref());
-		self.llm = ExtensionOrDirect::Direct(req.llm.as_ref());
+		self.llm = LLMView::new(req.llm.as_ref(), req.request_model.as_ref());
 		self.basic_auth = ExtensionOrDirect::Direct(req.basic_auth.as_ref());
 		self.extauthz = ExtensionOrDirect::Direct(req.extauthz.as_ref());
 		self.extproc = ExtensionOrDirect::Direct(req.extproc.as_ref());
@@ -609,7 +616,7 @@ impl<'a> Executor<'a> {
 		self.response = Some(resp.into());
 		self.proxy = ExtensionOrDirect::Extension(resp.extensions());
 		if let Some(llm) = resp.extensions().get::<LLMContext>() {
-			self.llm = ExtensionOrDirect::Direct(Some(llm));
+			self.llm = LLMView::Context(llm);
 		}
 		if let Some(extproc) = resp.extensions().get::<ExtProcDynamicMetadata>() {
 			self.extproc = ExtensionOrDirect::Direct(Some(extproc));
@@ -650,12 +657,6 @@ impl<'a> Executor<'a> {
 		this.llm_request = Some(llm_body);
 		this
 	}
-	pub fn new_llm_request(req: &'a crate::http::Request, llm_body: &'a serde_json::Value) -> Self {
-		let mut this = Self::new_empty();
-		this.set_request(req);
-		this.llm_request = Some(llm_body);
-		this
-	}
 	pub fn new_logger(
 		req: Option<&'a RequestSnapshot>,
 		resp: Option<&'a ResponseSnapshot>,
@@ -678,7 +679,7 @@ impl<'a> Executor<'a> {
 			response.body.recorded = resp.recorded_body.as_ref();
 			response.body_prefix = BodyPrefix(response.body.clone());
 		}
-		this.llm = ExtensionOrDirect::Direct(llm);
+		this.llm = llm.into();
 		this.mcp = mcp.map(MCPView::new);
 		this.guardrails = guardrails;
 		if let Some(proxy) = proxy {
@@ -697,7 +698,7 @@ impl<'a> Executor<'a> {
 		if let Some(req) = req {
 			this.set_request_snapshot(req);
 		}
-		this.llm = ExtensionOrDirect::Direct(Some(llm));
+		this.llm = LLMView::Context(llm);
 		this
 	}
 	pub fn new_tcp_logger(
@@ -877,6 +878,7 @@ pub fn snapshot_request(req: &mut crate::http::Request, clear: bool) -> RequestS
 		mcp_guardrails: ext::<McpGuardrailsDynamicMetadata>(req, clear),
 		metadata: ext::<TransformationMetadata>(req, clear),
 		llm: ext::<LLMContext>(req, clear),
+		request_model: ext::<RequestModel>(req, clear),
 		agent: ext::<AgentContext>(req, clear),
 		start_time: ext::<RequestTime>(req, clear),
 	}
@@ -935,6 +937,8 @@ pub struct RequestSnapshot {
 	pub metadata: Option<TransformationMetadata>,
 
 	pub llm: Option<LLMContext>,
+	/// Backs `llm.requestModel` and `llm.originalModel` when `llm` is unset.
+	pub request_model: Option<RequestModel>,
 
 	pub agent: Option<AgentContext>,
 }
@@ -1465,8 +1469,8 @@ pub struct GuardrailInfo {
 	pub phase: Strng,
 	/// The guard kind that was evaluated, such as `bedrockGuardrails`.
 	pub guard: Strng,
-	/// The action the guardrail took (allow/mask/reject/audit/failOpen).
-	pub action: Strng,
+	/// The action the guardrail took.
+	pub action: GuardrailAction,
 	#[serde(flatten, default)]
 	#[dynamic(flatten)]
 	pub detail: GuardDetail,
@@ -1491,6 +1495,25 @@ pub struct GuardDetail {
 	pub assessments: Vec<serde_json::Value>,
 }
 
+impl DynamicType for GuardrailAction {
+	fn auto_materialize(&self) -> bool {
+		true
+	}
+
+	fn materialize(&self) -> Value<'_> {
+		Value::String(
+			match self {
+				GuardrailAction::Allow => "allow",
+				GuardrailAction::FailOpen => "failOpen",
+				GuardrailAction::Audit => "audit",
+				GuardrailAction::Mask => "mask",
+				GuardrailAction::Reject => "reject",
+			}
+			.into(),
+		)
+	}
+}
+
 impl GuardrailInfo {
 	/// Minimal details about which guardrail was evaluated, its phase and its action.
 	/// Does not include detailed reasons or assessments.
@@ -1507,18 +1530,91 @@ impl GuardrailInfo {
 	}
 }
 
+/// The incoming request model, exposed as `llm.requestModel` and `llm.originalModel` before LLM
+/// processing.
+#[derive(Clone, Debug, cel::DynamicType)]
+pub struct RequestModel {
+	#[dynamic(rename = "requestModel")]
+	pub request_model: Strng,
+	#[dynamic(rename = "originalModel")]
+	pub original_model: Strng,
+}
+
+#[derive(Debug, Default)]
+pub enum LLMView<'a> {
+	#[default]
+	None,
+	Context(&'a LLMContext),
+	RequestModel(&'a RequestModel),
+}
+
+impl<'a> LLMView<'a> {
+	fn new(llm: Option<&'a LLMContext>, request_model: Option<&'a RequestModel>) -> Self {
+		match (llm, request_model) {
+			(Some(llm), _) => Self::Context(llm),
+			(None, Some(model)) => Self::RequestModel(model),
+			(None, None) => Self::None,
+		}
+	}
+}
+
+impl<'a> From<Option<&'a LLMContext>> for LLMView<'a> {
+	fn from(value: Option<&'a LLMContext>) -> Self {
+		value.map_or(Self::None, Self::Context)
+	}
+}
+
+impl DynamicType for LLMView<'_> {
+	fn auto_materialize(&self) -> bool {
+		match self {
+			Self::None => true,
+			Self::Context(llm) => llm.auto_materialize(),
+			Self::RequestModel(model) => model.auto_materialize(),
+		}
+	}
+
+	fn materialize(&self) -> Value<'_> {
+		match self {
+			Self::None => Value::Null,
+			Self::Context(llm) => llm.materialize(),
+			Self::RequestModel(model) => model.materialize(),
+		}
+	}
+
+	fn field(&self, field: &str) -> Option<Value<'_>> {
+		match self {
+			Self::None => None,
+			Self::Context(llm) => llm.field(field),
+			Self::RequestModel(model) => model.field(field),
+		}
+	}
+}
+
 #[apply(schema!)]
 #[derive(cel::DynamicType)]
 pub struct LLMContext {
 	/// Whether the LLM response is streamed. If it is streamed some fields may be inconsistent based on when accessed during the response flow.
 	pub streaming: bool,
-	/// The model requested for the LLM request. This may differ from the actual model used.
+	/// The model requested for the LLM request. Before LLM processing, this is extracted from
+	/// the incoming URL or body, before provider overrides. This may differ from the actual model used.
 	#[dynamic(rename = "requestModel")]
 	pub request_model: Strng,
+	/// The model the client asked for, before any virtual model, alias, provider override, or
+	/// request body rewrite. Equal to `requestModel` when the model was not rewritten.
+	#[dynamic(rename = "originalModel")]
+	pub original_model: Strng,
 	/// The model that actually served the LLM response.
 	#[dynamic(rename = "responseModel")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub response_model: Option<Strng>,
+	/// The provider's identifier for the response.
+	#[dynamic(rename = "responseId")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub response_id: Option<Strng>,
+	/// The provider's reasons for ending generation, one per returned choice.
+	#[dynamic(rename = "finishReasons")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub finish_reasons: Option<Vec<Strng>>,
 	/// The provider of the LLM.
 	pub provider: Strng,
 	/// The total number of tokens in the input/prompt, including tokens read from or written to
@@ -1545,6 +1641,10 @@ pub struct LLMContext {
 	#[dynamic(rename = "inputAudioTokens")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub input_audio_tokens: Option<u64>,
+	/// Seconds of input audio, for models billed by duration rather than tokens (such as `whisper-1`).
+	#[dynamic(rename = "audioSeconds")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub audio_seconds: Option<f64>,
 	/// The number of tokens in the input/prompt read from cache (savings)
 	#[dynamic(rename = "cachedInputTokens")]
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -1586,9 +1686,9 @@ pub struct LLMContext {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub provider_total_tokens: Option<u64>,
 	/// The service tier the provider served the request under.
-	#[dynamic(rename = "serviceTier")]
+	#[dynamic(rename = "serviceTier", with_value = "service_tier_to_value")]
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub service_tier: Option<Strng>,
+	pub service_tier: Option<llm::catalog::PricingTier>,
 	// For now, not exposed to CEL; only used to piggy-back this field for metrics.
 	#[serde(skip)]
 	#[dynamic(skip)]
@@ -1633,8 +1733,12 @@ pub struct LLMContext {
 	#[dynamic(rename = "costRates")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cost_rates: Option<llm::catalog::CostRates>,
-	#[serde(skip)]
-	#[dynamic(skip)]
+	/// Model catalog metadata for the model that served the request.
+	/// Unset when the model is not in the catalog.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub model: Option<Arc<llm::catalog::ModelInfo>>,
+	#[dynamic(rename = "costStatus", with_value = "cost_status_to_value")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cost_status: Option<llm::catalog::CostLookupStatus>,
 }
 
@@ -1662,10 +1766,16 @@ impl LLMContext {
 			input_image_tokens: resp.input_image_tokens,
 			input_text_tokens: resp.input_text_tokens,
 			input_audio_tokens: resp.input_audio_tokens,
+			audio_seconds: resp.audio_seconds,
 			cached_input_tokens: resp.cached_input_tokens,
 			cache_creation_input_tokens: resp.cache_creation_input_tokens,
-			service_tier: resp.service_tier,
+			service_tier: resp
+				.service_tier
+				.as_deref()
+				.and_then(|tier| llm::catalog::PricingTier::detect(&value.request.provider, tier)),
 			response_model: resp.provider_model,
+			response_id: resp.response_id.filter(|id| !id.is_empty()),
+			finish_reasons: resp.finish_reasons,
 			// Not always set
 			completion: resp.completion,
 			tool_calls: resp.output_messages.map(|msgs| {
@@ -1703,6 +1813,7 @@ impl LLMContext {
 		if let Some(projection) = projection {
 			base.cost = projection.cost;
 			base.cost_rates = projection.cost_rates;
+			base.model = projection.model;
 			base.cost_status = Some(projection.status);
 		}
 
@@ -1738,14 +1849,17 @@ impl From<llm::LLMRequest> for LLMContext {
 			input_format: _, // Expose this?
 			cache_convention: _,
 			request_model,
+			original_model,
 			provider,
 			streaming,
 			params,
 			prompt,
 			provider_state: _,
+			gemini_json_stream: _,
 		} = info;
 		LLMContext {
 			streaming,
+			original_model: original_model.unwrap_or_else(|| request_model.clone()),
 			request_model,
 			provider,
 			input_tokens,
@@ -1759,6 +1873,8 @@ impl From<llm::LLMRequest> for LLMContext {
 			time_per_output_token: None,
 			count_tokens: None,
 			response_model: None,
+			response_id: None,
+			finish_reasons: None,
 			output_tokens: None,
 			output_image_tokens: None,
 			output_text_tokens: None,
@@ -1771,12 +1887,14 @@ impl From<llm::LLMRequest> for LLMContext {
 			input_image_tokens: None,
 			input_text_tokens: None,
 			input_audio_tokens: None,
+			audio_seconds: None,
 			cached_input_tokens: None,
 			cache_creation_input_tokens: None,
 			service_tier: None,
 			cost: None,
 			cost_rates: None,
 			cost_status: None,
+			model: None,
 		}
 	}
 }
@@ -1824,6 +1942,25 @@ impl DynamicType for SecretStringValue<'_> {
 pub fn secret_string_to_value(secret: &SecretString) -> Value<'_> {
 	Value::Dynamic(DynamicValue::new_owned(SecretStringValue(secret)))
 }
+fn cost_status_to_value(c: &Option<llm::catalog::CostLookupStatus>) -> Value<'_> {
+	c.map_or(Value::Null, |status| {
+		Value::String(llm::catalog::status_name(status).into())
+	})
+}
+
+fn service_tier_to_value(c: &Option<llm::catalog::PricingTier>) -> Value<'_> {
+	match c {
+		None => Value::Null,
+		Some(llm::catalog::PricingTier::Standard) => Value::String("standard".into()),
+		Some(llm::catalog::PricingTier::Flex) => Value::String("flex".into()),
+		Some(llm::catalog::PricingTier::Priority) => Value::String("priority".into()),
+		Some(llm::catalog::PricingTier::Reserved) => Value::String("reserved".into()),
+		Some(llm::catalog::PricingTier::Ultrafast) => Value::String("ultrafast".into()),
+		Some(llm::catalog::PricingTier::Fast) => Value::String("fast".into()),
+		Some(llm::catalog::PricingTier::Unknown(value)) => Value::String(value.as_str().into()),
+	}
+}
+
 fn version_to_value<'a>(c: &'a http::Version) -> Value<'a> {
 	Value::String(crate::http::version_str(c).into())
 }
@@ -2195,8 +2332,8 @@ pub struct ExecutorSerde {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub llm: Option<LLMContext>,
 
-	/// `llmRequest` contains the raw LLM request before processing. This is only present *during* LLM policies;
-	/// policies occurring after the LLM policy, such as logs, will not have this field present even for LLM requests.
+	/// `llmRequest` contains the raw JSON LLM request during route and LLM policies.
+	/// Policies occurring after LLM processing, such as logs, will not have this field present.
 	#[serde(rename = "llmRequest", skip_serializing_if = "Option::is_none")]
 	pub llm_request: Option<serde_json::Value>,
 
@@ -2241,6 +2378,12 @@ pub struct ExecutorSerde {
 	/// such as log and metric fields.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub guardrails: Option<Vec<GuardrailInfo>>,
+
+	/// `upstreamCalls` lists the outbound calls made for this request, such as MCP target and policy calls.
+	/// It's only filled in for access log expressions that reference it.
+	/// Its request headers are the ones sent to the backend. `request.headers` still has the client's headers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub upstream_calls: Option<Vec<crate::telemetry::upstream::UpstreamCall>>,
 
 	/// `metadata` contains values set by transformation metadata expressions.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2341,12 +2484,13 @@ impl ExecutorSerde {
 		exec.jwt = ExtensionOrDirect::Direct(self.jwt.as_ref());
 		exec.api_key = ExtensionOrDirect::Direct(self.api_key.as_ref());
 		exec.basic_auth = ExtensionOrDirect::Direct(self.basic_auth.as_ref());
-		exec.llm = ExtensionOrDirect::Direct(self.llm.as_ref());
+		exec.llm = self.llm.as_ref().into();
 		exec.backend = ExtensionOrDirect::Direct(self.backend.as_ref());
 		exec.extauthz = ExtensionOrDirect::Direct(self.extauthz.as_ref());
 		exec.extproc = ExtensionOrDirect::Direct(self.extproc.as_ref());
 		exec.mcp_guardrails = ExtensionOrDirect::Direct(self.mcp_guardrails.as_ref());
 		exec.guardrails = self.guardrails.as_ref();
+		exec.upstream_calls = self.upstream_calls.as_ref();
 		exec.metadata = ExtensionOrDirect::Direct(self.metadata.as_ref());
 		exec.mcp = self.mcp.as_ref().map(MCPView::new);
 
@@ -2469,13 +2613,17 @@ pub fn full_example_executor() -> ExecutorSerde {
 		llm: Some(LLMContext {
 			streaming: false,
 			request_model: "gpt-4".into(),
+			original_model: "gpt-4".into(),
 			response_model: Some("gpt-4-turbo".into()),
+			response_id: Some("chatcmpl-123".into()),
+			finish_reasons: Some(vec!["stop".into()]),
 			provider: "fake-ai".into(),
 			input_tokens: Some(100),
 			provider_input_tokens: Some(100),
 			input_image_tokens: Some(60),
 			input_text_tokens: Some(40),
 			input_audio_tokens: Some(5),
+			audio_seconds: None,
 			cached_input_tokens: Some(20),
 			cache_creation_input_tokens: Some(10),
 			output_tokens: Some(50),
@@ -2485,7 +2633,7 @@ pub fn full_example_executor() -> ExecutorSerde {
 			reasoning_tokens: Some(30),
 			total_tokens: Some(150),
 			provider_total_tokens: Some(150),
-			service_tier: Some("default".into()),
+			service_tier: Some(llm::catalog::PricingTier::Standard),
 			first_token: None,
 			inter_chunk_latencies: llm::TokenGapSummary::default(),
 			time_to_first_token: Some(chrono::Duration::milliseconds(123).into()),
@@ -2504,10 +2652,12 @@ pub fn full_example_executor() -> ExecutorSerde {
 				max_tokens: Some(1024),
 				encoding_format: None,
 				dimensions: None,
+				reasoning_effort: None,
 			},
 			cost: None,
 			cost_rates: None,
 			cost_status: None,
+			model: None,
 		}),
 		mcp: Some(MCPInfo {
 			method_name: Some("tools/call".into()),
@@ -2547,11 +2697,12 @@ pub fn full_example_executor() -> ExecutorSerde {
 		}),
 		extauthz: Some(ExtAuthzDynamicMetadata::default()),
 		extproc: Some(ExtProcDynamicMetadata::default()),
+		upstream_calls: None,
 		mcp_guardrails: Some(McpGuardrailsDynamicMetadata::default()),
 		guardrails: Some(vec![GuardrailInfo {
 			phase: "request".into(),
 			guard: "bedrockGuardrails".into(),
-			action: "reject".into(),
+			action: GuardrailAction::Reject,
 			detail: GuardDetail {
 				guardrail_id: Some("gr-abc123".into()),
 				guardrail_version: Some("1".into()),

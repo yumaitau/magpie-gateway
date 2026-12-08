@@ -131,13 +131,16 @@ lint: analyze
 
 .PHONY: analyze
 analyze: ensure-custom-golangci-lint  ## Run golangci-lint. Override options with ANALYZE_ARGS.
+	$(if $(findstring --fix,$(ANALYZE_ARGS)),$(CUSTOM_GOLANGCI_LINT_FMT) ./...)
 	$(CUSTOM_GOLANGCI_LINT_RUN) $(ANALYZE_ARGS) ./...
 
 .PHONY: ensure-custom-golangci-lint
 ensure-custom-golangci-lint:
 	@expected_go_version="$$(go env GOVERSION)"; \
+	expected_golangci_version="$$(sed -n 's/^version: *//p' .custom-gcl.yml)"; \
 	current_go_version="$$( $(CUSTOM_GOLANGCI_LINT_BIN) version 2>/dev/null | sed -n 's/.* built with \(go[^[:space:]]*\).*/\1/p' )"; \
-	if [ ! -x "$(CUSTOM_GOLANGCI_LINT_BIN)" ] || [ "$$current_go_version" != "$$expected_go_version" ]; then \
+	current_golangci_version="$$( $(CUSTOM_GOLANGCI_LINT_BIN) version 2>/dev/null | sed -n 's/.* version \(v[0-9][0-9.]*\)-custom.*/\1/p' )"; \
+	if [ ! -x "$(CUSTOM_GOLANGCI_LINT_BIN)" ] || [ "$$current_go_version" != "$$expected_go_version" ] || [ "$$current_golangci_version" != "$$expected_golangci_version" ]; then \
 		echo "Rebuilding golangci-lint custom with $$expected_go_version..."; \
 		rm -f "$(CUSTOM_GOLANGCI_LINT_BIN)"; \
 		GOTOOLCHAIN="$$expected_go_version" golangci-lint custom; \
@@ -337,7 +340,7 @@ clean-gen:
 	rm -rf api/applyconfiguration
 	rm -rf pkg/generated/openapi
 	rm -rf pkg/client
-	rm -f install/helm/agentgateway-crds/templates/agentgateway.dev_*.yaml
+	rm -f install/helm/agentgateway-crds/files/crds/agentgateway.dev_*.yaml
 
 # Clean all stamp files to force regeneration
 .PHONY: clean-stamps
@@ -508,6 +511,8 @@ HELM_PACKAGE_ARGS ?= --version $(HELM_CHART_VERSION_NO_V) --app-version $(HELM_C
 EXTRA_HELM_TAG ?=
 HELM_CHART_DIR_AGW=install/helm/agentgateway
 HELM_CHART_DIR_AGW_CRD=install/helm/agentgateway-crds
+# Copy of the CRD chart that gets packaged, with the CRDs stored as compact JSON.
+HELM_CHART_DIR_AGW_CRD_STAGED=$(TEST_ASSET_DIR)/staged/agentgateway-crds
 HELM_CHART_DIR_AGW_STANDALONE=install/helm/agentgateway-standalone
 HELM_ADDITIONAL_VALUES ?= hack/helm/dev.yaml
 
@@ -522,8 +527,11 @@ package-agentgateway-chart: ## Package the agentgateway chart
 
 .PHONY: package-agentgateway-crd-chart
 package-agentgateway-crd-chart: ## Package the agentgateway crd chart
-	mkdir -p $(TEST_ASSET_DIR); \
-	$(HELM) package $(HELM_PACKAGE_ARGS) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD); \
+	rm -rf $(HELM_CHART_DIR_AGW_CRD_STAGED); \
+	mkdir -p $(dir $(HELM_CHART_DIR_AGW_CRD_STAGED)); \
+	cp -r $(HELM_CHART_DIR_AGW_CRD) $(HELM_CHART_DIR_AGW_CRD_STAGED); \
+	go run ./hack/compactcrds $(HELM_CHART_DIR_AGW_CRD_STAGED)/files/crds; \
+	$(HELM) package $(HELM_PACKAGE_ARGS) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD_STAGED); \
 	$(HELM) repo index $(TEST_ASSET_DIR);
 
 .PHONY: package-agentgateway-standalone-chart
@@ -540,7 +548,7 @@ release-charts: package-agentgateway-charts
 	$(HELM) package --version $(HELM_CHART_VERSION_V) --app-version $(HELM_CHART_VERSION_V) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW); \
 	$(HELM) repo index $(TEST_ASSET_DIR);
 	mkdir -p $(TEST_ASSET_DIR); \
-	$(HELM) package --version $(HELM_CHART_VERSION_V) --app-version $(HELM_CHART_VERSION_V) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD); \
+	$(HELM) package --version $(HELM_CHART_VERSION_V) --app-version $(HELM_CHART_VERSION_V) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD_STAGED); \
 	$(HELM) repo index $(TEST_ASSET_DIR);
 	mkdir -p $(TEST_ASSET_DIR); \
 	$(HELM) package --version $(HELM_CHART_VERSION_V) --app-version $(HELM_CHART_VERSION_V) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_STANDALONE); \
@@ -550,7 +558,7 @@ release-charts: package-agentgateway-charts
 		$(HELM) package --version $(EXTRA_HELM_TAG) --app-version $(VERSION) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW); \
 		$(HELM) repo index $(TEST_ASSET_DIR); \
 		mkdir -p $(TEST_ASSET_DIR); \
-		$(HELM) package --version $(EXTRA_HELM_TAG) --app-version $(VERSION) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD); \
+		$(HELM) package --version $(EXTRA_HELM_TAG) --app-version $(VERSION) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_CRD_STAGED); \
 		$(HELM) repo index $(TEST_ASSET_DIR); \
 		mkdir -p $(TEST_ASSET_DIR); \
 		$(HELM) package --version $(EXTRA_HELM_TAG) --app-version $(VERSION) --destination $(TEST_ASSET_DIR) $(HELM_CHART_DIR_AGW_STANDALONE); \
@@ -718,7 +726,7 @@ kind-load: kind-load-testbox
 
 # Agent Gateway conformance test configuration
 AGW_CONFORMANCE_GATEWAY_CLASS ?= agentgateway
-AGW_CONFORMANCE_REPORT_ARGS ?= -report-output=$(TEST_ASSET_DIR)/conformance/agw-$(VERSION)-report.yaml -organization=agentgateway -project=agentgateway -version=$(VERSION) -url=github.com/agentgateway/agentgateway -contact=github.com/agentgateway/agentgateway/issues/new/choose
+AGW_CONFORMANCE_REPORT_ARGS ?= -report-output=$(TEST_ASSET_DIR)/conformance/agw-$(VERSION)-report.yaml -organization=agentgateway -project=agentgateway -version=$(VERSION) -url=https://github.com/agentgateway/agentgateway -contact=https://github.com/agentgateway/agentgateway/issues/new/choose
 AGW_CONFORMANCE_SKIP_TESTS ?=
 AGW_CONFORMANCE_SKIP_ARGS := $(if $(AGW_CONFORMANCE_SKIP_TESTS),-skip-tests=$(AGW_CONFORMANCE_SKIP_TESTS))
 AGW_CONFORMANCE_ARGS := -gateway-class=$(AGW_CONFORMANCE_GATEWAY_CLASS) $(AGW_CONFORMANCE_REPORT_ARGS) $(AGW_CONFORMANCE_SKIP_ARGS)
@@ -744,15 +752,21 @@ GIE_CONFORMANCE_REPORT_ARGS ?= \
 GIE_CONFORMANCE_GATEWAY_CLASS ?= agentgateway
 GIE_CONFORMANCE_ARGS := \
     -gateway-class=$(GIE_CONFORMANCE_GATEWAY_CLASS) \
+    -allow-crds-mismatch \
     $(GIE_CONFORMANCE_REPORT_ARGS)
+
+# The suite runs from an upstream checkout so it builds with its own go.mod.
+GIE_CONFORMANCE_REF ?= $(GIE_CRD_VERSION)
+GIE_CONFORMANCE_DIR := $(OUTPUT_DIR)/gie-conformance-$(GIE_CONFORMANCE_REF)
 
 .PHONY: gie-conformance
 gie-conformance: gie-crds ## Run the Gateway API Inference Extension conformance suite
 	@mkdir -p $(TEST_ASSET_DIR)/conformance
-	CGO_ENABLED=0 go test -mod=mod -ldflags='$(LDFLAGS)' \
-	    -tags conformance \
+	@[ -d $(GIE_CONFORMANCE_DIR) ] || git -c advice.detachedHead=false clone -q --depth 1 --branch $(GIE_CONFORMANCE_REF) \
+	    https://github.com/kubernetes-sigs/gateway-api-inference-extension $(GIE_CONFORMANCE_DIR)
+	cd $(GIE_CONFORMANCE_DIR)/conformance && CGO_ENABLED=0 go test \
 	    -timeout=25m \
-	    -v $(shell go mod download && go list -m -f '{{.Dir}}' sigs.k8s.io/gateway-api-inference-extension/conformance) \
+	    -v . \
 	    -args $(GIE_CONFORMANCE_ARGS)
 
 # An alias to run both Gateway API and Inference Extension conformance tests.

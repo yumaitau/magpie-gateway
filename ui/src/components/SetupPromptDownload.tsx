@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 
 import { type CatalogSelection, GatewayModelPicker } from '@/components/GatewayModelPicker';
 import { llmGatewayOrigin } from '@/gatewayUrls';
-import { useLlmConfigData } from '@/hooks';
+import { useLlmClientData, useRuntimeInfo } from '@/hooks';
 import { rolloutGuide, setupPrompt } from '@/setupPrompt';
 
 function download(name: string, content: string) {
@@ -15,7 +15,8 @@ function download(name: string, content: string) {
 }
 
 export function SetupPromptDownload() {
-	const { config, models, virtualModels, providers } = useLlmConfigData();
+	const { models, virtualModels, providers } = useLlmClientData();
+	const runtime = useRuntimeInfo();
 	const [client, setClient] = useState('This coding agent');
 	const [model, setModel] = useState('');
 	const [specificModel, setSpecificModel] = useState('');
@@ -23,7 +24,7 @@ export function SetupPromptDownload() {
 	const [gateway, setGateway] = useState<string | null>(null);
 	const [copied, setCopied] = useState('');
 	const promptRef = useRef<HTMLTextAreaElement>(null);
-	const origin = gateway ?? llmGatewayOrigin(config.data);
+	const origin = gateway ?? llmGatewayOrigin(runtime.data?.config?.endpoints.llm);
 	let validUrl = false;
 	try {
 		const url = new URL(origin);

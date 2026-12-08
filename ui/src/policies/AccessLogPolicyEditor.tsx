@@ -1,7 +1,8 @@
+import { Input } from 'antd';
 import { Database, ScrollText, Send } from 'lucide-react';
 import { useState } from 'react';
 
-import { UnsupportedYamlFallback } from '@/components/EditorContracts';
+import { UnsupportedInForm, useMergedEdits } from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { Field, FieldGroup } from '@/components/Primitives';
@@ -10,12 +11,11 @@ import { ListEditor } from '@/policies/ListEditor';
 import {
 	hasUnsupportedTarget,
 	KeyValueEditor,
-	targetFrom,
-	unsupportedTargetLabel
+	OptionCheckbox,
+	targetFrom
 } from '@/policies/PolicyFormControls';
 import { PolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import { otlpProtocolOptions } from '@/policies/TracingPolicyEditor';
 import type { SchemaHelp } from '@/schemaHelp';
 
@@ -42,44 +42,35 @@ export function AccessLogPolicyEditor(props: {
 	const [llmMode, setLlmMode] = useState<LlmMode>(original?.database?.llm ?? 'default');
 	const [databaseAdd, setDatabaseAdd] = useState(original?.database?.add ?? {});
 
-	if (original?.otlp && hasUnsupportedTarget(original.otlp)) {
-		return (
-			<UnsupportedYamlFallback
-				title="Unsupported OTLP target type"
-				value={original}
-				schema={props.help.node(['$defs', 'LoggingPolicy'])}
-				help={props.help}
-			>
-				OTLP export uses a {unsupportedTargetLabel(original.otlp)} target. The visual editor
-				currently supports host targets only.
-			</UnsupportedYamlFallback>
-		);
-	}
+	const merged = useMergedEdits(
+		original,
+		cleanEmpty({
+			preset: preset === 'otel' ? 'otel' : undefined,
+			filter: filter.trim(),
+			add: Object.keys(add).length ? add : undefined,
+			remove,
+			otlp: otlpEnabled
+				? ({
+						host: otlpHost.trim(),
+						protocol: otlpProtocol,
+						path: otlpProtocol === 'http' ? otlpPath.trim() : undefined,
+						filter: otlpFilter.trim()
+					} as OtlpLoggingConfig)
+				: undefined,
+			database:
+				llmMode !== 'default' || Object.keys(databaseAdd).length
+					? {
+							llm: llmMode === 'default' ? undefined : llmMode,
+							add: Object.keys(databaseAdd).length ? databaseAdd : undefined
+						}
+					: undefined
+		}) as LoggingPolicy
+	);
+	const policy = merged.value;
 
-	const policy = cleanEmpty({
-		...original,
-		preset: preset === 'otel' ? 'otel' : undefined,
-		filter: filter.trim(),
-		add: Object.keys(add).length ? add : undefined,
-		remove,
-		otlp: otlpEnabled
-			? ({
-					...original?.otlp,
-					host: otlpHost.trim(),
-					protocol: otlpProtocol,
-					path: otlpProtocol === 'http' ? otlpPath.trim() : undefined,
-					filter: otlpFilter.trim()
-				} as OtlpLoggingConfig)
-			: undefined,
-		database:
-			llmMode !== 'default' || Object.keys(databaseAdd).length
-				? {
-						...original?.database,
-						llm: llmMode === 'default' ? undefined : llmMode,
-						add: Object.keys(databaseAdd).length ? databaseAdd : undefined
-					}
-				: undefined
-	}) as LoggingPolicy;
+	if (original?.otlp && hasUnsupportedTarget(original.otlp)) {
+		return <UnsupportedInForm supports="OTLP export to a host target" />;
+	}
 
 	return (
 		<form
@@ -104,12 +95,9 @@ export function AccessLogPolicyEditor(props: {
 						value={preset}
 						options={[
 							{ value: 'default', label: 'Default', description: 'Human-oriented fields.' },
-							{
-								value: 'otel',
-								label: 'OpenTelemetry',
-								description: 'OTel-aligned HTTP field names.'
-							}
+							{ value: 'otel', label: 'OpenTelemetry' }
 						]}
+						schema={props.help.fieldNode<LoggingPolicy>('LoggingPolicy', 'preset')}
 						onChange={setPreset}
 					/>
 				</FieldGroup>
@@ -147,21 +135,16 @@ export function AccessLogPolicyEditor(props: {
 				title="OTLP export"
 				description="Send access logs to an OpenTelemetry collector."
 			>
-				<label className="config-option-row">
-					<input
-						type="checkbox"
-						checked={otlpEnabled}
-						onChange={event => setOtlpEnabled(event.target.checked)}
-					/>
-					<span>
-						<strong>Export logs over OTLP</strong>
-					</span>
-				</label>
+				<OptionCheckbox
+					checked={otlpEnabled}
+					onChange={setOtlpEnabled}
+					title="Export logs over OTLP"
+				/>
 				{otlpEnabled ? (
 					<>
 						<div className="form-grid">
 							<Field label="Collector host">
-								<input
+								<Input
 									value={otlpHost}
 									onChange={event => setOtlpHost(event.target.value)}
 									placeholder="localhost:4317"
@@ -175,6 +158,7 @@ export function AccessLogPolicyEditor(props: {
 									ariaLabel="OTLP protocol"
 									value={otlpProtocol}
 									options={otlpProtocolOptions}
+									schema={props.help.fieldNode<OtlpLoggingConfig>('OtlpLoggingConfig', 'protocol')}
 									onChange={setOtlpProtocol}
 								/>
 							</FieldGroup>
@@ -183,7 +167,7 @@ export function AccessLogPolicyEditor(props: {
 									label="Path"
 									tooltip={props.help.field<OtlpLoggingConfig>('OtlpLoggingConfig', 'path')}
 								>
-									<input
+									<Input
 										value={otlpPath}
 										onChange={event => setOtlpPath(event.target.value)}
 										placeholder="/v1/logs"
@@ -220,17 +204,10 @@ export function AccessLogPolicyEditor(props: {
 						value={llmMode}
 						options={[
 							{ value: 'default', label: 'Default' },
-							{
-								value: 'metadata',
-								label: 'Metadata',
-								description: 'Usage, timing, and cost without prompts or completions.'
-							},
-							{
-								value: 'full',
-								label: 'Full',
-								description: 'Also store prompt and completion content.'
-							}
+							{ value: 'metadata', label: 'Metadata' },
+							{ value: 'full', label: 'Full' }
 						]}
+						schema={props.help.fieldNode<LoggingPolicy>('LoggingPolicy', 'database.llm')}
 						onChange={setLlmMode}
 					/>
 				</FieldGroup>
@@ -244,7 +221,6 @@ export function AccessLogPolicyEditor(props: {
 					onChange={setDatabaseAdd}
 				/>
 			</PolicySection>
-			<ResultingYaml value={policy} />
 		</form>
 	);
 }

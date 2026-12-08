@@ -1,21 +1,20 @@
+import { Input } from 'antd';
 import { DatabaseZap, FileKey2, Globe2, KeyRound, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 
+import { LostFieldsWarning, useMergedEdits } from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
-import { Field, FieldGroup, StatusBanner } from '@/components/Primitives';
+import { Field, FieldGroup, SegmentedControl, StatusBanner } from '@/components/Primitives';
 import type { LocalMcpAuthentication } from '@/gateway-config';
 import { ListEditor } from '@/policies/ListEditor';
 import { PolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty, parseYamlText, toYamlMappingText } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import type { McpAuthenticationDraft } from '@/policies/types';
 import type { SchemaHelp } from '@/schemaHelp';
 
 type AuthMode = 'strict' | 'optional' | 'permissive';
 type JwksMode = 'url' | 'file' | 'inline';
-
-type FieldErrors = Partial<Record<'issuer' | 'jwks' | 'metadata', string>>;
 
 export function McpAuthenticationPolicyEditor(props: {
 	formId?: string;
@@ -40,9 +39,10 @@ export function McpAuthenticationPolicyEditor(props: {
 	const [resourceMetadata, setResourceMetadata] = useState(() =>
 		toYamlMappingText(props.authentication?.resourceMetadata)
 	);
-	const [errors, setErrors] = useState<FieldErrors>({});
+	const [metadataError, setMetadataError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const preview = safeBuild();
+	const merged = useMergedEdits(props.authentication, preview);
 
 	function build() {
 		return cleanEmpty({
@@ -59,30 +59,21 @@ export function McpAuthenticationPolicyEditor(props: {
 		try {
 			return build();
 		} catch {
-			return {
-				error: 'Resource metadata must be YAML and inline JWKS must be valid JSON.'
-			};
+			// Reported on save.
+			return undefined;
 		}
 	}
 
 	function save() {
 		try {
-			const nextErrors: FieldErrors = {};
-			if (!issuer.trim()) nextErrors.issuer = 'Issuer is required.';
-			if (!jwksValue.trim()) nextErrors.jwks = 'JWKS source is required.';
-			if (jwksMode === 'inline') JSON.parse(jwksValue);
-			if (resourceMetadata.trim()) {
-				const parsed = parseYamlText(resourceMetadata);
-				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-					nextErrors.metadata = 'Resource metadata must be a YAML mapping.';
-			}
-			setErrors(nextErrors);
-			if (Object.keys(nextErrors).length) {
-				setError('Fix the highlighted fields before saving.');
+			if (jwksMode === 'inline' && jwksValue.trim()) JSON.parse(jwksValue);
+			if (resourceMetadata.trim() && !isRecord(parseYamlText(resourceMetadata))) {
+				setMetadataError('Resource metadata must be a YAML mapping.');
 				return;
 			}
+			setMetadataError(null);
 			setError(null);
-			props.onSave(build());
+			props.onSave(merged.value as McpAuthenticationDraft);
 		} catch (err) {
 			setError(err instanceof Error ? err.message : 'Invalid MCP authentication policy');
 		}
@@ -97,6 +88,7 @@ export function McpAuthenticationPolicyEditor(props: {
 				save();
 			}}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			<PolicySection
 				icon={<ShieldCheck size={17} />}
 				title="Enforcement"
@@ -129,59 +121,30 @@ export function McpAuthenticationPolicyEditor(props: {
 					label="JWKS source"
 					tooltip={props.help.field<LocalMcpAuthentication>('LocalMcpAuthentication', 'jwks')}
 				>
-					<div className="segmented-control compact">
-						<button
-							className={jwksMode === 'url' ? 'active' : ''}
-							type="button"
-							onClick={() => {
-								setJwksMode('url');
-								setJwksValue('');
-							}}
-						>
-							Remote URL
-						</button>
-						<button
-							className={jwksMode === 'file' ? 'active' : ''}
-							type="button"
-							onClick={() => {
-								setJwksMode('file');
-								setJwksValue('');
-							}}
-						>
-							Local file
-						</button>
-						<button
-							className={jwksMode === 'inline' ? 'active' : ''}
-							type="button"
-							onClick={() => {
-								setJwksMode('inline');
-								setJwksValue('{\n  "keys": []\n}');
-							}}
-						>
-							Inline JSON
-						</button>
-					</div>
+					<SegmentedControl
+						ariaLabel="JWKS source"
+						value={jwksMode}
+						options={[
+							{ value: 'url', label: 'Remote URL' },
+							{ value: 'file', label: 'Local file' },
+							{ value: 'inline', label: 'Inline JSON' }
+						]}
+						onChange={mode => {
+							setJwksMode(mode);
+							setJwksValue(mode === 'inline' ? '{\n  "keys": []\n}' : '');
+						}}
+					/>
 				</FieldGroup>
 				{jwksMode === 'inline' ? (
-					<FieldGroup
-						label="Inline JWKS"
-						className={errors.jwks ? 'invalid' : undefined}
-						hint={errors.jwks}
-					>
-						<MiniMonacoEditor
-							language="json"
-							value={jwksValue}
-							invalid={Boolean(errors.jwks)}
-							onChange={setJwksValue}
-						/>
+					<FieldGroup label="Inline JWKS" path="jwks">
+						<MiniMonacoEditor language="json" value={jwksValue} onChange={setJwksValue} />
 					</FieldGroup>
 				) : (
 					<Field
 						label={jwksMode === 'url' ? 'JWKS URL' : 'JWKS file'}
-						className={errors.jwks ? 'invalid' : undefined}
-						hint={errors.jwks}
+						path={jwksMode === 'url' ? 'jwks.url' : 'jwks.file'}
 					>
-						<input
+						<Input
 							value={jwksValue}
 							onChange={event => setJwksValue(event.target.value)}
 							placeholder={
@@ -202,12 +165,10 @@ export function McpAuthenticationPolicyEditor(props: {
 				<Field
 					label="Issuer"
 					tooltip={props.help.field<LocalMcpAuthentication>('LocalMcpAuthentication', 'issuer')}
-					className={errors.issuer ? 'invalid' : undefined}
-					hint={errors.issuer}
+					path="issuer"
 				>
-					<input
+					<Input
 						value={issuer}
-						aria-invalid={Boolean(errors.issuer)}
 						onChange={event => setIssuer(event.target.value)}
 						placeholder="https://issuer.example.com"
 					/>
@@ -224,7 +185,7 @@ export function McpAuthenticationPolicyEditor(props: {
 					label="Client ID"
 					tooltip={props.help.field<LocalMcpAuthentication>('LocalMcpAuthentication', 'clientId')}
 				>
-					<input
+					<Input
 						value={clientId ?? ''}
 						onChange={event => setClientId(event.target.value)}
 						placeholder="optional OAuth client ID"
@@ -243,19 +204,19 @@ export function McpAuthenticationPolicyEditor(props: {
 						'LocalMcpAuthentication',
 						'resourceMetadata'
 					)}
-					className={errors.metadata ? 'invalid' : undefined}
-					hint={errors.metadata}
+					className={metadataError ? 'invalid' : undefined}
+					hint={metadataError ?? undefined}
+					path="resourceMetadata"
 				>
 					<MiniMonacoEditor
 						language="yaml"
 						value={resourceMetadata}
-						invalid={Boolean(errors.metadata)}
+						invalid={Boolean(metadataError)}
 						onChange={setResourceMetadata}
 					/>
 				</FieldGroup>
 			</PolicySection>
 
-			<ResultingYaml value={preview} />
 			{error ? (
 				<StatusBanner state="bad" title="Invalid MCP authentication policy">
 					{error}

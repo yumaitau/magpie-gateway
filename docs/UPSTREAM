@@ -2,7 +2,8 @@
 
 Remote: https://github.com/agentgateway/agentgateway.git
 Branch: main
-Commit: 85d1f087dd75140e44bda19452c4f3b7fb120e16
-Subject: Allow sending callout requests through CONNECT tunnel (#3864)
+Commit: 9dcde506a0cee4e442669001ff6ca34a7ec1971e
+Subject: otlp: add export controls (#4748)
 Imported: 2026-10-09
+Last synced: 2026-12-09
 Licence: Apache-2.0

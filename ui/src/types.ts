@@ -9,7 +9,7 @@ import type {
 	FileOrInline,
 	FilterOrPolicy,
 	CustomProvider as GeneratedCustomProvider,
-	LocalRateLimitPolicy as GeneratedLocalRateLimitPolicy,
+	LocalPolicyList_RateLimitSpec as GeneratedLocalRateLimitPolicy,
 	McpPrefixMode as GeneratedMcpPrefixMode,
 	McpStatefulMode as GeneratedMcpStatefulMode,
 	ProviderFormatConfig as GeneratedProviderFormatConfig,
@@ -28,6 +28,7 @@ import type {
 	LocalLLMPolicy,
 	LocalLLMProvider,
 	LocalLLMVirtualModel,
+	LocalMcpEndpoint,
 	LocalMcpTarget,
 	LocalOidcConfig,
 	LocalRoute,
@@ -108,8 +109,12 @@ export type McpTarget =
 	| ({ name: string; policies?: LocalMcpTarget['policies'] } & {
 			openapi: McpNetworkTarget & { schema: unknown };
 	  });
-export type McpConfig = Omit<LocalSimpleMcpConfig, 'targets'> & {
+export type McpEndpoint = Omit<LocalMcpEndpoint, 'targets'> & {
 	targets?: McpTarget[];
+};
+export type McpConfig = Omit<LocalSimpleMcpConfig, 'targets' | 'endpoints'> & {
+	targets?: McpTarget[];
+	endpoints?: McpEndpoint[];
 };
 export type GatewayConfig = Omit<LocalConfig, 'llm' | 'mcp'> & {
 	llm?: LlmConfig | null;
@@ -178,7 +183,14 @@ export interface AnalyticsSummaryRequest {
 	timeRange?: TimeRange;
 	filters?: LogFilters;
 	groupBy?: Array<{
-		field: 'provider' | 'requestModel' | 'responseModel' | 'httpStatus' | 'attributes';
+		field:
+			| 'provider'
+			| 'requestModel'
+			| 'responseModel'
+			| 'httpStatus'
+			| 'attributes'
+			| 'ttft'
+			| 'outputTokensPerSecond';
 		key?: string | null;
 	}>;
 	bucketCount?: number;
@@ -195,19 +207,31 @@ export interface TailEvent {
 	cursor: string;
 }
 
-export interface AnalyticsGroup {
-	group: Record<string, unknown>;
+export interface AnalyticsTotals {
 	requests: number;
 	totalTokens: number;
 	cost?: number | null;
+	inputTokens: number;
+	outputTokens: number;
+	errors: number;
+	durationMs: number;
+	ttftRequests: number;
+	ttftMs: number;
+	maxTtftMs: number;
+	generationTokens: number;
+	generationMs: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	reasoningTokens: number;
 }
 
-export interface AnalyticsTimeBucket {
+export interface AnalyticsGroup extends AnalyticsTotals {
+	group: Record<string, unknown>;
+}
+
+export interface AnalyticsTimeBucket extends AnalyticsTotals {
 	start: string;
 	group: Record<string, unknown>;
-	requests: number;
-	totalTokens: number;
-	cost?: number | null;
 }
 
 export interface AnalyticsSummaryResponse {

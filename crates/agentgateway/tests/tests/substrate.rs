@@ -1,18 +1,65 @@
+use std::net::SocketAddr;
+
 use agentgateway::test_helpers::{ateapimock, credprovidermock, oteltracemock};
-use agentgateway::transport::stream::TLSConnectionInfo;
+use agentgateway::transport::stream::{SocketType, TLSConnectionInfo};
 use agentgateway::transport::tls::TlsInfo;
 use agentgateway::types::agent::{Backend, BackendWithPolicies, BindMode, TunnelProtocol};
+use futures::FutureExt;
 use protos::ateapi::{
 	Actor, ActorState, ActorStatus, EgressPolicy, ResourceMetadata, ResumeActorResponse,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
+use tonic_types::{ErrorDetails, StatusExt};
 
 use crate::common::prelude::*;
 
 const ACTOR_UID: &str = "6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f";
 // Port 1 is privileged and outside the ephemeral range: nothing in the test process listens there.
 const UNREACHABLE_ADDR: &str = "127.0.0.1:1";
+
+#[test]
+fn substrate_control_api_wire_tags() {
+	// Canonical Substrate tags: Actor.status=5 and actor credential request fields=1,2,3.
+	let actor = <Actor as prost::Message>::decode(&b"\x2a\x04\x08\x02\x12\x00"[..]).unwrap();
+	let status = actor.status.unwrap();
+	assert_eq!(status.state, ActorState::Running as i32);
+	assert!(status.worker_assignment.is_some());
+
+	let request = protos::ateapi::MintActorJwtRequest {
+		actor: Some(protos::ateapi::ObjectRef {
+			atespace: "a".into(),
+			name: "b".into(),
+		}),
+		audiences: vec!["x".into()],
+		expiration_seconds: 1,
+		client_certificate_sha256: Vec::new(),
+	};
+	assert_eq!(
+		prost::Message::encode_to_vec(&request),
+		b"\x0a\x06\x0a\x01a\x12\x01b\x12\x01x\x18\x01",
+	);
+	let request = protos::ateapi::MintActorCertificateRequest {
+		actor: Some(protos::ateapi::ObjectRef {
+			atespace: "a".into(),
+			name: "b".into(),
+		}),
+		actor_uid: "uid-1".into(),
+		certificate_signing_request: vec![1, 2, 3],
+	};
+	assert_eq!(
+		prost::Message::encode_to_vec(&request),
+		b"\x0a\x06\x0a\x01a\x12\x01b\x12\x05uid-1\x1a\x03\x01\x02\x03",
+	);
+	let header = protos::ateapi::CredentialHeader {
+		token_exchange: Some(protos::ateapi::TokenExchangeSource {
+			token_url: "x".to_owned(),
+			..Default::default()
+		}),
+		..Default::default()
+	};
+	assert_eq!(prost::Message::encode_to_vec(&header), b"\x2a\x03\x0a\x01x");
+}
 
 async fn send_request(io: MemoryClient, method: Method, url: &str) -> Response {
 	let authority = url
@@ -47,13 +94,17 @@ struct IngressHandler {
 #[derive(Clone)]
 struct EgressHandler {
 	uid: &'static str,
-	state: ActorState,
+	state: Option<i32>,
 	error: Option<tonic::Code>,
 }
 
 #[derive(Clone)]
 struct CredentialEgressHandler {
 	policy: Result<EgressPolicy, tonic::Status>,
+	state: ActorState,
+	mint_calls: Option<Arc<AtomicUsize>>,
+	mint_delay: Duration,
+	jwt_expiration_seconds: i64,
 }
 
 #[async_trait::async_trait]
@@ -73,7 +124,7 @@ impl ateapimock::Handler for CredentialEgressHandler {
 				..Default::default()
 			}),
 			status: Some(ActorStatus {
-				state: ActorState::Running as i32,
+				state: self.state as i32,
 				worker_assignment: None,
 			}),
 		})
@@ -83,12 +134,37 @@ impl ateapimock::Handler for CredentialEgressHandler {
 		&mut self,
 		request: &protos::ateapi::GetActorEgressPolicyRequest,
 	) -> Result<EgressPolicy, tonic::Status> {
+		if request.name != "default" {
+			return Err(tonic::Status::invalid_argument("name must be default"));
+		}
 		let actor = request.actor.as_ref().unwrap();
 		assert_eq!(
 			(actor.atespace.as_str(), actor.name.as_str()),
 			("demo", "my-actor")
 		);
 		self.policy.clone()
+	}
+
+	async fn mint_actor_jwt(
+		&mut self,
+		request: &protos::ateapi::MintActorJwtRequest,
+	) -> Result<protos::ateapi::MintActorJwtResponse, tonic::Status> {
+		let actor = request.actor.as_ref().unwrap();
+		assert_eq!(
+			(actor.atespace.as_str(), actor.name.as_str()),
+			("demo", "my-actor")
+		);
+		assert_eq!(request.audiences, ["https://api.example.com"]);
+		assert_eq!(request.expiration_seconds, self.jwt_expiration_seconds);
+		self
+			.mint_calls
+			.as_ref()
+			.unwrap()
+			.fetch_add(1, Ordering::Relaxed);
+		tokio::time::sleep(self.mint_delay).await;
+		Ok(protos::ateapi::MintActorJwtResponse {
+			actor_jwt: "minted-actor-jwt".to_owned(),
+		})
 	}
 }
 
@@ -137,8 +213,8 @@ impl ateapimock::Handler for EgressHandler {
 				uid: self.uid.to_owned(),
 				..Default::default()
 			}),
-			status: Some(ActorStatus {
-				state: self.state as i32,
+			status: self.state.map(|state| ActorStatus {
+				state,
 				worker_assignment: None,
 			}),
 		})
@@ -164,7 +240,7 @@ impl ateapimock::Handler for IngressHandler {
 				status: Some(ActorStatus {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
-						worker_pod_ip: self.pod_ip.clone(),
+						worker_pod_ips: vec![self.pod_ip.clone()],
 					}),
 				}),
 			}),
@@ -181,6 +257,23 @@ struct ParkingHandler {
 	failure_code: tonic::Code,
 	entered: Option<Arc<Notify>>,
 	resumed: bool,
+}
+
+#[derive(Clone)]
+struct RejectedResumeHandler {
+	status: tonic::Status,
+	calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ateapimock::Handler for RejectedResumeHandler {
+	async fn resume_actor(
+		&mut self,
+		_request: &protos::ateapi::ResumeActorRequest,
+	) -> Result<ResumeActorResponse, tonic::Status> {
+		self.calls.fetch_add(1, Ordering::Relaxed);
+		Err(self.status.clone())
+	}
 }
 
 #[derive(Clone)]
@@ -215,7 +308,7 @@ impl ateapimock::Handler for SelectiveParkingHandler {
 				status: Some(ActorStatus {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
-						worker_pod_ip: self.pod_ip.clone(),
+						worker_pod_ips: vec![self.pod_ip.clone()],
 					}),
 				}),
 			}),
@@ -248,7 +341,7 @@ impl ateapimock::Handler for ParkingHandler {
 				status: Some(ActorStatus {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
-						worker_pod_ip: self.pod_ip.clone(),
+						worker_pod_ips: vec![self.pod_ip.clone()],
 					}),
 				}),
 				..Default::default()
@@ -428,7 +521,7 @@ async fn actor_ingress_propagates_trace_context_to_resume_actor() {
 	let spans = spans.lock().unwrap();
 	let resume_actor = spans
 		.iter()
-		.find(|span| span.name == "ateapi.Control/ResumeActor")
+		.find(|span| span.name == "substrate.ateapi.v1.Control/ResumeActor")
 		.expect("ResumeActor client span should be exported");
 	let request = spans
 		.iter()
@@ -503,7 +596,7 @@ async fn actor_ingress_sheds_when_request_parking_is_full() {
 			pod_ip: pod_ip.clone(),
 			calls: calls.clone(),
 			failures_before_success: 2,
-			failure_code: tonic::Code::FailedPrecondition,
+			failure_code: tonic::Code::ResourceExhausted,
 			entered: Some(entered.clone()),
 			resumed: true,
 		}
@@ -672,7 +765,10 @@ async fn resume_disposition_gateway(
 	gateway
 }
 
-async fn unreachable_actor_service_ingress_status(request_parking: Value) -> StatusCode {
+async fn actor_service_ingress_response(
+	api_address: SocketAddr,
+	request_parking: Value,
+) -> Response {
 	let dynamic = Backend::Dynamic(ResourceName::new("dynamic".into(), "".into()), None);
 	let mut gateway = setup_proxy_test("{}")
 		.unwrap()
@@ -682,7 +778,7 @@ async fn unreachable_actor_service_ingress_status(request_parking: Value) -> Sta
 	gateway
 		.attach_route_policy(json!({
 			"substrateIngress": {
-				"host": UNREACHABLE_ADDR,
+				"host": api_address.to_string(),
 				"connectTargetPort": 80,
 				"requestParking": request_parking,
 			}
@@ -694,26 +790,72 @@ async fn unreachable_actor_service_ingress_status(request_parking: Value) -> Sta
 		&actor_url("my-actor", "/"),
 	)
 	.await
-	.status()
 }
 
 #[tokio::test]
-async fn actor_ingress_reports_an_unreachable_actor_service_as_unavailable() {
-	assert_eq!(
-		unreachable_actor_service_ingress_status(json!({ "max": 0 })).await,
-		StatusCode::SERVICE_UNAVAILABLE,
-	);
-	// While parking, an unavailable service is retried until the budget runs out.
-	assert_eq!(
-		unreachable_actor_service_ingress_status(json!({
+async fn actor_ingress_rejections_match_substrate_contract() {
+	let response =
+		actor_service_ingress_response(UNREACHABLE_ADDR.parse().unwrap(), json!({ "max": 0 })).await;
+	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(response.headers()["ate-error-reason"], "API_UNAVAILABLE");
+
+	let api = ateapimock::AteApiMock::new(|| RejectedResumeHandler {
+		status: tonic::Status::unavailable("resume unavailable"),
+		calls: Default::default(),
+	})
+	.spawn()
+	.await;
+	let response = actor_service_ingress_response(
+		api.address,
+		json!({
 			"budget": "100ms",
 			"max": 1,
 			"retryInterval": "10ms",
 			"retryFactor": 1.0,
-		}))
-		.await,
-		StatusCode::GATEWAY_TIMEOUT,
+		}),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(response.headers()["ate-error-reason"], "API_UNAVAILABLE");
+
+	let status = tonic::Status::with_error_details(
+		tonic::Code::ResourceExhausted,
+		"resume refused",
+		ErrorDetails::with_error_info("NO_CAPACITY", "ate.dev", std::collections::HashMap::new()),
 	);
+	let api = ateapimock::AteApiMock::new(move || RejectedResumeHandler {
+		status: status.clone(),
+		calls: Default::default(),
+	})
+	.spawn()
+	.await;
+	let response = actor_service_ingress_response(api.address, json!({ "max": 0 })).await;
+	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(response.headers()["ate-error-reason"], "NO_CAPACITY");
+
+	let calls = Arc::new(AtomicUsize::new(0));
+	let api = ateapimock::AteApiMock::new({
+		let calls = calls.clone();
+		move || RejectedResumeHandler {
+			status: tonic::Status::failed_precondition("resume refused"),
+			calls: calls.clone(),
+		}
+	})
+	.spawn()
+	.await;
+	let response = actor_service_ingress_response(
+		api.address,
+		json!({
+			"budget": "100ms",
+			"max": 1,
+			"retryInterval": "10ms",
+			"retryFactor": 1.0,
+		}),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert!(!response.headers().contains_key("ate-error-reason"));
+	assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -1273,8 +1415,11 @@ async fn actor_ingress_reports_no_resume_when_the_resume_fails() {
 	assert_eq!(resumes, vec!["none"], "{events:#?}");
 }
 
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
-async fn actor_ingress_uses_the_original_connect_target_actor() {
+async fn actor_ingress_uses_the_original_connect_target_actor(#[case] http2: bool) {
 	let actor = simple_mock().await;
 	let calls = Arc::new(AtomicUsize::new(0));
 	let api = ateapimock::AteApiMock::new({
@@ -1313,31 +1458,56 @@ async fn actor_ingress_uses_the_original_connect_target_actor() {
 		}))
 		.await;
 
-	let mut io = gateway.serve_tunnel(strng::literal!("outer"));
+	let mut io = SocketType::Memory(gateway.serve_tunnel(strng::literal!("outer")));
 	let connect_target = "application.example:9090";
-	io.write_all(
+	let mut connection = None;
+	if http2 {
+		let (mut sender, driver) =
+			hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+				.handshake(hyper_util::rt::TokioIo::new(io))
+				.await
+				.unwrap();
+		connection = Some(tokio::spawn(driver));
+		let mut response = sender
+			.send_request(
+				::http::Request::builder()
+					.method(Method::CONNECT)
+					.uri(connect_target)
+					.header("ate-target-actor", "demo/my-actor")
+					.body(Body::empty())
+					.unwrap(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		io = SocketType::Upgraded(hyper_util::rt::TokioIo::new(
+			hyper::upgrade::on(&mut response).await.unwrap(),
+		));
+	} else {
+		io.write_all(
 	format!(
-		"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\nate-target-actor: demo/my-actor\r\n\r\n"
+		"CONNECT {connect_target} HTTP/1.1\r\nHost: unrelated.example:8080\r\nate-target-actor: demo/my-actor\r\n\r\n"
 	)
 	.as_bytes(),
 	)
 	.await
 	.unwrap();
-	let mut response = Vec::new();
-	loop {
-		let mut chunk = [0; 1024];
-		let n = io.read(&mut chunk).await.unwrap();
-		assert!(n > 0, "CONNECT response unexpectedly closed");
-		response.extend_from_slice(&chunk[..n]);
-		if response.windows(4).any(|window| window == b"\r\n\r\n") {
-			break;
+		let mut response = Vec::new();
+		loop {
+			let mut chunk = [0; 1024];
+			let n = io.read(&mut chunk).await.unwrap();
+			assert!(n > 0, "CONNECT response unexpectedly closed");
+			response.extend_from_slice(&chunk[..n]);
+			if response.windows(4).any(|window| window == b"\r\n\r\n") {
+				break;
+			}
 		}
+		assert!(
+			String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"),
+			"unexpected CONNECT response: {}",
+			String::from_utf8_lossy(&response),
+		);
 	}
-	assert!(
-		String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"),
-		"unexpected CONNECT response: {}",
-		String::from_utf8_lossy(&response),
-	);
 
 	// The re-entered request's Host is unrelated to the actor. Native ingress
 	// must use the original CONNECT routing header retained in SourceContext.
@@ -1360,6 +1530,9 @@ async fn actor_ingress_uses_the_original_connect_target_actor() {
 		actor_requests[0].headers.get("x-ate-target-port").unwrap(),
 		"9090"
 	);
+	if let Some(connection) = connection {
+		connection.abort();
+	}
 }
 
 #[tokio::test]
@@ -1631,7 +1804,7 @@ async fn substrate_egress_actor_resolution_refreshes_on_long_lived_tunnel() {
 		Some(TLSConnectionInfo {
 			src_identity: Some(TlsInfo {
 				certificate: Some(
-					actor_certificate("spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor").into(),
+					actor_certificate("spiffe://substrate-actor.local/worker-for-actor/demo/my-actor").into(),
 				),
 				..Default::default()
 			}),
@@ -1682,18 +1855,63 @@ async fn substrate_egress_actor_resolution_refreshes_on_long_lived_tunnel() {
 }
 
 async fn open_actor_egress_tunnel(gateway: &TestBind, port: u16) -> tokio::io::DuplexStream {
+	match open_actor_egress_tunnel_protocol(gateway, port, false).await {
+		tokio_util::either::Either::Left(io) => io,
+		tokio_util::either::Either::Right(_) => unreachable!(),
+	}
+}
+
+async fn open_actor_egress_tunnel_protocol(
+	gateway: &TestBind,
+	port: u16,
+	http2: bool,
+) -> tokio_util::either::Either<tokio::io::DuplexStream, TokioIo<hyper::upgrade::Upgraded>> {
+	open_named_actor_egress_tunnel(gateway, port, http2, "my-actor").await
+}
+
+async fn open_named_actor_egress_tunnel(
+	gateway: &TestBind,
+	port: u16,
+	http2: bool,
+	actor: &str,
+) -> tokio_util::either::Either<tokio::io::DuplexStream, TokioIo<hyper::upgrade::Upgraded>> {
 	let mut io = gateway.serve_tunnel_with_tls_info(
 		strng::literal!("outer"),
 		Some(TLSConnectionInfo {
 			src_identity: Some(TlsInfo {
 				certificate: Some(
-					actor_certificate("spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor").into(),
+					actor_certificate(&format!(
+						"spiffe://substrate-actor.local/worker-for-actor/demo/{actor}"
+					))
+					.into(),
 				),
 				..Default::default()
 			}),
 			..Default::default()
 		}),
 	);
+	if http2 {
+		let (mut sender, connection) =
+			hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+				.handshake(TokioIo::new(io))
+				.await
+				.unwrap();
+		tokio::spawn(connection);
+		let mut response = sender
+			.send_request(
+				::http::Request::builder()
+					.method(Method::CONNECT)
+					.uri(format!("127.0.0.2:{port}"))
+					.body(Body::empty())
+					.unwrap(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK);
+		return tokio_util::either::Either::Right(TokioIo::new(
+			hyper::upgrade::on(&mut response).await.unwrap(),
+		));
+	}
 	io.write_all(
 		format!("CONNECT 127.0.0.2:{port} HTTP/1.1\r\nHost: 127.0.0.2:{port}\r\n\r\n").as_bytes(),
 	)
@@ -1707,20 +1925,28 @@ async fn open_actor_egress_tunnel(gateway: &TestBind, port: u16) -> tokio::io::D
 		response.extend_from_slice(&buf[..n]);
 	}
 	assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"));
-	io
+	tokio_util::either::Either::Left(io)
 }
 
 #[cfg(feature = "crypto-aws-lc")]
 #[rstest::rstest]
-#[case(false, false)]
-#[case(false, true)]
-#[case(true, false)]
-#[case(true, true)]
+#[case(false, false, false, None)]
+#[case(false, true, false, None)]
+#[case(false, true, false, Some("0s"))]
+#[case(true, false, false, None)]
+#[case(true, true, false, None)]
+#[case(false, true, true, None)]
 #[tokio::test]
 async fn substrate_egress_replaces_only_requested_credentials(
 	#[case] https: bool,
 	#[case] placeholder: bool,
+	#[case] actor_jwt: bool,
+	#[case] cache_ttl: Option<&str>,
+	#[values(ActorState::Running, ActorState::Resuming)] state: ActorState,
+	#[values(false, true)] outer_http2: bool,
 ) {
+	let delayed_actor_jwt = actor_jwt && state == ActorState::Running;
+	let jwt_expiration_seconds = if delayed_actor_jwt { 3 } else { 600 };
 	let (upstream, backend_tls) = if https {
 		let (upstream, certs) = tls_mock().await;
 		let tls: agentgateway::http::backendtls::BackendTLS =
@@ -1740,7 +1966,16 @@ async fn substrate_egress_replaces_only_requested_credentials(
 		replace_headers: vec![protos::ateapi::CredentialHeader {
 			header: "authorization".to_owned(),
 			prefix: "Bearer ".to_owned(),
-			credential_uri: "ate-secret://kubernetes.io/default/upstream-token".to_owned(),
+			credential_uri: if actor_jwt {
+				String::new()
+			} else {
+				"ate-secret://kubernetes.io/default/upstream-token".to_owned()
+			},
+			actor_jwt: actor_jwt.then_some(protos::ateapi::ActorJwtSource {
+				audiences: vec!["https://api.example.com".to_owned()],
+				expiration_seconds: jwt_expiration_seconds,
+			}),
+			token_exchange: None,
 		}],
 	});
 	let ports = Some(protos::ateapi::Ports {
@@ -1753,6 +1988,7 @@ async fn substrate_egress_replaces_only_requested_credentials(
 				hostnames: vec!["localhost".to_owned()],
 				ports,
 				effects,
+				tls_effects: None,
 			}),
 			..Default::default()
 		}
@@ -1791,8 +2027,20 @@ async fn substrate_egress_replaces_only_requested_credentials(
 		rules: vec![fallback, rule],
 		..Default::default()
 	};
-	let api = ateapimock::AteApiMock::new(move || CredentialEgressHandler {
-		policy: Ok(policy.clone()),
+	let mint_calls = Arc::new(AtomicUsize::new(0));
+	let api = ateapimock::AteApiMock::new({
+		let mint_calls = mint_calls.clone();
+		move || CredentialEgressHandler {
+			policy: Ok(policy.clone()),
+			state,
+			mint_calls: actor_jwt.then(|| mint_calls.clone()),
+			mint_delay: if delayed_actor_jwt {
+				Duration::from_millis(1500)
+			} else {
+				Duration::ZERO
+			},
+			jwt_expiration_seconds,
+		}
 	})
 	.spawn()
 	.await;
@@ -1830,6 +2078,7 @@ async fn substrate_egress_replaces_only_requested_credentials(
 			} else {
 				ListenerProtocol::HTTP
 			},
+			..Default::default()
 		}]),
 	);
 	let mut gateway = crate::tests::dfp::setup_dfp_bind()
@@ -1850,24 +2099,33 @@ async fn substrate_egress_replaces_only_requested_credentials(
 		.with_connect_mode_on_port(agentgateway::types::frontend::ConnectMode::Tunnel, 15013);
 	gateway
 		.attach_frontend_policy(json!({
-			"substrateEgressActorResolution": { "host": api.address.to_string() }
+			"substrateEgressActorResolution": { "host": api.address.to_string() },
+			"accessLog": {
+				"add": {
+					"substrate.connect.authority": "destination.address + \":\" + string(destination.port)"
+				}
+			}
 		}))
 		.await;
+	let mut credential_provider_config = json!({
+		"uriAuthority": "kubernetes.io",
+		"target": { "host": credential_provider.address.to_string() }
+	});
+	if let Some(ttl) = cache_ttl {
+		credential_provider_config["cacheTtl"] = json!(ttl);
+	}
 	gateway
 		.attach_route_policy(json!({
 			"substrateEgress": {
 				"host": api.address.to_string(),
-				"credentialProviders": [{
-					"uriAuthority": "kubernetes.io",
-					"target": { "host": credential_provider.address.to_string() }
-				}]
+				"credentialProviders": [credential_provider_config]
 			}
 		}))
 		.await;
 
-	let io = open_actor_egress_tunnel(&gateway, port).await;
+	let io = open_actor_egress_tunnel_protocol(&gateway, port, outer_http2).await;
 
-	let path = format!("/substrate-egress-credentials-{https}-{placeholder}");
+	let path = format!("/substrate-egress-credentials-{https}-{placeholder}-{port}-{outer_http2}");
 	let authorization = if placeholder {
 		"AuThOrIzAtIoN: Bearer actor-supplied\r\n"
 	} else {
@@ -1916,35 +2174,86 @@ async fn substrate_egress_replaces_only_requested_credentials(
 
 	assert_eq!(
 		credential_calls.load(Ordering::Relaxed),
-		usize::from(placeholder)
+		usize::from(placeholder && !actor_jwt)
 	);
+	assert_eq!(
+		mint_calls.load(Ordering::Relaxed),
+		usize::from(placeholder && actor_jwt)
+	);
+	if delayed_actor_jwt {
+		tokio::time::sleep(Duration::from_millis(700)).await;
+		let io = open_actor_egress_tunnel_protocol(&gateway, port, outer_http2).await;
+		exchange(io, &request).await;
+		assert_eq!(mint_calls.load(Ordering::Relaxed), 2);
+	}
+	// A second request reuses the cached credential unless the provider's TTL is zero.
+	let repeated = placeholder && !actor_jwt && !https;
+	if repeated {
+		let io = open_actor_egress_tunnel_protocol(&gateway, port, outer_http2).await;
+		exchange(io, &request).await;
+		assert_eq!(
+			credential_calls.load(Ordering::Relaxed),
+			1 + usize::from(cache_ttl == Some("0s"))
+		);
+	}
 	let upstream_requests = upstream.received_requests().await.unwrap();
-	assert_eq!(upstream_requests.len(), 1);
+	assert_eq!(
+		upstream_requests.len(),
+		if delayed_actor_jwt || repeated { 2 } else { 1 }
+	);
 	assert_eq!(
 		upstream_requests[0]
 			.headers
 			.get("authorization")
 			.map(|v| v.to_str().unwrap()),
-		placeholder.then_some("Bearer injected-token")
+		placeholder.then_some(if actor_jwt {
+			"Bearer minted-actor-jwt"
+		} else {
+			"Bearer injected-token"
+		})
 	);
+	if actor_jwt {
+		return;
+	}
 	let log = find_request_log(&path).await;
 	assert_eq!(log["ate.actor.uid"].as_str(), Some("uid-1"), "{log:#?}");
 	assert_eq!(log["ate.actor.name"].as_str(), Some("my-actor"), "{log:#?}");
 	assert_eq!(log["ate.atespace"].as_str(), Some("demo"), "{log:#?}");
+	assert_eq!(
+		log["substrate.connect.authority"].as_str(),
+		Some(format!("127.0.0.2:{port}").as_str()),
+		"{log:#?}"
+	);
+	assert_eq!(log["http.status"].as_u64(), Some(200), "{log:#?}");
 }
 
 // Provide both TLS paths for the same name. The policy must choose between them,
 // even when the HTTPS listener is a more specific static listener match.
 async fn substrate_tls_gateway(
 	policy: Result<EgressPolicy, tonic::Status>,
+	state: ActorState,
 	upstream: std::net::SocketAddr,
 	root: Option<Vec<u8>>,
 ) -> (TestBind, agentgateway::test_helpers::MockInstance) {
 	let api = ateapimock::AteApiMock::new(move || CredentialEgressHandler {
 		policy: policy.clone(),
+		state,
+		mint_calls: None,
+		mint_delay: Duration::ZERO,
+		jwt_expiration_seconds: 600,
 	})
 	.spawn()
 	.await;
+	let gateway = substrate_tls_gateway_for_api(api.address, upstream, root, vec![]).await;
+	(gateway, api)
+}
+
+async fn substrate_tls_gateway_for_api(
+	api: SocketAddr,
+	upstream: SocketAddr,
+	root: Option<Vec<u8>>,
+	credential_providers: Vec<Value>,
+) -> TestBind {
 	let mut outer = simple_bind();
 	outer.key = strng::literal!("outer");
 	outer.address = "127.0.0.1:15013".parse().unwrap();
@@ -1965,18 +2274,21 @@ async fn substrate_tls_gateway(
 				name: Default::default(),
 				hostname: "localhost".into(),
 				protocol: ListenerProtocol::HTTPS(crate::tests::tls::test_server_tls_config()),
+				..Default::default()
 			},
 			Listener {
 				key: tls_listener.clone(),
 				name: Default::default(),
 				hostname: Default::default(),
 				protocol: ListenerProtocol::TLS(None),
+				..Default::default()
 			},
 			Listener {
 				key: tcp_listener.clone(),
 				name: Default::default(),
 				hostname: Default::default(),
 				protocol: ListenerProtocol::TCP,
+				..Default::default()
 			},
 		]),
 	);
@@ -2016,14 +2328,363 @@ async fn substrate_tls_gateway(
 		.with_connect_mode_on_port(agentgateway::types::frontend::ConnectMode::Tunnel, 15013);
 	gateway
 		.attach_frontend_policy(json!({
-				"substrateEgressActorResolution": { "host": api.address.to_string() },
+				"substrateEgressActorResolution": { "host": api.to_string() },
 				"tls": { "handshakeTimeout": "1s" }
 		}))
 		.await;
 	gateway
-		.attach_route_policy(json!({ "substrateEgress": { "host": api.address.to_string() } }))
+		.attach_route_policy(json!({
+			"substrateEgress": {
+				"host": api.to_string(),
+				"credentialProviders": credential_providers
+			}
+		}))
 		.await;
-	(gateway, api)
+	gateway
+}
+
+#[cfg(feature = "crypto-aws-lc")]
+#[rstest::rstest]
+#[case::actor_minted(Some(true), true)]
+#[case::credential_provider(Some(false), true)]
+#[case::tls_only(None, true)]
+#[case::untrusted_server(None, false)]
+#[tokio::test]
+async fn substrate_egress_presents_selected_client_certificate(
+	#[case] actor_minted: Option<bool>,
+	#[case] trust_server: bool,
+) {
+	use agentgateway::crypto::digest::sha256;
+	use agentgateway::crypto::{jwt, provider};
+	use base64::Engine as _;
+	use base64::prelude::BASE64_URL_SAFE_NO_PAD as B64;
+	use protos::{ateapi as api, credprovider as creds};
+
+	const URI: &str = "ate-secret://kubernetes.io/default/ns/cert/client.pem";
+
+	#[derive(Clone)]
+	struct Issuer {
+		ca: Arc<rcgen::Issuer<'static, rcgen::KeyPair>>,
+		issued: Arc<StdMutex<std::collections::HashMap<String, Vec<u8>>>>,
+		policy: EgressPolicy,
+	}
+
+	#[async_trait::async_trait]
+	impl ateapimock::Handler for Issuer {
+		async fn get_actor(&mut self, req: &api::GetActorRequest) -> Result<Actor, tonic::Status> {
+			Ok(Actor {
+				metadata: Some(ResourceMetadata {
+					uid: req.actor.as_ref().unwrap().name.clone(),
+					..Default::default()
+				}),
+				status: Some(ActorStatus {
+					state: ActorState::Running as i32,
+					..Default::default()
+				}),
+			})
+		}
+
+		async fn get_actor_egress_policy(
+			&mut self,
+			_req: &api::GetActorEgressPolicyRequest,
+		) -> Result<EgressPolicy, tonic::Status> {
+			Ok(self.policy.clone())
+		}
+
+		async fn mint_actor_certificate(
+			&mut self,
+			req: &api::MintActorCertificateRequest,
+		) -> Result<api::MintActorCertificateResponse, tonic::Status> {
+			let actor = req.actor.as_ref().unwrap();
+			let mut csr = rcgen::CertificateSigningRequestParams::from_der(
+				&req.certificate_signing_request.as_slice().into(),
+			)
+			.unwrap();
+			csr.params.subject_alt_names.push(rcgen::SanType::URI(
+				format!("spiffe://substrate-actor.local/actor/demo/{}", actor.name)
+					.try_into()
+					.unwrap(),
+			));
+			csr.params.not_before = std::time::SystemTime::now().into();
+			csr.params.not_after = csr.params.not_before + Duration::from_secs(3600);
+			csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+			let der = csr.signed_by(&self.ca).unwrap().der().to_vec();
+			self
+				.issued
+				.lock()
+				.unwrap()
+				.insert(actor.name.clone(), der.clone());
+			Ok(api::MintActorCertificateResponse {
+				actor_certificates: vec![der],
+			})
+		}
+
+		async fn mint_actor_jwt(
+			&mut self,
+			req: &api::MintActorJwtRequest,
+		) -> Result<api::MintActorJwtResponse, tonic::Status> {
+			let claims = if req.client_certificate_sha256.is_empty() {
+				json!({})
+			} else {
+				json!({ "cnf": { "x5t#S256": B64.encode(&req.client_certificate_sha256) } })
+			};
+			Ok(api::MintActorJwtResponse {
+				actor_jwt: jsonwebtoken::encode(
+					&jsonwebtoken::Header::default(),
+					&claims,
+					&jsonwebtoken::EncodingKey::from_secret(b"substrate egress test signing key"),
+				)
+				.unwrap(),
+			})
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl credprovidermock::Handler for Issuer {
+		async fn fetch_secret(
+			&mut self,
+			req: &creds::FetchSecretRequest,
+		) -> Result<creds::FetchSecretResponse, tonic::Status> {
+			assert_eq!(req.uri, URI);
+			let actor = req
+				.actor_spiffe_id
+				.strip_prefix("spiffe://substrate-actor.local/actor/demo/")
+				.unwrap();
+			let mut params = rcgen::CertificateParams::default();
+			params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+			let key = rcgen::KeyPair::generate().unwrap();
+			let cert = params.signed_by(&key, &self.ca).unwrap();
+			self
+				.issued
+				.lock()
+				.unwrap()
+				.insert(actor.to_owned(), cert.der().to_vec());
+			Ok(creds::FetchSecretResponse {
+				opaque_bytes: format!("{}{}", cert.pem(), key.serialize_pem()).into_bytes(),
+			})
+		}
+	}
+
+	jwt::init();
+	let mut ca_params = rcgen::CertificateParams::default();
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	let ca_key = rcgen::KeyPair::generate().unwrap();
+	let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+	let ca = Arc::new(rcgen::Issuer::new(ca_params, ca_key));
+	let server_key = rcgen::KeyPair::generate().unwrap();
+	let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+		.unwrap()
+		.signed_by(&server_key, &ca)
+		.unwrap();
+	let mut roots = rustls::RootCertStore::empty();
+	roots.add(ca_cert.der().clone()).unwrap();
+	let verifier =
+		rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+			.build()
+			.unwrap();
+	let server_tls = rustls::ServerConfig::builder_with_provider(provider())
+		.with_safe_default_protocol_versions()
+		.unwrap();
+	let server_tls = if actor_minted.is_some() {
+		server_tls.with_client_cert_verifier(verifier)
+	} else {
+		server_tls.with_no_client_auth()
+	};
+	let server_tls = server_tls
+		.with_single_cert(
+			vec![server_cert.der().clone()],
+			rustls_pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+		)
+		.unwrap();
+	let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream = listener.local_addr().unwrap();
+	let mut server = tokio::task::JoinSet::new();
+	server.spawn(async move {
+		let mut connections = tokio::task::JoinSet::new();
+		for connection_id in 0..=u64::MAX {
+			let (tcp, _) = listener.accept().await.unwrap();
+			let acceptor = acceptor.clone();
+			connections.spawn(async move {
+				let Ok(tls) = acceptor.accept(tcp).await else {
+					return;
+				};
+				let peer = tls
+					.get_ref()
+					.1
+					.peer_certificates()
+					.map(|chain| B64.encode(&chain[0]));
+				let _ = hyper::server::conn::http1::Builder::new()
+					.serve_connection(
+						TokioIo::new(tls),
+						service_fn(|req: http::Request<hyper::body::Incoming>| {
+							let body = json!({
+								"peer": peer,
+								"authorization": req.headers().get(header::AUTHORIZATION).map(|h| h.to_str().unwrap()),
+								"connection": connection_id,
+							})
+							.to_string();
+							async move { Ok::<_, Infallible>(Response::new(Body::from(body))) }
+						}),
+					)
+					.await;
+			});
+		}
+	});
+
+	use api::client_certificate_source::Source;
+	let source = actor_minted.map(|actor_minted| {
+		if actor_minted {
+			Source::ActorCertificate(api::ActorClientCertificateSource {
+				key_type: api::ActorCertificateKeyType::EcdsaP384.into(),
+			})
+		} else {
+			Source::CredentialProviderBundle(protos::ateapi::ClientCertificateProviderBundle {
+				credential_uri: URI.to_owned(),
+			})
+		}
+	});
+	let effects = Some(api::HttpRuleEffects {
+		replace_headers: vec![api::CredentialHeader {
+			header: "authorization".to_owned(),
+			prefix: "Bearer ".to_owned(),
+			actor_jwt: Some(api::ActorJwtSource {
+				audiences: vec!["https://localhost".to_owned()],
+				expiration_seconds: 600,
+			}),
+			..Default::default()
+		}],
+	});
+	let original_port = upstream.port();
+	let rule = api::EgressRule {
+		https: Some(api::HttpsRule {
+			hostnames: vec!["localhost".to_owned()],
+			ports: Some(api::Ports {
+				numbers: vec![original_port.into()],
+				..Default::default()
+			}),
+			effects,
+			tls_effects: Some(api::HttpsUpstreamTlsEffects {
+				client_certificate: source.map(|source| api::ClientCertificateSource {
+					source: Some(source),
+				}),
+			}),
+		}),
+		..Default::default()
+	};
+	let issuer = Issuer {
+		ca,
+		issued: Default::default(),
+		policy: EgressPolicy {
+			rules: vec![rule],
+			..Default::default()
+		},
+	};
+	let control = ateapimock::AteApiMock::new({
+		let issuer = issuer.clone();
+		move || issuer.clone()
+	})
+	.spawn()
+	.await;
+	let credential_provider = credprovidermock::CredentialProviderMock::new({
+		let issuer = issuer.clone();
+		move || issuer.clone()
+	})
+	.spawn()
+	.await;
+	let gateway = substrate_tls_gateway_for_api(
+		control.address,
+		upstream,
+		trust_server.then(|| ca_cert.pem().into_bytes()),
+		vec![json!({
+			"uriAuthority": "kubernetes.io",
+			"target": { "host": credential_provider.address.to_string() }
+		})],
+	)
+	.await;
+	let downstream_tls = agentgateway::http::backendtls::ResolvedBackendTLS {
+		root: Some(include_bytes!("../../../../examples/mcp-tls/certs/ca-cert.pem").to_vec()),
+		insecure_host: true,
+		alpn: Some(vec!["http/1.1".to_owned()]),
+		..Default::default()
+	}
+	.try_into()
+	.unwrap();
+	let connector = tokio_rustls::TlsConnector::from(downstream_tls.base_config().config);
+
+	let exchange = async |actor: &str| {
+		let io = open_named_actor_egress_tunnel(&gateway, original_port, false, actor).await;
+		let io = connector
+			.connect("localhost".try_into().unwrap(), io)
+			.await
+			.unwrap();
+		let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+			.await
+			.unwrap();
+		let mut downstream = tokio::task::JoinSet::new();
+		downstream.spawn(connection);
+		let response = sender
+			.send_request(
+				http::Request::builder()
+					.uri("/client-certificate")
+					.header(header::HOST, "localhost:1")
+					.header(header::AUTHORIZATION, "Bearer placeholder")
+					.body(Body::empty())
+					.unwrap(),
+			)
+			.await
+			.unwrap();
+		let status = response.status();
+		let body = response.into_body().collect().await.unwrap().to_bytes();
+		if !trust_server {
+			assert_eq!(
+				status,
+				StatusCode::SERVICE_UNAVAILABLE,
+				"{}",
+				String::from_utf8_lossy(&body)
+			);
+			return (0, None);
+		}
+		assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+		let observed: Value = serde_json::from_slice(&body).unwrap();
+		let peer = observed["peer"]
+			.as_str()
+			.map(|peer| B64.decode(peer).unwrap());
+		let token = observed["authorization"]
+			.as_str()
+			.unwrap()
+			.strip_prefix("Bearer ")
+			.unwrap();
+		let claims: Value =
+			serde_json::from_slice(&B64.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
+		if let Some(peer) = &peer {
+			assert_eq!(peer, &issuer.issued.lock().unwrap()[actor]);
+			assert_eq!(claims["cnf"]["x5t#S256"], B64.encode(sha256(peer)));
+		} else {
+			assert!(actor_minted.is_none());
+			assert!(claims.get("cnf").is_none());
+			assert!(issuer.issued.lock().unwrap().is_empty());
+		}
+		(observed["connection"].as_u64().unwrap(), peer)
+	};
+
+	tokio::time::timeout(Duration::from_secs(10), async {
+		let first = exchange("my-actor").await;
+		if !trust_server {
+			return;
+		}
+		assert_eq!(exchange("my-actor").await, first);
+		let second = exchange("other-actor").await;
+		if actor_minted.is_some() {
+			assert_ne!(second.0, first.0);
+			assert_ne!(second.1, first.1);
+		} else {
+			assert_eq!(second, first);
+		}
+		assert_eq!(exchange("my-actor").await, first);
+	})
+	.await
+	.expect("timed out testing intercepted HTTPS with client authentication");
 }
 
 #[cfg(feature = "crypto-aws-lc")]
@@ -2037,6 +2698,7 @@ async fn substrate_egress_selects_tls_from_policy_and_rechecks_http(
 	#[case] intercept: bool,
 	#[case] allowed_request: bool,
 	#[case] use_connect_ip: bool,
+	#[values(ActorState::Running, ActorState::Resuming)] state: ActorState,
 ) {
 	let (upstream, certs) = tls_mock().await;
 	let port = upstream.address().port();
@@ -2064,6 +2726,7 @@ async fn substrate_egress_selects_tls_from_policy_and_rechecks_http(
 					hostnames,
 					ports,
 					effects: None,
+					tls_effects: None,
 				}),
 				..Default::default()
 			},
@@ -2072,6 +2735,7 @@ async fn substrate_egress_selects_tls_from_policy_and_rechecks_http(
 	};
 	let (gateway, _api) = substrate_tls_gateway(
 		Ok(policy),
+		state,
 		*upstream.address(),
 		Some(certs.root_cert.pem().into_bytes()),
 	)
@@ -2154,12 +2818,20 @@ async fn substrate_egress_selects_tls_from_policy_and_rechecks_http(
 #[rstest::rstest]
 #[case(false, "websocket")]
 #[case(true, "websocket")]
+#[case(false, "WebSocket")]
+#[case(true, "WebSocket")]
+#[case(false, "h2c\r\nUpgrade: websocket")]
+#[case(true, "h2c\r\nUpgrade: websocket")]
+#[case(false, "CONNECT")]
+#[case(true, "CONNECT")]
 #[case(false, "custom-protocol")]
 #[case(true, "custom-protocol")]
 #[tokio::test]
-async fn substrate_egress_denies_http_upgrades_without_dialing(
+async fn substrate_egress_allows_websockets_and_denies_other_upgrades(
 	#[case] https: bool,
 	#[case] upgrade: &str,
+	#[values(false, true)] rejection_route: bool,
+	#[values(false, true)] policy_allowed: bool,
 ) {
 	let (upstream, root) = if https {
 		let (upstream, certs) = tls_mock().await;
@@ -2192,6 +2864,7 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 				hostnames: vec!["localhost".to_owned()],
 				ports,
 				effects: None,
+				tls_effects: None,
 			}),
 			..Default::default()
 		}
@@ -2205,15 +2878,33 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 			..Default::default()
 		}
 	};
-	let (gateway, _api) = substrate_tls_gateway(
+	let (mut gateway, _api) = substrate_tls_gateway(
 		Ok(EgressPolicy {
-			rules: vec![rule],
+			rules: if policy_allowed { vec![rule] } else { vec![] },
 			..Default::default()
 		}),
+		ActorState::Running,
 		address,
 		root,
 	)
 	.await;
+	if rejection_route {
+		gateway
+			.attach_route(json!({
+				"name": "reject-upgrades",
+				"matches": if upgrade == "CONNECT" { json!([{ "method": "CONNECT" }]) } else { json!([{
+					"path": { "exact": format!("/upgrade-{port}-true") },
+					"headers": [{ "name": "upgrade", "value": { "regex": ".+" } }]
+				}]) },
+				"policies": {
+					"directResponse": {
+						"status": 403,
+						"body": "WebSocket egress is not supported"
+					}
+				}
+			}))
+			.await;
+	}
 	let gateway = if https {
 		gateway
 	} else {
@@ -2233,19 +2924,39 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 			assert_ne!(n, 0, "connection closed before HTTP response headers");
 			response.extend_from_slice(&buf[..n]);
 		}
+		let headers_end = response.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+		let content_length = std::str::from_utf8(&response[..headers_end])
+			.unwrap()
+			.lines()
+			.filter_map(|line| line.split_once(':'))
+			.find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+			.map(|(_, value)| value.trim().parse::<usize>().unwrap())
+			.expect("response has a content length");
+		let received = response.len();
+		response.resize(headers_end + content_length, 0);
+		io.read_exact(&mut response[received..]).await.unwrap();
 		response
 	}
 
+	let websocket = upgrade.eq_ignore_ascii_case("websocket");
 	for upgrading in [false, true] {
+		let path = format!("/upgrade-{port}-{upgrading}");
+		let connect_host = format!("connect-{port}.example");
 		let io = open_actor_egress_tunnel(&gateway, port).await;
 		let headers = if upgrading {
 			format!(
-				"Connection: keep-alive, UpGrAdE\r\nUpGrAdE: {upgrade}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+				"Connection: close, UpGrAdE\r\nUpGrAdE: {upgrade}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
 			)
 		} else {
 			"Connection: close\r\n".to_owned()
 		};
-		let request = format!("GET /upgrade HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+		let request = if upgrading && upgrade == "CONNECT" {
+			format!(
+				"CONNECT {connect_host}:443 HTTP/1.1\r\nHost: {connect_host}:443\r\nConnection: close\r\n\r\n"
+			)
+		} else {
+			format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n")
+		};
 		let response = tokio::time::timeout(Duration::from_secs(3), async {
 			if https {
 				let tls: agentgateway::http::backendtls::BackendTLS =
@@ -2256,13 +2967,17 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 					}
 					.try_into()
 					.unwrap();
-				let io = tokio_rustls::TlsConnector::from(tls.base_config().config)
+				let handshake = tokio_rustls::TlsConnector::from(tls.base_config().config)
 					.connect(
 						rustls_pki_types::ServerName::try_from("localhost").unwrap(),
 						io,
 					)
-					.await
-					.unwrap();
+					.await;
+				if !policy_allowed {
+					assert!(handshake.is_err(), "denied TLS handshake completed");
+					return Vec::new();
+				}
+				let io = handshake.unwrap();
 				exchange(io, &request).await
 			} else {
 				exchange(io, &request).await
@@ -2270,27 +2985,56 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 		})
 		.await
 		.expect("timed out waiting for HTTP response");
-		let expected = if upgrading {
-			"HTTP/1.1 403 Forbidden\r\n"
-		} else {
+		if https && !policy_allowed {
+			assert!(response.is_empty());
+			assert!(
+				tokio::time::timeout(Duration::from_millis(50), connections.recv())
+					.await
+					.is_err(),
+				"denied TLS opened an upstream connection"
+			);
+			assert!(upstream.received_requests().await.unwrap().is_empty());
+			continue;
+		}
+		let forwarded = policy_allowed && (!upgrading || (websocket && !rejection_route));
+		let expected = if forwarded {
 			"HTTP/1.1 200 OK\r\n"
+		} else {
+			"HTTP/1.1 403 Forbidden\r\n"
 		};
 		assert!(
 			response.starts_with(expected.as_bytes()),
 			"{}",
 			String::from_utf8_lossy(&response)
 		);
-		if upgrading {
+		if !forwarded {
+			let body = response
+				.split_at(response.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4)
+				.1;
+			let expected =
+				if (!upgrading && !policy_allowed) || (websocket && (!policy_allowed || rejection_route)) {
+					"actor egress policy denied"
+				} else if upgrade == "CONNECT" {
+					"CONNECT egress is not supported"
+				} else {
+					"Only WebSocket upgrades are supported for actor egress"
+				};
+			assert_eq!(body, expected.as_bytes());
+		}
+		if !forwarded {
 			assert!(
 				tokio::time::timeout(Duration::from_millis(50), connections.recv())
 					.await
 					.is_err(),
 				"denied upgrade opened an upstream connection"
 			);
-		} else {
+		} else if !upgrading {
 			connections.recv().await.unwrap();
 		}
-		assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+		assert_eq!(
+			upstream.received_requests().await.unwrap().len(),
+			usize::from(policy_allowed) + usize::from(upgrading && forwarded)
+		);
 	}
 	forwarder.abort();
 }
@@ -2298,8 +3042,8 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 #[cfg(feature = "crypto-aws-lc")]
 #[rstest::rstest]
 #[case("unmatched-sni")]
-#[case("unmatched-sni-allowed-authority")]
 #[case("unmatched-port")]
+#[case("passthrough-port")]
 #[case("empty-policy")]
 #[case("http-rule")]
 #[case("before-network-authorization")]
@@ -2309,19 +3053,20 @@ async fn substrate_egress_denies_http_upgrades_without_dialing(
 #[case("before-cors")]
 #[case("before-route-match")]
 #[tokio::test]
-async fn substrate_egress_https_denial_returns_403_without_dialing(
+async fn substrate_egress_tls_denial_closes_at_client_hello_without_dialing(
 	#[case] kind: &str,
 	#[values(false, true)] http2: bool,
 ) {
 	let (upstream, certs) = tls_mock().await;
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
 	let address = listener.local_addr().unwrap();
 	let port = address.port();
 	let upstream_address = *upstream.address();
 	let (connected, mut connections) = tokio::sync::mpsc::unbounded_channel();
-	let forwarder = tokio::spawn(async move {
+	let forwarding_listener = listener.clone();
+	let mut forwarder = tokio::spawn(async move {
 		loop {
-			let (mut downstream, _) = listener.accept().await.unwrap();
+			let (mut downstream, _) = forwarding_listener.accept().await.unwrap();
 			connected.send(()).unwrap();
 			tokio::spawn(async move {
 				let mut upstream = TcpStream::connect(upstream_address).await.unwrap();
@@ -2332,7 +3077,7 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 
 	let authz = simple_mock().await;
 
-	// The same destination must work when allowed, then return an HTTP denial
+	// The same destination must work when allowed, then fail the TLS handshake
 	// without even opening a TCP connection when its policy disallows it.
 	for allowed in [true, false] {
 		let hostname = if !allowed && kind.starts_with("unmatched-sni") {
@@ -2340,7 +3085,7 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 		} else {
 			"localhost"
 		};
-		let rule_port = if !allowed && kind == "unmatched-port" {
+		let rule_port = if !allowed && matches!(kind, "unmatched-port" | "passthrough-port") {
 			if port == 443 { 444 } else { 443 }
 		} else {
 			port
@@ -2349,7 +3094,15 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 			numbers: vec![i32::from(rule_port)],
 			..Default::default()
 		});
-		let rule = if !allowed && kind == "http-rule" {
+		let rule = if !allowed && kind == "passthrough-port" {
+			protos::ateapi::EgressRule {
+				tls_passthrough: Some(protos::ateapi::TlsPassthroughRule {
+					hostnames: vec![hostname.to_owned()],
+					ports,
+				}),
+				..Default::default()
+			}
+		} else if !allowed && kind == "http-rule" {
 			protos::ateapi::EgressRule {
 				http: Some(protos::ateapi::HttpRule {
 					hostnames: vec![hostname.to_owned()],
@@ -2364,6 +3117,7 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 					hostnames: vec![hostname.to_owned()],
 					ports,
 					effects: None,
+					tls_effects: None,
 				}),
 				..Default::default()
 			}
@@ -2378,6 +3132,7 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 		};
 		let (mut gateway, _api) = substrate_tls_gateway(
 			Ok(policy),
+			ActorState::Running,
 			address,
 			Some(certs.root_cert.pem().into_bytes()),
 		)
@@ -2389,14 +3144,17 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 		match kind {
 			"before-network-authorization" => {
 				gateway
-					.attach_frontend_policy(json!({
-						"networkAuthorization": { "rules": [if allowed { "true" } else { "false" }] }
-					}))
+					.attach_frontend_policy_with_port(
+						json!({
+							"networkAuthorization": { "rules": [if allowed { "true" } else { "false" }] }
+						}),
+						Some(port),
+					)
 					.await;
 			},
 			"before-network-ext-authz" => {
 				gateway
-					.attach_frontend_policy(json!({ "networkExtAuthz": authz_policy }))
+					.attach_frontend_policy_with_port(json!({ "networkExtAuthz": authz_policy }), Some(port))
 					.await;
 			},
 			"before-gateway-ext-authz" => {
@@ -2438,20 +3196,36 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 			),
 		)
 		.await
-		.expect("TLS handshake timed out")
-		.expect("gateway must complete TLS for HTTPS denial");
-		let authority = if !allowed && kind == "unmatched-sni-allowed-authority" {
-			hostname
-		} else {
-			"localhost"
-		};
-		let preflight = !allowed && kind == "before-cors";
+		.expect("TLS handshake timed out");
+		if !allowed {
+			let err = io.expect_err("gateway must reject denied TLS at ClientHello");
+			assert!(
+				matches!(
+					err.kind(),
+					std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+				),
+				"expected connection closure at ClientHello, got {err}"
+			);
+			assert!(
+				connections.try_recv().is_err(),
+				"denied TLS opened an upstream connection"
+			);
+			assert!(
+				listener.accept().now_or_never().is_none(),
+				"denied TLS queued an upstream connection"
+			);
+			assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+			assert_eq!(
+				authz.received_requests().await.unwrap().len(),
+				usize::from(kind.ends_with("ext-authz")),
+				"denied TLS must not call auth services"
+			);
+			continue;
+		}
+		let io = io.expect("allowed TLS handshake failed");
+		let authority = "localhost";
 		let request = ::http::Request::builder()
-			.method(if preflight {
-				Method::OPTIONS
-			} else {
-				Method::GET
-			})
+			.method(Method::GET)
 			.uri(format!("https://{authority}/https-denial"))
 			.header(header::HOST, authority)
 			.header(header::ORIGIN, "http://example.com")
@@ -2477,34 +3251,18 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 		})
 		.await
 		.unwrap();
-		assert_eq!(
-			response.status(),
-			if allowed {
-				StatusCode::OK
-			} else {
-				StatusCode::FORBIDDEN
-			}
-		);
+		assert_eq!(response.status(), StatusCode::OK);
 		if kind == "before-cors" {
 			assert_eq!(
 				response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-				allowed.then_some(&::http::HeaderValue::from_static("http://example.com"))
+				Some(&::http::HeaderValue::from_static("http://example.com"))
 			);
 		}
 		tokio::time::timeout(Duration::from_secs(3), response.into_body().collect())
 			.await
 			.unwrap()
 			.unwrap();
-		if allowed {
-			connections.recv().await.unwrap();
-		} else {
-			assert!(
-				tokio::time::timeout(Duration::from_millis(50), connections.recv())
-					.await
-					.is_err(),
-				"denied HTTPS opened an upstream connection"
-			);
-		}
+		connections.recv().await.unwrap();
 		assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
 		assert_eq!(
 			authz.received_requests().await.unwrap().len(),
@@ -2512,8 +3270,11 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 			"denied HTTPS must not call auth services"
 		);
 		connection.abort();
+		// Keep the listener open, but stop accepting before testing denial so
+		// an upstream dial cannot hide behind a delayed accept notification.
+		forwarder.abort();
+		assert!((&mut forwarder).await.unwrap_err().is_cancelled());
 	}
-	forwarder.abort();
 }
 
 #[cfg(feature = "crypto-aws-lc")]
@@ -2523,9 +3284,13 @@ async fn substrate_egress_https_denial_returns_403_without_dialing(
 #[case("missing-sni")]
 #[case("missing-https-listener")]
 #[case("api-unavailable")]
+#[case("missing-policy")]
 #[case("static-backend")]
 #[tokio::test]
-async fn substrate_egress_rejects_unrecognized_or_unauthorized_connections(#[case] kind: &str) {
+async fn substrate_egress_rejects_unrecognized_or_unauthorized_connections(
+	#[case] kind: &str,
+	#[values(ActorState::Running, ActorState::Resuming)] state: ActorState,
+) {
 	let (upstream, _certs) = tls_mock().await;
 	let raw_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = if matches!(kind, "opaque" | "server-first" | "static-backend") {
@@ -2547,13 +3312,15 @@ async fn substrate_egress_rejects_unrecognized_or_unauthorized_connections(#[cas
 	};
 	let policy = if kind == "api-unavailable" {
 		Err(tonic::Status::unavailable("control API unavailable"))
+	} else if kind == "missing-policy" {
+		Err(tonic::Status::not_found("actor has no egress policy"))
 	} else {
 		Ok(EgressPolicy {
 			rules: vec![rule],
 			..Default::default()
 		})
 	};
-	let (gateway, _api) = substrate_tls_gateway(policy, address, None).await;
+	let (gateway, _api) = substrate_tls_gateway(policy, state, address, None).await;
 	let gateway = if kind == "static-backend" {
 		gateway.with_raw_backend(BackendWithPolicies {
 			backend: Backend::Opaque(
@@ -2738,6 +3505,8 @@ async fn substrate_egress_propagates_trace_context_to_policy_and_credential_call
 						header: "authorization".to_owned(),
 						prefix: "Bearer ".to_owned(),
 						credential_uri: "ate-secret://kubernetes.io/default/upstream-token".to_owned(),
+						actor_jwt: None,
+						token_exchange: None,
 					}],
 				}),
 			}),
@@ -2752,6 +3521,10 @@ async fn substrate_egress_propagates_trace_context_to_policy_and_credential_call
 			Traceparents::new(
 				CredentialEgressHandler {
 					policy: Ok(policy.clone()),
+					state: ActorState::Running,
+					mint_calls: None,
+					mint_delay: Duration::ZERO,
+					jwt_expiration_seconds: 600,
 				},
 				seen.clone(),
 			)
@@ -2808,7 +3581,7 @@ async fn substrate_egress_propagates_trace_context_to_policy_and_credential_call
 		Some(TLSConnectionInfo {
 			src_identity: Some(TlsInfo {
 				certificate: Some(
-					actor_certificate("spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor").into(),
+					actor_certificate("spiffe://substrate-actor.local/worker-for-actor/demo/my-actor").into(),
 				),
 				..Default::default()
 			}),
@@ -2870,8 +3643,8 @@ async fn substrate_egress_propagates_trace_context_to_policy_and_credential_call
 		.expect("request span should be exported");
 	for (method, tp) in &seen {
 		let path = match *method {
-			"GetActorEgressPolicy" => "/ateapi.Control/GetActorEgressPolicy",
-			"FetchSecret" => "/credprovider.CredentialProvider/FetchSecret",
+			"GetActorEgressPolicy" => "/substrate.ateapi.v1.Control/GetActorEgressPolicy",
+			"FetchSecret" => "/substrate.credprovider.v1.CredentialProvider/FetchSecret",
 			other => panic!("unexpected method {other}"),
 		};
 		let span = spans
@@ -2898,7 +3671,7 @@ async fn substrate_egress_propagates_trace_context_to_policy_and_credential_call
 
 #[tokio::test]
 async fn substrate_egress_rejects_invalid_or_unavailable_actors_at_connect_time() {
-	let running = ActorState::Running;
+	let running = Some(ActorState::Running as i32);
 	assert_eq!(
 		substrate_egress_connect_status(
 			EgressHandler {
@@ -2906,38 +3679,31 @@ async fn substrate_egress_rejects_invalid_or_unavailable_actors_at_connect_time(
 				state: running,
 				error: Some(tonic::Code::NotFound)
 			},
-			"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
+			"spiffe://substrate-actor.local/worker-for-actor/demo/my-actor",
 			b"",
 		)
 		.await,
 		StatusCode::FORBIDDEN,
 	);
-	assert_eq!(
-		substrate_egress_connect_status(
-			EgressHandler {
-				uid: "uid-1",
-				state: running,
-				error: None
-			},
-			"spiffe://substrate-actor.local/actor/demo/my-actor",
-			b"",
-		)
-		.await,
-		StatusCode::FORBIDDEN,
-	);
-	assert_eq!(
-		substrate_egress_connect_status(
-			EgressHandler {
-				uid: "uid-1",
-				state: ActorState::Suspended,
-				error: None
-			},
-			"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
-			b"",
-		)
-		.await,
-		StatusCode::FORBIDDEN,
-	);
+	for uri in [
+		"spiffe://substrate-actor.local/actor/demo/my-actor",
+		"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
+	] {
+		assert_eq!(
+			substrate_egress_connect_status(
+				EgressHandler {
+					uid: "uid-1",
+					state: running,
+					error: None
+				},
+				uri,
+				b"",
+			)
+			.await,
+			StatusCode::FORBIDDEN,
+			"{uri}",
+		);
+	}
 	assert_eq!(
 		substrate_egress_connect_status(
 			EgressHandler {
@@ -2945,7 +3711,7 @@ async fn substrate_egress_rejects_invalid_or_unavailable_actors_at_connect_time(
 				state: running,
 				error: Some(tonic::Code::Unavailable)
 			},
-			"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
+			"spiffe://substrate-actor.local/worker-for-actor/demo/my-actor",
 			b"",
 		)
 		.await,
@@ -2959,7 +3725,7 @@ async fn substrate_egress_reports_an_unreachable_actor_service_as_unavailable() 
 	assert_eq!(
 		substrate_egress_connect_status_at(
 			closed,
-			"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
+			"spiffe://substrate-actor.local/worker-for-actor/demo/my-actor",
 			b"",
 		)
 		.await,
@@ -2967,8 +3733,42 @@ async fn substrate_egress_reports_an_unreachable_actor_service_as_unavailable() 
 	);
 }
 
+#[rstest::rstest]
+#[case::unspecified(Some(ActorState::Unspecified as i32))]
+#[case::suspending(Some(ActorState::Suspending as i32))]
+#[case::suspended(Some(ActorState::Suspended as i32))]
+#[case::pausing(Some(ActorState::Pausing as i32))]
+#[case::paused(Some(ActorState::Paused as i32))]
+#[case::crashed(Some(ActorState::Crashed as i32))]
+#[case::deleting(Some(ActorState::Deleting as i32))]
+#[case::unknown(Some(999))]
+#[case::missing_status(None)]
 #[tokio::test]
-async fn substrate_egress_accepts_valid_actor_connect_before_protocol_detection() {
+async fn substrate_egress_rejects_actor_states_without_worker_placement(
+	#[case] state: Option<i32>,
+) {
+	assert_eq!(
+		substrate_egress_connect_status(
+			EgressHandler {
+				uid: "uid-1",
+				state,
+				error: None,
+			},
+			"spiffe://substrate-actor.local/worker-for-actor/demo/my-actor",
+			b"",
+		)
+		.await,
+		StatusCode::FORBIDDEN,
+	);
+}
+
+#[rstest::rstest]
+#[case::running(ActorState::Running)]
+#[case::resuming(ActorState::Resuming)]
+#[tokio::test]
+async fn substrate_egress_accepts_valid_actor_connect_before_protocol_detection(
+	#[case] state: ActorState,
+) {
 	for payload in [
 		b"GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n".as_slice(),
 		b"\x16\x03\x03\x00\x01\x00".as_slice(),
@@ -2978,10 +3778,10 @@ async fn substrate_egress_accepts_valid_actor_connect_before_protocol_detection(
 			substrate_egress_connect_status(
 				EgressHandler {
 					uid: "uid-1",
-					state: ActorState::Running,
+					state: Some(state as i32),
 					error: None
 				},
-				"spiffe://substrate-actor.local/ateom-for-actor/demo/my-actor",
+				"spiffe://substrate-actor.local/worker-for-actor/demo/my-actor",
 				payload,
 			)
 			.await,

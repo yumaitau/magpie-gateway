@@ -12,8 +12,8 @@ use crate::mcp::session::SessionManager;
 use crate::mcp::sse::LegacySSEService;
 use crate::mcp::streamablehttp::{StreamableHttpServerConfig, StreamableHttpService};
 use crate::mcp::{FailureMode, MCPInfo, McpAuthorizationSet, auth};
-use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::{MustSnapshot, PolicyClient};
+use crate::proxy::{ProxyError, ProxyResponseReason};
 use crate::store::{BackendPolicies, Stores};
 use crate::telemetry::log::RequestLog;
 use crate::types::agent::{
@@ -21,6 +21,11 @@ use crate::types::agent::{
 	SimpleBackend, SimpleBackendReference,
 };
 use crate::{ProxyInputs, cel, mcp};
+
+// Each MCP request boxes one of these and holds it until the response is ready.
+// A larger future usually means some value is now held across an await.
+const SSE_HANDLE_FUTURE_SIZE: usize = 20 * 1024;
+const STREAMABLE_HANDLE_FUTURE_SIZE: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct App {
@@ -85,23 +90,29 @@ impl App {
 					let be = t
 						.spec
 						.backend()
-						.map(|b| crate::proxy::resolve_simple_backend_with_policies(b, &pi))
+						.map(|b| crate::proxy::resolve_simple_backend_with_binds(b, &pi, Some(&binds)))
 						.transpose()?;
 					let inline_pols = be.as_ref().map(|pol| pol.inline_policies.as_slice());
 					let sub_backend_target = BackendTargetRef::Backend {
 						name: backend_group_name.name.as_ref(),
 						namespace: backend_group_name.namespace.as_ref(),
 						section: Some(t.name.as_ref()),
+						kind: backend_group_name.kind.as_deref(),
 					};
 					let target_policies = binds.sub_backend_policies(sub_backend_target, inline_pols);
 					let backend_policies = backend_policies.clone().merge(target_policies);
 					tracing::trace!("merged policies {:?}", backend_policies);
+					let list_cache = mcp::ListCache::allowed_by(&backend_policies).then(|| mcp::ListCache {
+						fallback: t.list_cache.clone(),
+						responses: t.list_responses.clone(),
+					});
 					Ok::<_, ProxyError>(Arc::new(McpTarget {
 						name: t.name.clone(),
 						condition: t.condition.clone(),
 						spec: t.spec.clone(),
 						backend: be.map(|b| b.backend),
 						backend_policies,
+						list_cache,
 					}))
 				})
 				.collect::<Result<Vec<_>, _>>()?;
@@ -129,6 +140,14 @@ impl App {
 			if let Some(condition) = target.condition.as_deref() {
 				log.cel.ctx().register_expression(condition);
 			}
+			if let Some(key) = target
+				.list_cache
+				.as_ref()
+				.and_then(|c| c.fallback.as_ref())
+				.map(|f| f.key.as_ref())
+			{
+				log.cel.ctx().register_expression(key);
+			}
 		}
 
 		// Store an empty value, we will populate each field async
@@ -140,7 +159,10 @@ impl App {
 		if backend.dns_rebinding_protection
 			&& let Some(resp) = mcp::dns_rebinding::reject_non_localhost(&req)
 		{
-			return Ok(resp);
+			return Err(ProxyError::direct_response_from(
+				ProxyResponseReason::Authorization,
+				resp,
+			));
 		}
 
 		authorization_policies.register(log.cel.ctx());
@@ -151,17 +173,25 @@ impl App {
 		// authentication so it can include verified claims
 
 		// Take a request snapshot before authentication can mutate or partially consume the
-		// request. If authentication lets the request continue, the normal snapshot below
+		// request. If authentication lets the request continue, the snapshot below
 		// replaces this with the post-authentication request state.
-		Self::snapshot_request_without_clearing_extensions(&mut req, log);
+		// MCP requires CEL execution after the snapshot so we do not clear extensions
+		let mut req = req.take_and_snapshot_without_clearing_extensions(Some(&mut log))?;
 		if let Some(auth) = authn.as_ref()
 			&& let Some(resp) = auth::enforce_authentication(&mut req, auth, &request_client).await?
 		{
 			return Ok(resp);
 		}
-
-		// MCP requires CEL execution after the snapshot so we do not clear extensions
-		let req = req.take_and_snapshot_without_clearing_extensions(Some(&mut log))?;
+		if auth::is_well_known_endpoint(req.uri().path())
+			|| req.extensions().get::<auth::ReservedOAuthPath>().is_some()
+		{
+			return Err(ProxyError::RouteNotFound);
+		}
+		log.request_snapshot = log
+			.cel
+			.cel_context
+			.maybe_snapshot_request(&mut req, false)
+			.map(Arc::new);
 		if log.request_processing_duration.is_none() {
 			// This is a bit inaccurate but the best we can do for the MCP path without very invasive changes.
 			log.request_processing_duration = Some(log.request_processing_start.elapsed());
@@ -183,7 +213,7 @@ impl App {
 							client: client.clone(),
 						},
 					)
-					.assert_size::<{ 20 * 1024 }>(),
+					.assert_size::<{ SSE_HANDLE_FUTURE_SIZE }>(),
 			)
 			.await
 		} else {
@@ -205,11 +235,16 @@ impl App {
 							client: client.clone(),
 						},
 					)
-					.assert_size::<{ 4 * 1024 }>(),
+					.assert_size::<{ STREAMABLE_HANDLE_FUTURE_SIZE }>(),
 			)
 			.await
 		};
 		let upstream_end = Instant::now();
+		if let Some(md) = log.mcp_guardrails.load_clone()
+			&& let Some(snapshot) = log.request_snapshot.as_mut()
+		{
+			Arc::make_mut(snapshot).mcp_guardrails = Some(md);
+		}
 		// This aggregates the total time; no per-backend timings for fanout.
 		log.upstream_duration = Some(upstream_end - upstream_start);
 		if response.is_ok() {
@@ -225,17 +260,6 @@ impl App {
 				));
 		}
 		response
-	}
-
-	fn snapshot_request_without_clearing_extensions(
-		req: &mut MustSnapshot<'_>,
-		log: &mut RequestLog,
-	) {
-		log.request_snapshot = log
-			.cel
-			.cel_context
-			.maybe_snapshot_request(req, false)
-			.map(Arc::new);
 	}
 }
 
@@ -271,4 +295,6 @@ pub struct McpTarget {
 	pub spec: crate::types::agent::McpTargetSpec,
 	pub backend_policies: BackendPolicies,
 	pub backend: Option<SimpleBackend>,
+	/// `None` when the target's backend policies require every list request to reach the upstream.
+	pub list_cache: Option<mcp::ListCache>,
 }

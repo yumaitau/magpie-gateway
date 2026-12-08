@@ -1,9 +1,11 @@
-import { Check, Clipboard, Code2, GitBranch, KeyRound, Terminal } from 'lucide-react';
-import type { ReactNode } from 'react';
-import { useMemo, useState } from 'react';
+import { Input } from 'antd';
+import { Code2, GitBranch, KeyRound, Terminal } from 'lucide-react';
+import type { ReactElement, ReactNode } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 
 import claudeIcon from '@/assets/claude-color.svg';
 import codexIcon from '@/assets/codex-color.svg';
+import continueIcon from '@/assets/continue.svg';
 import curlIcon from '@/assets/curl.svg';
 import cursorIcon from '@/assets/cursor.svg';
 import gooseIcon from '@/assets/goose.svg';
@@ -12,7 +14,7 @@ import piIcon from '@/assets/pi.svg';
 import githubCopilotIcon from '@/assets/providers/copilot.svg';
 import windsurfIcon from '@/assets/windsurf.svg';
 import { claudeSubscriptionWarning } from '@/claudeSubscription';
-import { CatalogModelSelector } from '@/components/CatalogModelSelector';
+import { CopyButton } from '@/components/CopyButton';
 import { FleetRolloutPanel } from '@/components/FleetRollout';
 import { FreeformCombobox } from '@/components/FreeformCombobox';
 import { type CatalogSelection, GatewayModelPicker } from '@/components/GatewayModelPicker';
@@ -25,18 +27,21 @@ import {
 	StatusBanner
 } from '@/components/Primitives';
 import { ProviderIcon } from '@/components/ProviderIcon';
+import { WildcardModelSelector } from '@/components/WildcardModelSelector';
 import { providerLabel } from '@/config';
+import { contentKeys } from '@/contentKeys';
 import { hasKeyValue, keyLabel, maskKey } from '@/credentialDisplay';
 import { llmGatewayOrigin } from '@/gatewayUrls';
-import { useConfigDumpMode, useLlmConfigData } from '@/hooks';
+import { useConfigDumpMode, useLlmClientData, useRuntimeInfo } from '@/hooks';
 import { isMagpie } from '@/magpie';
+import { modelLabel, modelMatchHeaders, modelOptionValue, modelSubtitle } from '@/modelLabel';
 import {
 	isWildcardModelName,
 	modelCatalogProvider,
 	modelProviderLabel,
 	resolveModelName,
-	wildcardModelPrefix,
-	wildcardResolvedSuffix
+	wildcardMatchesModel,
+	wildcardModelPrefix
 } from '@/modelResolution';
 import { requestableDumpModelNames } from '@/pages/models/dumpModels';
 import { markSetupStep, useSetupProgress } from '@/setupProgress';
@@ -49,6 +54,7 @@ type ClientRecipe = {
 	icon:
 		| 'claude'
 		| 'codex'
+		| 'continue'
 		| 'curl'
 		| 'cursor'
 		| 'copilot'
@@ -57,7 +63,8 @@ type ClientRecipe = {
 		| 'pi'
 		| 'windsurf';
 	provider?: ProviderName;
-	steps?: ReactNode[];
+	// Each step is a <Fragment key=...>: ClientRecipeCard keys its list items by step.key.
+	steps?: ReactElement[];
 	language: string;
 	code: string;
 };
@@ -77,24 +84,27 @@ export function ClientSetupPage() {
 	const mode = useConfigDumpMode();
 	// XDS mode has no local LLM config: models come from the config dump instead.
 	const dumpMode = mode.data?.mode === 'dump';
+	const runtime = useRuntimeInfo();
 	const {
-		config,
 		models,
 		virtualModels,
 		providers,
 		apiKeys,
+		modelsHidden,
 		isLoading: modelsLoading,
 		error: configDataError
-	} = useLlmConfigData({ enabled: !dumpMode });
+	} = useLlmClientData({ enabled: !dumpMode });
 	const dumpModelNames = useMemo(
 		() => (dumpMode ? requestableDumpModelNames(mode.data?.dump?.models ?? []) : []),
 		[dumpMode, mode.data]
 	);
 	const modelOptions = useMemo(
 		() => [
-			...models.map(item => ({
+			...models.map((item, index) => ({
 				kind: 'model' as const,
 				name: item.name,
+				value: modelOptionValue(models, index),
+				description: modelSubtitle(item) || undefined,
 				icon: <ProviderIcon provider={modelProviderLabel(item, providers) as ProviderName} />,
 				searchText: `${item.name} ${modelProviderLabel(item, providers)} ${providerLabel(item.provider)}`,
 				config: item
@@ -102,6 +112,8 @@ export function ClientSetupPage() {
 			...virtualModels.map(item => ({
 				kind: 'virtual' as const,
 				name: item.name,
+				value: item.name,
+				description: 'Virtual model',
 				icon: <GitBranch size={16} />,
 				searchText: `${item.name} virtual`
 			}))
@@ -110,7 +122,7 @@ export function ClientSetupPage() {
 	);
 	const rawVirtualKeys = useMemo(() => apiKeys.filter(hasKeyValue), [apiKeys]);
 	// The proxy does not know its externally reachable URL in XDS mode, so there is nothing to derive.
-	const derivedBaseUrl = dumpMode ? '' : llmGatewayOrigin(config.data);
+	const derivedBaseUrl = dumpMode ? '' : llmGatewayOrigin(runtime.data?.config?.endpoints.llm);
 	const [baseUrl, setBaseUrl] = useState(derivedBaseUrl);
 	const [baseUrlTouched, setBaseUrlTouched] = useState(false);
 	const [model, setModel] = useState('');
@@ -127,19 +139,15 @@ export function ClientSetupPage() {
 			modelTouched
 			? model
 			: (dumpModelNames[0] ?? '')
-		: modelOptions.some(item => item.name === model)
+		: modelOptions.some(item => item.value === model)
 			? model
-			: (modelOptions[0]?.name ?? '');
-	const selectedModelOption = modelOptions.find(item => item.name === selectedModel);
+			: (modelOptions[0]?.value ?? '');
+	const selectedModelOption = modelOptions.find(item => item.value === selectedModel);
 	const selectedModelConfig =
 		selectedModelOption?.kind === 'model' ? selectedModelOption.config : undefined;
-	const wildcardPrefix =
-		selectedModelConfig && isWildcardModelName(selectedModelConfig.name)
-			? wildcardModelPrefix(selectedModelConfig.name)
-			: '';
-	const specificModelSuffix = selectedModelConfig
-		? wildcardResolvedSuffix(specificModel, selectedModelConfig.name, wildcardPrefix)
-		: '';
+	const selectedCatalogProvider = selectedModelConfig
+		? modelCatalogProvider(selectedModelConfig, providers)
+		: null;
 	const selectedVirtualKey =
 		apiKeyMode === 'saved'
 			? (rawVirtualKeys.find(item => item.key === selectedKey) ?? rawVirtualKeys[0])
@@ -152,10 +160,15 @@ export function ClientSetupPage() {
 		: dumpMode
 			? dumpRequestModel(selectedModel, specificModel)
 			: clientSetupRequestModel(selectedModelOption, selectedModel, specificModel, providers);
+	const matchHeaders = selectedModelConfig ? modelMatchHeaders(selectedModelConfig) : {};
+	const matchHeadersText = Object.entries(matchHeaders)
+		.map(([name, value]) => `${name}: ${value}`)
+		.join(', ');
 	const recipes = clientRecipes({
 		baseUrl: effectiveBaseUrl,
 		model: requestModel || 'model',
-		apiKey
+		apiKey,
+		headers: matchHeaders
 	});
 	const activeRecipe = recipes.find(recipe => recipe.id === selectedIntegration) ?? recipes[0];
 
@@ -201,9 +214,15 @@ export function ClientSetupPage() {
 				</StatusBanner>
 			) : null}
 			{!dumpMode && modelOptions.length === 0 && !modelsLoading ? (
-				<StatusBanner state="warn" title="No models configured">
-					Create an LLM model before wiring clients to the gateway.
-				</StatusBanner>
+				modelsHidden ? (
+					<StatusBanner state="info" title="Models are hidden">
+						Your access does not include viewing models.
+					</StatusBanner>
+				) : (
+					<StatusBanner state="warn" title="No models configured">
+						Create an LLM model before wiring clients to the gateway.
+					</StatusBanner>
+				)
 			) : null}
 			{claudeSubscriptionWarning(selectedModelConfig, providers) ? (
 				<StatusBanner state="warn" title="Claude subscription key detected">
@@ -224,7 +243,7 @@ export function ClientSetupPage() {
 								: 'SDK snippets use this URL with /v1 appended.'
 						}
 					>
-						<input
+						<Input
 							value={effectiveBaseUrl}
 							onChange={event => {
 								setBaseUrlTouched(true);
@@ -233,7 +252,14 @@ export function ClientSetupPage() {
 							placeholder={dumpMode ? 'https://gateway.example.com' : derivedBaseUrl}
 						/>
 					</Field>
-					<FieldGroup label="Model">
+					<FieldGroup
+						label="Model"
+						hint={
+							matchHeadersText
+								? `Clients must send ${matchHeadersText} to reach this model.`
+								: undefined
+						}
+					>
 						{dumpMode ? (
 							<FreeformCombobox
 								ariaLabel="Model"
@@ -252,15 +278,16 @@ export function ClientSetupPage() {
 								models={models}
 								providers={providers}
 								configuredOptions={modelOptions.map(item => ({
-									value: item.name,
-									label: item.name,
+									value: item.value,
+									label: item.kind === 'model' ? modelLabel(item.config) : item.name,
+									description: item.description,
 									searchText: item.searchText
 								}))}
 								catalogSelection={catalogSelection}
 								onCatalogSelection={setCatalogSelection}
 								onSelect={(name, specific) => {
 									setModel(name);
-									if (specific !== undefined) setSpecificModel(specific);
+									setSpecificModel(specific ?? '');
 								}}
 							/>
 						)}
@@ -270,41 +297,40 @@ export function ClientSetupPage() {
 							label="Specific model"
 							hint="The dump lists a pattern; clients have to request a concrete model."
 						>
-							<div className="target-resolved-composite">
-								{wildcardModelPrefix(selectedModel) ? (
-									<span className="target-prefix">{wildcardModelPrefix(selectedModel)}</span>
-								) : null}
-								<input
-									aria-label="Specific model"
-									value={specificModel}
-									onChange={event => setSpecificModel(event.target.value)}
-									placeholder="Model name"
-								/>
-							</div>
+							{(id, hintId) => (
+								<div className="target-resolved-composite">
+									{wildcardModelPrefix(selectedModel) ? (
+										<span className="target-prefix">{wildcardModelPrefix(selectedModel)}</span>
+									) : null}
+									<Input
+										id={id}
+										aria-label="Specific model"
+										aria-describedby={hintId}
+										value={specificModel}
+										onChange={event => setSpecificModel(event.target.value)}
+										placeholder="Model name"
+									/>
+								</div>
+							)}
 						</Field>
 					) : null}
 					{!catalogSelection &&
 					selectedModelConfig &&
 					isWildcardModelName(selectedModelConfig.name) ? (
-						<FieldGroup
-							label="Specific model"
-							hint="Model uses a wildcard; specify the specific model."
-						>
-							<div className="target-resolved-composite">
-								{wildcardPrefix ? <span className="target-prefix">{wildcardPrefix}</span> : null}
-								<CatalogModelSelector
+						<Field label="Specific model" hint="Model uses a wildcard; specify the specific model.">
+							{(id, hintId) => (
+								<WildcardModelSelector
+									id={id}
 									ariaLabel="Specific model"
-									value={specificModelSuffix}
-									provider={
-										selectedModelConfig
-											? modelCatalogProvider(selectedModelConfig, providers)
-											: null
-									}
-									onChange={value => setSpecificModel(`${wildcardPrefix}${value}`)}
+									aria-describedby={hintId}
+									model={selectedModelConfig}
+									value={specificModel}
+									provider={selectedCatalogProvider}
+									onChange={setSpecificModel}
 									placeholder="Select or type a model"
 								/>
-							</div>
-						</FieldGroup>
+							)}
+						</Field>
 					) : null}
 					<FieldGroup label="Virtual API key">
 						<Dropdown
@@ -336,7 +362,7 @@ export function ClientSetupPage() {
 					</FieldGroup>
 					{apiKeyMode === 'raw' || rawVirtualKeys.length === 0 ? (
 						<Field label="Raw API key">
-							<input
+							<Input
 								value={rawKey}
 								onChange={event => setRawKey(event.target.value)}
 								placeholder="agw_sk_..."
@@ -409,16 +435,12 @@ function clientSetupRequestModel(
 		return resolveModelName(option.config, specificModel, providers);
 	const normalized = normalizedClientSpecificModel(option.config, specificModel);
 	if (normalized) return resolveModelName(option.config, normalized, providers);
-	const prefix = wildcardModelPrefix(option.config.name);
-	return prefix ? `${prefix}<model>` : '<model>';
+	return option.config.name.replace('*', '<model>');
 }
 
 function normalizedClientSpecificModel(model: LlmModel, specificModel: string) {
 	const trimmed = specificModel.trim();
-	const prefix = wildcardModelPrefix(model.name);
-	if (!trimmed || trimmed === prefix) return '';
-	if (prefix && !trimmed.startsWith(prefix)) return '';
-	return trimmed;
+	return wildcardMatchesModel(model.name, trimmed) ? trimmed : '';
 }
 
 function ClientRecipeCard(props: {
@@ -456,9 +478,8 @@ function ClientRecipeCard(props: {
 			</div>
 			{props.recipe.steps?.length ? (
 				<ol className="client-recipe-steps">
-					{props.recipe.steps.map((step, index) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-						<li key={index}>{step}</li>
+					{props.recipe.steps.map(step => (
+						<li key={step.key}>{step}</li>
 					))}
 				</ol>
 			) : null}
@@ -467,25 +488,12 @@ function ClientRecipeCard(props: {
 	);
 }
 
-function CopyButton(props: { value: string }) {
-	const [copied, setCopied] = useState(false);
-	return (
-		<button
-			className="button"
-			type="button"
-			onClick={async () => {
-				await navigator.clipboard.writeText(props.value);
-				setCopied(true);
-				window.setTimeout(() => setCopied(false), 1200);
-			}}
-		>
-			{copied ? <Check size={16} /> : <Clipboard size={16} />}
-			{copied ? 'Copied' : 'Copy'}
-		</button>
-	);
-}
-
-function clientRecipes(args: { baseUrl: string; model: string; apiKey: string }): ClientRecipe[] {
+function clientRecipes(args: {
+	baseUrl: string;
+	model: string;
+	apiKey: string;
+	headers?: Record<string, string>;
+}): ClientRecipe[] {
 	const base = args.baseUrl.replace(/\/$/, '');
 	const v1 = `${base}/v1`;
 	const completions = `${v1}/chat/completions`;
@@ -494,9 +502,19 @@ function clientRecipes(args: { baseUrl: string; model: string; apiKey: string })
 	const curlAuthorization = args.apiKey
 		? `  -H ${JSON.stringify(`Authorization: Bearer ${args.apiKey}`)} ${continuation}\n`
 		: '';
+	// Single quotes keep the shell from expanding `$` or backticks in header values.
+	const curlMatchHeaders = Object.entries(args.headers ?? {})
+		.map(
+			([name, value]) => `  -H '${`${name}: ${value}`.replaceAll("'", `'\\''`)}' ${continuation}\n`
+		)
+		.join('');
 	const openCodeApiKey = args.apiKey
 		? `,
         "apiKey": "{env:AGENTGATEWAY_API_KEY}"`
+		: '';
+	const continueApiKey = args.apiKey
+		? `
+    apiKey: ${JSON.stringify(args.apiKey)}`
 		: '';
 	const openCodeApiKeyExport = args.apiKey
 		? `
@@ -511,7 +529,7 @@ export AGENTGATEWAY_API_KEY=${JSON.stringify(args.apiKey)}  # Alternatively, typ
 			icon: 'curl',
 			language: 'bash',
 			code: `curl ${JSON.stringify(completions)} ${continuation}
-${curlAuthorization}  -H "Content-Type: application/json" ${continuation}
+${curlAuthorization}${curlMatchHeaders}  -H "Content-Type: application/json" ${continuation}
   -d '{
     "model": "${args.model}",
     "messages": [
@@ -536,19 +554,21 @@ claude --model ${JSON.stringify(args.model)}`
 			description: 'Connect Claude Desktop to agentgateway using third-party inference settings.',
 			icon: 'claude',
 			steps: [
-				<>
+				<Fragment key="developer-mode">
 					Open Claude Desktop and enable developer mode: <strong>Help</strong> &gt;{' '}
 					<strong>Troubleshooting</strong> &gt; <strong>Enable Developer Mode</strong>.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="relaunch">
 					Fully quit and relaunch Claude Desktop. A new <strong>Developer</strong> menu appears in
 					the menu bar.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="configure-gateway">
 					Open <strong>Developer</strong> &gt; <strong>Configure Third-Party Inference</strong> &gt;{' '}
 					<strong>Gateway</strong>.
-				</>,
-				<>Enter the gateway URL and virtual API key, save, then restart Claude Desktop.</>
+				</Fragment>,
+				<Fragment key="enter-key">
+					Enter the gateway URL and virtual API key, save, then restart Claude Desktop.
+				</Fragment>
 			],
 			language: 'text',
 			code: `Gateway URL: ${base}
@@ -577,12 +597,12 @@ codex --model "${args.model}" \\
 			description: 'Connect OpenCode to agentgateway.',
 			icon: 'opencode',
 			steps: [
-				<>
+				<Fragment key="create-config">
 					Create this <code>opencode.json</code> in your project root.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="run">
 					Run <code>opencode</code> from the same directory.
-				</>
+				</Fragment>
 			],
 			language: 'bash',
 			code: `
@@ -615,14 +635,14 @@ opencode`
 			description: 'Connect Pi to agentgateway using the Responses API.',
 			icon: 'pi',
 			steps: [
-				<>
+				<Fragment key="add-config">
 					Add this configuration to <code>~/.pi/agent/models.json</code>. If the file exists, merge
 					the <code>agentgateway</code> entry into its <code>providers</code> object.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="select-model">
 					Start <code>pi</code>, then use <code>/model</code> to select <code>{args.model}</code>{' '}
 					under <code>agentgateway</code>.
-				</>
+				</Fragment>
 			],
 			language: 'json',
 			code: JSON.stringify(
@@ -646,17 +666,17 @@ opencode`
 			description: 'Connect Goose to agentgateway using its OpenAI provider.',
 			icon: 'goose',
 			steps: [
-				<>
+				<Fragment key="configure">
 					Run <code>goose configure</code> &gt; <strong>Configure Providers</strong> &gt;{' '}
 					<strong>OpenAI</strong>, or export the variables below before starting a session.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="persist">
 					To persist the settings, add them to <code>~/.config/goose/config.yaml</code>.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="custom-model">
 					<code>goose configure</code> cannot enter custom model names; set <code>GOOSE_MODEL</code>{' '}
 					in <code>config.yaml</code> for models missing from the provider list.
-				</>
+				</Fragment>
 			],
 			language: 'bash',
 			code: `export GOOSE_PROVIDER=openai
@@ -674,17 +694,17 @@ goose session`
 			description: 'Connect Cursor to agentgateway using the OpenAI base URL override.',
 			icon: 'cursor',
 			steps: [
-				<>
+				<Fragment key="open-settings">
 					Open <strong>Cursor Settings</strong> &gt; <strong>Models</strong>.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="override-url">
 					Enable <strong>Override OpenAI Base URL</strong> and set it to <code>{v1}</code>. The
 					address must end in <code>/v1</code>. Cursor does not use a shell variable for this.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="add-model">
 					Add <code>{args.model}</code> as a custom model, then test from <strong>Ask</strong> or{' '}
 					<strong>Plan</strong> mode.
-				</>
+				</Fragment>
 			],
 			language: 'text',
 			code: `Override OpenAI Base URL: ${v1}
@@ -697,13 +717,13 @@ Custom model: ${args.model}`
 			description: 'Connect VS Code Copilot Business or Enterprise to agentgateway.',
 			icon: 'copilot',
 			steps: [
-				<>
+				<Fragment key="open-settings">
 					Open <strong>VS Code Settings</strong> and search for <code>github.copilot</code>.
-				</>,
-				<>
+				</Fragment>,
+				<Fragment key="set-proxy">
 					Edit <code>settings.json</code> and set the advanced proxy URL.
-				</>,
-				<>Reload VS Code and test Copilot suggestions or chat.</>
+				</Fragment>,
+				<Fragment key="reload">Reload VS Code and test Copilot suggestions or chat.</Fragment>
 			],
 			language: 'json',
 			code: `{
@@ -713,23 +733,59 @@ Custom model: ${args.model}`
 }`
 		},
 		{
-			id: 'windsurf',
-			title: 'Windsurf',
-			description: 'Connect Windsurf to agentgateway using its HTTP proxy setting.',
-			icon: 'windsurf',
+			id: 'continue',
+			title: 'Continue',
+			description: 'Connect Continue to agentgateway using an OpenAI-compatible model.',
+			icon: 'continue',
 			steps: [
-				<>
-					Open <strong>Windsurf Settings</strong>.
-				</>,
-				<>
-					Search for <strong>Http: Proxy</strong>.
-				</>,
-				<>
-					Set the proxy URL to <code>{base}</code> and save.
-				</>
+				<Fragment key="add-config">
+					Add this configuration to <code>~/.continue/config.yaml</code>. If the file exists, add
+					the model to its <code>models</code> list.
+				</Fragment>,
+				<Fragment key="select-model">
+					Save the file, then select <strong>agentgateway</strong> in the Continue model selector.
+				</Fragment>
 			],
 			language: 'text',
-			code: `Http: Proxy: ${base}`
+			code: `name: agentgateway
+version: 0.0.1
+schema: v1
+models:
+  - name: agentgateway
+    provider: openai
+    model: ${JSON.stringify(args.model)}
+    apiBase: ${JSON.stringify(v1)}${continueApiKey}`
+		},
+		{
+			id: 'devin-desktop',
+			title: 'Devin Desktop',
+			description: 'Connect the Claude Agent in Devin Desktop (formerly Windsurf) to agentgateway.',
+			icon: 'windsurf',
+			steps: [
+				<Fragment key="open-settings">
+					Run <strong>Preferences: Open User Settings (JSON)</strong> in Devin Desktop and merge
+					this configuration into it.
+				</Fragment>,
+				<Fragment key="select-claude-agent">
+					Restart Devin Desktop, open a new agent tab, and select <strong>Claude Agent</strong>.
+					Cascade, the built-in agent, does not use these settings.
+				</Fragment>
+			],
+			language: 'json',
+			code: JSON.stringify(
+				{
+					'devin.acp.enabledAgents': { 'claude-acp': true },
+					'devin.acp.agentEnv': {
+						'claude-acp': {
+							ANTHROPIC_BASE_URL: base,
+							ANTHROPIC_AUTH_TOKEN: requiredApiKey,
+							ANTHROPIC_MODEL: args.model
+						}
+					}
+				},
+				null,
+				2
+			)
 		},
 		{
 			id: 'openai-js',
@@ -820,6 +876,13 @@ function ClientSetupIcon(props: { recipe: ClientRecipe; compact?: boolean }) {
 			</span>
 		);
 	}
+	if (props.recipe.icon === 'continue') {
+		return (
+			<span className={className}>
+				<img src={continueIcon} alt="" aria-hidden="true" />
+			</span>
+		);
+	}
 	if (props.recipe.icon === 'goose') {
 		return (
 			<span className={className}>
@@ -865,14 +928,10 @@ function HighlightedCode(props: { code: string; language: string }) {
 }
 
 function highlightCode(code: string, language: string) {
-	return code.split('\n').flatMap((line, lineIndex, lines) => [
-		<span
-			className="code-line"
-			key={`line-${
-				// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-				lineIndex
-			}`}
-		>
+	const lines = code.split('\n');
+	const keys = contentKeys(lines);
+	return lines.flatMap((line, lineIndex) => [
+		<span className="code-line" key={keys[lineIndex]}>
 			{highlightLine(line, language, lineIndex)}
 		</span>,
 		lineIndex < lines.length - 1 ? '\n' : null

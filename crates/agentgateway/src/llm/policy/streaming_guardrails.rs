@@ -24,15 +24,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use ::http::HeaderMap;
+use agent_llm::parse::sse_decoder::{SseDecoder, SseFrame};
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http_body::Frame;
 use pin_project_lite::pin_project;
-use tokio_sse_codec::{Event, Frame as SseFrame, SseDecoder};
 use tokio_util::codec::Decoder;
 use tracing::warn;
 
 use super::{FailureMode, ResponseGuard, StreamingEvaluator, StreamingGuardrailOutcome};
-use crate::cel::RequestSnapshot;
+use crate::cel::{LLMContext, RequestSnapshot};
 use crate::llm::policy::{Policy, PromptGuard};
 use crate::proxy::httpproxy::PolicyClient;
 use crate::telemetry::log::GuardrailLog;
@@ -108,6 +109,7 @@ pub fn make_evaluator(
 	client: PolicyClient,
 	http_headers: HeaderMap,
 	original: Option<Arc<RequestSnapshot>>,
+	llm: Option<Arc<LLMContext>>,
 	guardrail_log: GuardrailLog,
 ) -> Box<dyn StreamingEvaluator> {
 	Box::new(ResponseGuardEvaluator {
@@ -115,11 +117,9 @@ pub fn make_evaluator(
 		client,
 		http_headers,
 		original,
+		llm,
 		guardrail_log,
 		worst_action: GuardrailAction::Allow,
-		audit_recorded: false,
-		allow_recorded: false,
-		fail_open_recorded: false,
 	})
 }
 
@@ -128,14 +128,10 @@ struct ResponseGuardEvaluator {
 	client: PolicyClient,
 	http_headers: HeaderMap,
 	original: Option<Arc<RequestSnapshot>>,
+	llm: Option<Arc<LLMContext>>,
 	guardrail_log: GuardrailLog,
 	// Fold window results into one metric for the stream.
 	worst_action: GuardrailAction,
-	// Only log the audit action once per stream, even if triggered by multiple windows.
-	audit_recorded: bool,
-	// Deduplicate passing windows
-	allow_recorded: bool,
-	fail_open_recorded: bool,
 }
 
 impl ResponseGuardEvaluator {
@@ -150,56 +146,53 @@ impl Drop for ResponseGuardEvaluator {
 	}
 }
 
-#[async_trait::async_trait]
 impl StreamingEvaluator for ResponseGuardEvaluator {
 	fn failure_mode(&self) -> FailureMode {
 		self.guard.failure_mode()
 	}
 
-	async fn evaluate(&mut self, window: &str) -> anyhow::Result<Option<StreamingGuardrailOutcome>> {
-		let log = if self.audit_recorded {
-			None
-		} else {
-			Some(&self.guardrail_log)
-		};
-
-		match PromptGuard::evaluate_streaming_response_window(
-			&self.guard,
-			window,
-			&self.client,
-			&self.http_headers,
-			self.original.as_deref(),
-			log,
-			&mut self.allow_recorded,
-		)
-		.await
-		{
-			Ok((outcome, action)) => {
-				if action == GuardrailAction::Audit {
-					self.audit_recorded = true;
-				}
-				self.observe_action(action);
-				Ok(outcome)
-			},
-			Err(e) => {
-				let action = match self.failure_mode() {
-					FailureMode::FailClosed => GuardrailAction::Reject,
-					FailureMode::FailOpen => GuardrailAction::FailOpen,
-				};
-				if action != GuardrailAction::FailOpen || !self.fail_open_recorded {
+	fn evaluate<'a>(
+		&'a mut self,
+		window: &'a str,
+	) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+		Box::pin(async move {
+			// Realtime reuses one evaluator for every response on a connection, so each window is
+			// folded into the log as the most severe action per guard.
+			let window_log = GuardrailLog::default();
+			let result = match PromptGuard::evaluate_streaming_response_window(
+				&self.guard,
+				window,
+				&self.client,
+				&self.http_headers,
+				self.original.as_deref(),
+				self.llm.as_deref(),
+				Some(&window_log),
+			)
+			.await
+			{
+				Ok((outcome, action)) => {
+					self.observe_action(action);
+					Ok(outcome)
+				},
+				Err(e) => {
+					let action = match self.failure_mode() {
+						FailureMode::FailClosed => GuardrailAction::Reject,
+						FailureMode::FailOpen => GuardrailAction::FailOpen,
+					};
 					super::record_guardrail(
-						Some(&self.guardrail_log),
+						Some(&window_log),
 						GuardrailPhase::Response,
 						self.guard.kind.name(),
 						action,
 						None,
 					);
-					self.fail_open_recorded |= action == GuardrailAction::FailOpen;
-				}
-				self.observe_action(action);
-				Err(e)
-			},
-		}
+					self.observe_action(action);
+					Err(e)
+				},
+			};
+			super::merge_most_severe_guardrails(&self.guardrail_log, window_log);
+			result
+		})
 	}
 }
 
@@ -289,7 +282,7 @@ pin_project! {
 		held_bytes: usize,
 		pending_text: ResponseDelta,
 		overlap_tail: ResponseDelta,
-		sse_decoder: SseDecoder<Bytes>,
+		sse_decoder: SseDecoder,
 		decode_buffer: bytes::BytesMut,
 		state: GuardedBodyState,
 		// Owns the rate-limit logger; dropped only when this body is fully consumed,
@@ -339,18 +332,15 @@ impl GuardedSseBody {
 			held_bytes: 0,
 			pending_text: ResponseDelta::default(),
 			overlap_tail: ResponseDelta::default(),
-			sse_decoder: SseDecoder::with_max_size(buffer_limit),
+			sse_decoder: SseDecoder::new(buffer_limit),
 			decode_buffer: bytes::BytesMut::new(),
 			state: GuardedBodyState::Buffering,
 			logger,
 		})
 	}
 
-	/// Extract text and reasoning deltas from a parsed SSE frame if present.
-	fn extract_text_delta(frame: SseFrame<Bytes>) -> Option<ResponseDelta> {
-		let SseFrame::Event(Event { data, .. }) = frame else {
-			return None;
-		};
+	/// Extract text and reasoning deltas from an SSE event's data if present.
+	fn extract_text_delta(data: Bytes) -> Option<ResponseDelta> {
 		if data.as_ref() == b"[DONE]" {
 			return None;
 		}
@@ -498,23 +488,12 @@ impl http_body::Body for GuardedSseBody {
 							this.held_frames.push(raw.clone());
 
 							this.decode_buffer.extend_from_slice(&raw);
-							loop {
-								match this.sse_decoder.decode(this.decode_buffer) {
-									Ok(Some(sse_frame)) => {
-										if let Some(delta) = GuardedSseBody::extract_text_delta(sse_frame) {
-											this.pending_text.append(delta);
-										}
-									},
-									Ok(None) => break,
-									Err(e) => {
-										// Clear the buffer and reset the decoder so invalid bytes
-										// don't accumulate across chunks and cause repeated errors.
-										warn!("SSE decode error in streaming guardrail body, resetting decoder: {e}");
-										this.decode_buffer.clear();
-										*this.sse_decoder = SseDecoder::with_max_size(*this.buffer_limit);
-										break;
-									},
-								}
+							while let Some(sse_frame) = this
+								.sse_decoder
+								.decode(this.decode_buffer)
+								.expect("decoding SSE fails only at end of stream")
+							{
+								take_text_delta(sse_frame, this.pending_text);
 							}
 
 							let over_limit = *this.held_bytes >= *this.buffer_limit;
@@ -537,15 +516,10 @@ impl http_body::Body for GuardedSseBody {
 						Poll::Ready(None) => {
 							loop {
 								match this.sse_decoder.decode_eof(this.decode_buffer) {
-									Ok(Some(sse_frame)) => {
-										if let Some(delta) = GuardedSseBody::extract_text_delta(sse_frame) {
-											this.pending_text.append(delta);
-										}
-									},
+									Ok(Some(sse_frame)) => take_text_delta(sse_frame, this.pending_text),
 									Ok(None) => break,
 									Err(e) => {
 										warn!("SSE decode error at EOF in streaming guardrail body: {e}");
-										this.decode_buffer.clear();
 										break;
 									},
 								}
@@ -570,6 +544,20 @@ impl http_body::Body for GuardedSseBody {
 	}
 }
 
+/// An oversized event isn't evaluated, but its bytes are still forwarded.
+fn take_text_delta(frame: SseFrame, pending_text: &mut ResponseDelta) {
+	match frame {
+		SseFrame::Event(data) => {
+			if let Some(delta) = GuardedSseBody::extract_text_delta(data) {
+				pending_text.append(delta);
+			}
+		},
+		SseFrame::TooLarge => {
+			warn!("SSE event over the buffer limit in streaming guardrail body; not evaluated")
+		},
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use http_body_util::BodyExt as _;
@@ -578,27 +566,27 @@ mod tests {
 
 	struct PassEvaluator;
 
-	#[async_trait::async_trait]
 	impl StreamingEvaluator for PassEvaluator {
-		async fn evaluate(
-			&mut self,
-			_window: &str,
-		) -> anyhow::Result<Option<StreamingGuardrailOutcome>> {
-			Ok(None)
+		fn evaluate<'a>(
+			&'a mut self,
+			_window: &'a str,
+		) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+			Box::pin(async move { Ok(None) })
 		}
 	}
 
 	struct BlockEvaluator;
 
-	#[async_trait::async_trait]
 	impl StreamingEvaluator for BlockEvaluator {
-		async fn evaluate(
-			&mut self,
-			_window: &str,
-		) -> anyhow::Result<Option<StreamingGuardrailOutcome>> {
-			Ok(Some(StreamingGuardrailOutcome::Blocked(
-				Bytes::from_static(b"blocked"),
-			)))
+		fn evaluate<'a>(
+			&'a mut self,
+			_window: &'a str,
+		) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+			Box::pin(async move {
+				Ok(Some(StreamingGuardrailOutcome::Blocked(
+					Bytes::from_static(b"blocked"),
+				)))
+			})
 		}
 	}
 
@@ -606,18 +594,19 @@ mod tests {
 		pattern: regex::Regex,
 	}
 
-	#[async_trait::async_trait]
 	impl StreamingEvaluator for PatternEvaluator {
-		async fn evaluate(
-			&mut self,
-			window: &str,
-		) -> anyhow::Result<Option<StreamingGuardrailOutcome>> {
-			if self.pattern.is_match(window) {
-				return Ok(Some(StreamingGuardrailOutcome::Blocked(
-					Bytes::from_static(b"blocked"),
-				)));
-			}
-			Ok(None)
+		fn evaluate<'a>(
+			&'a mut self,
+			window: &'a str,
+		) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+			Box::pin(async move {
+				if self.pattern.is_match(window) {
+					return Ok(Some(StreamingGuardrailOutcome::Blocked(
+						Bytes::from_static(b"blocked"),
+					)));
+				}
+				Ok(None)
+			})
 		}
 	}
 
@@ -625,17 +614,16 @@ mod tests {
 		mode: crate::llm::policy::FailureMode,
 	}
 
-	#[async_trait::async_trait]
 	impl StreamingEvaluator for ErrorEvaluator {
 		fn failure_mode(&self) -> crate::llm::policy::FailureMode {
 			self.mode
 		}
 
-		async fn evaluate(
-			&mut self,
-			_window: &str,
-		) -> anyhow::Result<Option<StreamingGuardrailOutcome>> {
-			Err(anyhow::anyhow!("simulated evaluator error"))
+		fn evaluate<'a>(
+			&'a mut self,
+			_window: &'a str,
+		) -> BoxFuture<'a, anyhow::Result<Option<StreamingGuardrailOutcome>>> {
+			Box::pin(async move { Err(anyhow::anyhow!("simulated evaluator error")) })
 		}
 	}
 
@@ -736,6 +724,45 @@ mod tests {
 		assert!(!contains(&bytes, b"123-45-6789"));
 	}
 
+	#[tokio::test]
+	async fn test_crlf_split_between_reads_is_evaluated() {
+		let crlf = |chunk: Bytes| {
+			String::from_utf8(chunk.to_vec())
+				.unwrap()
+				.replace('\n', "\r\n")
+		};
+		let input = crlf(gemini_delta_bytes("my SSN", "")) + &crlf(gemini_delta_bytes(" is 1", ""));
+		let split = input.find("\r\n\r\n").unwrap() + 3;
+		let body = make_body(vec![
+			Bytes::from(input[..split].to_string()),
+			Bytes::from(input[split..].to_string()),
+		]);
+
+		let guarded = GuardedSseBody::new(
+			body,
+			vec![Box::new(pattern_evaluator("SSN is"))],
+			1024 * 1024,
+			None,
+		);
+
+		let bytes = guarded.collect().await.unwrap().to_bytes();
+		assert!(contains(&bytes, b"guardrail_blocked"));
+		assert!(!contains(&bytes, b"SSN"));
+	}
+
+	#[tokio::test]
+	async fn test_text_after_an_oversized_event_is_evaluated() {
+		let mut chunk = delta_bytes(&"x".repeat(300)).to_vec();
+		chunk.extend_from_slice(&delta_bytes("my SSN is 1"));
+		let body = make_body(vec![Bytes::from(chunk)]);
+
+		let guarded = GuardedSseBody::new(body, vec![Box::new(pattern_evaluator("SSN is"))], 256, None);
+
+		let bytes = guarded.collect().await.unwrap().to_bytes();
+		assert!(contains(&bytes, b"guardrail_blocked"));
+		assert!(!contains(&bytes, b"SSN"));
+	}
+
 	fn gemini_candidates_bytes(candidates: serde_json::Value) -> Bytes {
 		sse_bytes(&serde_json::json!({ "candidates": candidates }).to_string())
 	}
@@ -784,12 +811,8 @@ mod tests {
 	}
 
 	fn text_delta(chunk: serde_json::Value) -> Option<Vec<String>> {
-		GuardedSseBody::extract_text_delta(SseFrame::Event(Event {
-			id: None,
-			name: "message".into(),
-			data: Bytes::from(chunk.to_string()),
-		}))
-		.map(|mut delta| delta.take_windows(&mut ResponseDelta::default()))
+		GuardedSseBody::extract_text_delta(Bytes::from(chunk.to_string()))
+			.map(|mut delta| delta.take_windows(&mut ResponseDelta::default()))
 	}
 
 	#[test]

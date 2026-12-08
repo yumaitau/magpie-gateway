@@ -1,10 +1,12 @@
-import { Link } from '@tanstack/react-router';
+import { Button, Input, Table, Tag } from 'antd';
 import { Network, Pencil, Plus, Route as RouteIcon, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import { ConfigDiffSaveActions } from '@/components/ConfigDiffDrawer';
+import { LostFieldsWarning, useMergedEdits } from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import {
+	ButtonLink,
 	ConfirmDialog,
 	Drawer,
 	Dropdown,
@@ -14,9 +16,9 @@ import {
 	PageHeader,
 	Panel,
 	StatusBanner,
-	Tooltip,
-	YamlBlock
+	Tooltip
 } from '@/components/Primitives';
+import { contentKeys } from '@/contentKeys';
 import { useStickyQueryParam } from '@/drawerRouteState';
 import type { LocalTLSServerConfig } from '@/gateway-config';
 import { useConfigDumpMode, useRawGatewayConfig, useUpdateConfig } from '@/hooks';
@@ -67,6 +69,7 @@ function TrafficListenersEditorPage() {
 	const help = useSchemaHelp();
 	const listeners = useMemo(() => listenerContexts(config.data), [config.data]);
 	const stats = trafficStats(config.data);
+	const bindKeys = contentKeys((config.data?.binds ?? []).map(bind => String(bind.port)));
 	const [bindEditor, setBindEditor] = useState<TrafficBind | null>(null);
 	const [listenerEditor, setListenerEditor] = useState<{
 		bindIndex: number;
@@ -127,19 +130,17 @@ function TrafficListenersEditorPage() {
 				description="Configure bind ports and listeners for generic HTTP and TCP traffic."
 				actions={
 					<div className="button-row">
-						<button className="button" type="button" onClick={() => openBindEditor(null)}>
-							<Plus size={16} />
+						<Button icon={<Plus size={16} />} onClick={() => openBindEditor(null)}>
 							Add bind
-						</button>
-						<button
-							className="button primary"
-							type="button"
+						</Button>
+						<Button
+							type="primary"
+							icon={<Plus size={16} />}
 							disabled={!config.data?.binds?.length}
 							onClick={() => openListenerEditor(0, null)}
 						>
-							<Plus size={16} />
 							Add listener
-						</button>
+						</Button>
 					</div>
 				}
 			/>
@@ -171,10 +172,14 @@ function TrafficListenersEditorPage() {
 						title="No legacy binds configured"
 						description="Use traffic gateways for new HTTP routing configuration."
 						action={
-							<Link className="button primary" to="/traffic/gateways">
-								<Network size={16} />
+							<ButtonLink
+								color="primary"
+								variant="solid"
+								icon={<Network size={16} />}
+								to="/traffic/gateways"
+							>
 								Manage gateways
-							</Link>
+							</ButtonLink>
 						}
 					/>
 				) : (
@@ -186,13 +191,7 @@ function TrafficListenersEditorPage() {
 								0
 							);
 							return (
-								<section
-									className="traffic-bind"
-									key={`${bind.port}-${
-										// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-										bindIndex
-									}`}
-								>
+								<section className="traffic-bind" key={bindKeys[bindIndex]}>
 									<div className="traffic-bind-header">
 										<div>
 											<h3>Port {bind.port}</h3>
@@ -202,32 +201,26 @@ function TrafficListenersEditorPage() {
 											</p>
 										</div>
 										<div className="button-row">
-											<span className="badge">{bind.tunnelProtocol ?? 'direct'}</span>
+											<Tag>{bind.tunnelProtocol ?? 'direct'}</Tag>
 											<Tooltip content="Add listener">
-												<button
-													className="icon-button"
-													type="button"
+												<Button
 													aria-label="Add listener"
+													icon={<Plus size={16} />}
 													onClick={() => openListenerEditor(bindIndex, null)}
-												>
-													<Plus size={16} />
-												</button>
+												/>
 											</Tooltip>
 											<Tooltip content="Edit bind">
-												<button
-													className="icon-button"
-													type="button"
+												<Button
 													aria-label="Edit bind"
+													icon={<Pencil size={16} />}
 													onClick={() => openBindEditor(bind, bindIndex)}
-												>
-													<Pencil size={16} />
-												</button>
+												/>
 											</Tooltip>
 											<Tooltip content="Delete bind">
-												<button
-													className="icon-button danger"
-													type="button"
+												<Button
+													danger
 													aria-label="Delete bind"
+													icon={<Trash2 size={16} />}
 													disabled={update.isPending}
 													onClick={() =>
 														setDeleting({
@@ -237,93 +230,90 @@ function TrafficListenersEditorPage() {
 															listenerCount: bind.listeners.length
 														})
 													}
-												>
-													<Trash2 size={16} />
-												</button>
+												/>
 											</Tooltip>
 										</div>
 									</div>
 									{bind.listeners.length ? (
-										<div className="table-wrap">
-											<table>
-												<thead>
-													<tr>
-														<th>Name</th>
-														<th>Hostname</th>
-														<th>Protocol</th>
-														<th>Routes</th>
-														<th>Backends</th>
-														<th />
-													</tr>
-												</thead>
-												<tbody>
-													{bind.listeners.map((listener, listenerIndex) => (
-														<tr
-															key={`${listener.name}-${
-																// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-																listenerIndex
-															}`}
-														>
-															<td className="strong">
-																{listenerDisplayName(listener, listenerIndex)}
-															</td>
-															<td>{listener.hostname || '*'}</td>
-															<td>
-																<span className="badge">{listener.protocol ?? 'HTTP'}</span>
-															</td>
-															<td>
-																{(listener.routes?.length ?? 0) + (listener.tcpRoutes?.length ?? 0)}
-															</td>
-															<td>{listenerBackendCount(listener)}</td>
-															<td className="row-actions">
-																<Tooltip content="Add route">
-																	<Link
-																		className="icon-button"
-																		aria-label="Add route"
-																		to="/traffic/routes"
-																		search={{
-																			listener: `${bindIndex}:${listenerIndex}`
-																		}}
-																	>
-																		<RouteIcon size={16} />
-																	</Link>
-																</Tooltip>
-																<Tooltip content="Edit listener">
-																	<button
-																		className="icon-button"
-																		type="button"
-																		aria-label="Edit listener"
-																		onClick={() =>
-																			openListenerEditor(bindIndex, listener, listenerIndex)
-																		}
-																	>
-																		<Pencil size={16} />
-																	</button>
-																</Tooltip>
-																<Tooltip content="Delete listener">
-																	<button
-																		className="icon-button danger"
-																		type="button"
-																		aria-label="Delete listener"
-																		disabled={update.isPending}
-																		onClick={() =>
-																			setDeleting({
-																				kind: 'listener',
-																				bindIndex,
-																				listenerIndex,
-																				label: listenerDisplayName(listener, listenerIndex)
-																			})
-																		}
-																	>
-																		<Trash2 size={16} />
-																	</button>
-																</Tooltip>
-															</td>
-														</tr>
-													))}
-												</tbody>
-											</table>
-										</div>
+										<Table<TrafficListener>
+											size="middle"
+											rowKey={listener => bind.listeners.indexOf(listener)}
+											dataSource={bind.listeners}
+											pagination={false}
+											columns={[
+												{
+													title: 'Name',
+													key: 'name',
+													render: (_, listener, listenerIndex) => (
+														<strong>{listenerDisplayName(listener, listenerIndex)}</strong>
+													)
+												},
+												{
+													title: 'Hostname',
+													key: 'hostname',
+													render: (_, listener) => listener.hostname || '*'
+												},
+												{
+													title: 'Protocol',
+													key: 'protocol',
+													render: (_, listener) => <Tag>{listener.protocol ?? 'HTTP'}</Tag>
+												},
+												{
+													title: 'Routes',
+													key: 'routes',
+													render: (_, listener) =>
+														(listener.routes?.length ?? 0) + (listener.tcpRoutes?.length ?? 0)
+												},
+												{
+													title: 'Backends',
+													key: 'backends',
+													render: (_, listener) => listenerBackendCount(listener)
+												},
+												{
+													key: 'actions',
+													align: 'right',
+													render: (_, listener, listenerIndex) => (
+														<div className="row-actions">
+															<Tooltip content="Add route">
+																<ButtonLink
+																	color="default"
+																	variant="outlined"
+																	aria-label="Add route"
+																	icon={<RouteIcon size={16} />}
+																	to="/traffic/routes"
+																	search={{ listener: `${bindIndex}:${listenerIndex}` }}
+																/>
+															</Tooltip>
+															<Tooltip content="Edit listener">
+																<Button
+																	aria-label="Edit listener"
+																	icon={<Pencil size={16} />}
+																	onClick={() =>
+																		openListenerEditor(bindIndex, listener, listenerIndex)
+																	}
+																/>
+															</Tooltip>
+															<Tooltip content="Delete listener">
+																<Button
+																	danger
+																	aria-label="Delete listener"
+																	icon={<Trash2 size={16} />}
+																	disabled={update.isPending}
+																	onClick={() =>
+																		setDeleting({
+																			kind: 'listener',
+																			bindIndex,
+																			listenerIndex,
+																			label: listenerDisplayName(listener, listenerIndex)
+																		})
+																	}
+																/>
+															</Tooltip>
+														</div>
+													)
+												}
+											]}
+										/>
 									) : (
 										<EmptyState
 											title="No listeners on this bind"
@@ -479,13 +469,9 @@ function BindEditor(props: {
 			{error ? <StatusBanner state="bad" title={error} /> : null}
 			<div className="form-grid">
 				<Field label="Port" tooltip={props.help.field<TrafficBind>('LocalBind', 'port')}>
-					<input value={port} onChange={event => setPort(event.target.value)} />
+					<Input value={port} onChange={event => setPort(event.target.value)} />
 				</Field>
 			</div>
-			<details open>
-				<summary>Resulting YAML</summary>
-				<YamlBlock value={preview} />
-			</details>
 		</Drawer>
 	);
 }
@@ -521,11 +507,27 @@ function ListenerEditor(props: {
 				? { ...(listener.tls ?? {}), cert: cert.trim(), key: key.trim() }
 				: null
 	};
+	const merged = useMergedEdits(
+		typeof props.editing.listenerIndex === 'number' ? props.editing.listener : undefined,
+		preview,
+		['$defs', 'LocalListener']
+	);
 
 	return (
 		<Drawer
 			title={typeof props.editing.listenerIndex === 'number' ? 'Edit listener' : 'Add listener'}
 			onClose={props.onCancel}
+			raw={{
+				schemaPath: ['$defs', 'LocalListener'],
+				value: () => cleanListener(merged.value),
+				onChange: value => {
+					const next = value as TrafficListener;
+					setListener(next);
+					setCert(next.tls?.cert ?? '');
+					setKey(next.tls?.key ?? '');
+					merged.reset(next);
+				}
+			}}
 			dirty={draft !== initialDraft}
 			saving={props.saving}
 			footer={requestClose => (
@@ -536,20 +538,25 @@ function ListenerEditor(props: {
 					saving={props.saving}
 					onCancel={requestClose}
 					onSave={() =>
-						props.onSave(Number(bindIndex), cleanListener(preview), props.editing.listenerIndex)
+						props.onSave(
+							Number(bindIndex),
+							cleanListener(merged.value),
+							props.editing.listenerIndex
+						)
 					}
 					applyDiff={next => {
 						const bind = next.binds?.[Number(bindIndex)];
 						if (!bind) return;
 						if (typeof props.editing.listenerIndex === 'number') {
-							bind.listeners[props.editing.listenerIndex] = cleanListener(preview);
+							bind.listeners[props.editing.listenerIndex] = cleanListener(merged.value);
 						} else {
-							bind.listeners.push(cleanListener(preview));
+							bind.listeners.push(cleanListener(merged.value));
 						}
 					}}
 				/>
 			)}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			<div className="form-grid">
 				{typeof props.editing.listenerIndex !== 'number' ? (
 					<FieldGroup label="Bind" tooltip="Bind port this listener is attached to.">
@@ -564,8 +571,12 @@ function ListenerEditor(props: {
 						/>
 					</FieldGroup>
 				) : null}
-				<Field label="Name" tooltip={props.help.field<TrafficListener>('LocalListener', 'name')}>
-					<input
+				<Field
+					label="Name"
+					path="name"
+					tooltip={props.help.field<TrafficListener>('LocalListener', 'name')}
+				>
+					<Input
 						value={listener.name ?? ''}
 						onChange={event => setListener({ ...listener, name: event.target.value })}
 						placeholder="public-http"
@@ -573,13 +584,14 @@ function ListenerEditor(props: {
 				</Field>
 				<Field
 					label="Hostname"
+					path="hostname"
 					tooltip={props.help.field<TrafficListener>(
 						'LocalListener',
 						'hostname',
 						'Can be an exact hostname or wildcard. Leave blank to match all hostnames.'
 					)}
 				>
-					<input
+					<Input
 						value={listener.hostname ?? ''}
 						onChange={event => setListener({ ...listener, hostname: event.target.value || null })}
 						placeholder="*"
@@ -587,6 +599,7 @@ function ListenerEditor(props: {
 				</Field>
 				<FieldGroup
 					label="Protocol"
+					path="protocol"
 					tooltip={props.help.field<TrafficListener>('LocalListener', 'protocol')}
 				>
 					<EnumSelector
@@ -603,9 +616,10 @@ function ListenerEditor(props: {
 				<div className="form-grid">
 					<Field
 						label="Certificate"
+						path="tls.cert"
 						tooltip={props.help.field<LocalTLSServerConfig>('LocalTLSServerConfig', 'cert')}
 					>
-						<input
+						<Input
 							value={cert}
 							onChange={event => setCert(event.target.value)}
 							placeholder="/etc/certs/tls.crt"
@@ -613,9 +627,10 @@ function ListenerEditor(props: {
 					</Field>
 					<Field
 						label="Key"
+						path="tls.key"
 						tooltip={props.help.field<LocalTLSServerConfig>('LocalTLSServerConfig', 'key')}
 					>
-						<input
+						<Input
 							value={key}
 							onChange={event => setKey(event.target.value)}
 							placeholder="/etc/certs/tls.key"
@@ -629,10 +644,6 @@ function ListenerEditor(props: {
 				policies={listener.policies as Record<string, unknown> | null | undefined}
 				onChange={policies => setListener({ ...listener, policies })}
 			/>
-			<details open>
-				<summary>Resulting YAML</summary>
-				<YamlBlock value={cleanListener(preview)} />
-			</details>
 		</Drawer>
 	);
 }

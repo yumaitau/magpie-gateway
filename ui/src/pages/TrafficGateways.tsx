@@ -1,3 +1,4 @@
+import { Button, Checkbox, Input, Table, Tag } from 'antd';
 import { GitBranch, Network, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
@@ -6,6 +7,7 @@ import {
 	ConfigDiffSaveActions,
 	configDiffText
 } from '@/components/ConfigDiffDrawer';
+import { LostFieldsWarning, useMergedEdits } from '@/components/EditorContracts';
 import {
 	Drawer,
 	Dropdown,
@@ -14,10 +16,8 @@ import {
 	PageHeader,
 	Panel,
 	StatusBanner,
-	Tooltip,
-	YamlBlock
+	Tooltip
 } from '@/components/Primitives';
-import { isDatabaseConfigResource } from '@/config';
 import { useStickyQueryParam } from '@/drawerRouteState';
 import type {
 	LocalAttachedRoute,
@@ -25,14 +25,17 @@ import type {
 	LocalTLSServerConfig
 } from '@/gateway-config';
 import {
+	resetFinishedSaves,
+	useConfigResourcesByKind,
 	useDeleteConfigResource,
-	useMcpConfigData,
-	useTrafficConfigData,
+	useRawGatewayConfig,
+	useRuntimeInfo,
 	useUpdateConfig,
 	useUpsertConfigResource
 } from '@/hooks';
 import { TrafficPolicySection } from '@/pages/traffic/TrafficPolicySection';
 import { type SchemaHelp, useSchemaHelp } from '@/schemaHelp';
+import { trafficGatewayMap } from '@/traffic';
 import type {
 	GatewayConfig,
 	TrafficBind,
@@ -70,43 +73,49 @@ const gatewayProtocolOptions = [
 ];
 
 export function TrafficGatewaysPage() {
-	const traffic = useTrafficConfigData();
-	const mcpData = useMcpConfigData();
-	const config = {
-		...traffic.config,
-		data:
-			traffic.data && mcpData.data?.mcp ? { ...traffic.data, mcp: mcpData.data.mcp } : traffic.data,
-		isLoading: traffic.isLoading || mcpData.isLoading,
-		isError: Boolean(traffic.error ?? mcpData.error),
-		error: traffic.error ?? mcpData.error
-	};
+	const runtime = useRuntimeInfo();
+	const hybrid = runtime.data?.ui.configStoreMode === 'hybrid';
+	const gatewayQuery = useConfigResourcesByKind('traffic.gateway');
 	const update = useUpdateConfig();
 	const upsertResource = useUpsertConfigResource();
 	const deleteResource = useDeleteConfigResource();
 	const help = useSchemaHelp();
 	const [drawer, setDrawer] = useStickyQueryParam('gateway');
 	const [migrationOpen, setMigrationOpen] = useState(false);
-	const gateways = useMemo<GatewayRow[]>(
-		() =>
-			Object.entries(config.data?.gateways ?? {}).map(([name, gateway]) => ({
-				name,
-				gateway
-			})),
-		[config.data]
+	const gatewayMap = useMemo(
+		() => trafficGatewayMap(gatewayQuery.data?.resources),
+		[gatewayQuery.data]
 	);
-	const hasLegacyBinds = Boolean(config.data?.binds?.length);
-	const showLegacyBindsWarning = hasLegacyBinds && gateways.length === 0;
-	const migration = useMemo(() => bindMigration(config.data), [config.data]);
+	const gateways = useMemo<GatewayRow[]>(
+		() => Object.entries(gatewayMap).map(([name, gateway]) => ({ name, gateway })),
+		[gatewayMap]
+	);
+	const hasLegacyBinds = Boolean(runtime.data?.config?.binds);
+	const defaultTraffic = defaultGatewayTraffic(runtime.data?.config);
 	const activeGateway =
 		drawer === 'new'
-			? { name: 'public', gateway: { port: 8080 } }
+			? { name: availableGatewayName(gatewayMap, undefined), gateway: { port: 8080 } }
 			: drawer && !drawer.startsWith('listener:')
-				? gatewayEditorFromName(drawer, config.data?.gateways)
+				? gatewayEditorFromName(drawer, gatewayMap)
 				: null;
-	const activeListener = gatewayListenerEditorFromValue(drawer, config.data?.gateways);
+	const activeListener = gatewayListenerEditorFromValue(drawer, gatewayMap);
+	const drawerGateway = activeGateway?.previousName ?? activeListener?.gatewayName;
+	const drawerFileDiff =
+		Boolean(activeGateway || activeListener) &&
+		!(hybrid && (!drawerGateway || databaseGateway(drawerGateway)));
+	const rawConfig = useRawGatewayConfig({ enabled: hasLegacyBinds || drawerFileDiff });
+	const migration = useMemo(() => bindMigration(rawConfig.data), [rawConfig.data]);
+	const showLegacyBindsWarning = hasLegacyBinds && gateways.length === 0;
+	const isLoading = runtime.isLoading || gatewayQuery.isLoading;
+	const error = runtime.error ?? gatewayQuery.error ?? rawConfig.error;
 
 	function closeDrawer() {
 		setDrawer(null, 'replace');
+	}
+
+	function cancelDrawer() {
+		resetFinishedSaves(update, upsertResource);
+		closeDrawer();
 	}
 
 	function saveGateway(draft: GatewayEditorState) {
@@ -125,14 +134,16 @@ export function TrafficGatewaysPage() {
 	}
 
 	function databaseGateway(name: string) {
-		return isDatabaseConfigResource(traffic.resources, 'traffic.gateway', name);
+		return gatewayQuery.data?.resources.some(
+			resource => resource.id === name && resource.source === 'database'
+		);
 	}
 
 	function saveGatewayListeners(
 		gatewayName: string,
 		updateListeners: (gateway: TrafficGateway) => void
 	) {
-		const gateway = structuredClone(config.data?.gateways?.[gatewayName]);
+		const gateway = structuredClone(gatewayMap[gatewayName]);
 		if (!gateway) return;
 		updateListeners(gateway);
 		upsertResource.mutate(
@@ -148,6 +159,7 @@ export function TrafficGatewaysPage() {
 	const saving = update.isPending || upsertResource.isPending || deleteResource.isPending;
 	const saveError =
 		update.error?.message ?? upsertResource.error?.message ?? deleteResource.error?.message ?? null;
+	const drawerError = update.error?.message ?? upsertResource.error?.message;
 	const saved = update.isSuccess || upsertResource.isSuccess || deleteResource.isSuccess;
 
 	return (
@@ -156,14 +168,13 @@ export function TrafficGatewaysPage() {
 				title="Traffic Gateways"
 				description="Configure named gateway listeners that LLM, MCP, UI, and routes can attach to."
 				actions={
-					<button className="button primary" type="button" onClick={() => setDrawer('new')}>
-						<Plus size={16} />
+					<Button type="primary" icon={<Plus size={16} />} onClick={() => setDrawer('new')}>
 						Add gateway
-					</button>
+					</Button>
 				}
 			/>
 
-			{saveError ? (
+			{saveError && !activeGateway && !activeListener ? (
 				<StatusBanner state="bad" title="Save failed">
 					{saveError}
 				</StatusBanner>
@@ -175,10 +186,9 @@ export function TrafficGatewaysPage() {
 					title="Detected legacy binds config"
 					action={
 						migration ? (
-							<button className="button" type="button" onClick={() => setMigrationOpen(true)}>
-								<GitBranch size={16} />
+							<Button icon={<GitBranch size={16} />} onClick={() => setMigrationOpen(true)}>
 								Review migration
-							</button>
+							</Button>
 						) : null
 					}
 				>
@@ -188,21 +198,24 @@ export function TrafficGatewaysPage() {
 			) : null}
 
 			<Panel>
-				{config.isLoading ? (
+				{isLoading ? (
 					<StatusBanner state="loading" title="Loading gateways" />
-				) : config.isError ? (
+				) : error ? (
 					<StatusBanner state="bad" title="Configuration API unavailable">
-						{config.error?.message}
+						{error.message}
+					</StatusBanner>
+				) : gatewayQuery.forbidden ? (
+					<StatusBanner state="warn" title="Gateways are hidden">
+						Your access does not include viewing traffic gateways.
 					</StatusBanner>
 				) : gateways.length === 0 ? (
 					<EmptyState
 						title="No gateways configured"
 						description="Add a named gateway before attaching LLM, MCP, UI, or routes."
 						action={
-							<button className="button primary" type="button" onClick={() => setDrawer('new')}>
-								<Network size={16} />
+							<Button type="primary" icon={<Network size={16} />} onClick={() => setDrawer('new')}>
 								Add gateway
-							</button>
+							</Button>
 						}
 					/>
 				) : (
@@ -221,142 +234,136 @@ export function TrafficGatewaysPage() {
 										</p>
 									</div>
 									<div className="button-row">
-										<span className="badge">{gatewayProtocolLabel(gateway)}</span>
-										<span className={gatewayHasTls(gateway) ? 'badge ok' : 'badge'}>
+										<Tag>{gatewayProtocolLabel(gateway)}</Tag>
+										<Tag color={gatewayHasTls(gateway) ? 'success' : undefined}>
 											{gatewayHasTls(gateway) ? 'TLS' : 'Plain'}
-										</span>
+										</Tag>
 										{gateway.listeners?.length ? (
 											<Tooltip content="Add listener">
-												<button
-													className="icon-button"
-													type="button"
+												<Button
 													aria-label="Add listener"
-													disabled={traffic.hybrid && !databaseGateway(name)}
+													icon={<Plus size={16} />}
+													disabled={hybrid && !databaseGateway(name)}
 													onClick={() => setDrawer(`listener:new:${name}`)}
-												>
-													<Plus size={16} />
-												</button>
+												/>
 											</Tooltip>
 										) : null}
 										<Tooltip
 											content={
-												traffic.hybrid && !databaseGateway(name)
+												hybrid && !databaseGateway(name)
 													? 'File-owned gateways must be edited in raw configuration'
 													: 'Edit gateway'
 											}
 										>
-											<button
-												className="icon-button"
-												type="button"
+											<Button
 												aria-label="Edit gateway"
-												disabled={traffic.hybrid && !databaseGateway(name)}
+												icon={<Pencil size={16} />}
+												disabled={hybrid && !databaseGateway(name)}
 												onClick={() => setDrawer(name)}
-											>
-												<Pencil size={16} />
-											</button>
+											/>
 										</Tooltip>
 										<Tooltip
 											content={
-												traffic.hybrid && !databaseGateway(name)
+												hybrid && !databaseGateway(name)
 													? 'File-owned gateways cannot be deleted here'
 													: 'Delete gateway'
 											}
 										>
-											<button
-												className="icon-button danger"
-												type="button"
+											<Button
+												danger
 												aria-label="Delete gateway"
-												disabled={traffic.hybrid && !databaseGateway(name)}
+												icon={<Trash2 size={16} />}
+												disabled={hybrid && !databaseGateway(name)}
 												onClick={() => deleteGateway(name)}
-											>
-												<Trash2 size={16} />
-											</button>
+											/>
 										</Tooltip>
 									</div>
 								</div>
 								{gateway.listeners?.length ? (
-									<div className="table-wrap">
-										<table>
-											<thead>
-												<tr>
-													<th>Name</th>
-													<th>Hostname</th>
-													<th>Protocol</th>
-													<th>TLS</th>
-													<th>Policies</th>
-													<th />
-												</tr>
-											</thead>
-											<tbody>
-												{gateway.listeners.map((listener, listenerIndex) => (
-													<tr
-														key={`${listener.name}-${
-															// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-															listenerIndex
-														}`}
-													>
-														<td className="strong">
-															{gatewayListenerName(listener, listenerIndex)}
-														</td>
-														<td>{listener.hostname || '*'}</td>
-														<td>{gatewayProtocolLabel(listener)}</td>
-														<td>
-															<span className={listener.tls ? 'badge ok' : 'badge'}>
-																{listener.tls ? 'TLS' : 'Plain'}
-															</span>
-														</td>
-														<td>{gatewayListenerPolicyCount(listener)}</td>
-														<td className="row-actions">
-															<Tooltip
-																content={
-																	traffic.hybrid && !databaseGateway(name)
-																		? 'File-owned listeners must be edited in raw configuration'
-																		: 'Edit listener'
+									<Table<TrafficGatewayListener>
+										size="middle"
+										rowKey={listener => gateway.listeners?.indexOf(listener) ?? 0}
+										dataSource={gateway.listeners}
+										pagination={false}
+										columns={[
+											{
+												title: 'Name',
+												key: 'name',
+												render: (_, listener, listenerIndex) => (
+													<strong>{gatewayListenerName(listener, listenerIndex)}</strong>
+												)
+											},
+											{
+												title: 'Hostname',
+												key: 'hostname',
+												render: (_, listener) => listener.hostname || '*'
+											},
+											{
+												title: 'Protocol',
+												key: 'protocol',
+												render: (_, listener) => gatewayProtocolLabel(listener)
+											},
+											{
+												title: 'TLS',
+												key: 'tls',
+												render: (_, listener) => (
+													<Tag color={listener.tls ? 'success' : undefined}>
+														{listener.tls ? 'TLS' : 'Plain'}
+													</Tag>
+												)
+											},
+											{
+												title: 'Policies',
+												key: 'policies',
+												render: (_, listener) => gatewayListenerPolicyCount(listener)
+											},
+											{
+												key: 'actions',
+												align: 'right',
+												render: (_, _listener, listenerIndex) => (
+													<div className="row-actions">
+														<Tooltip
+															content={
+																hybrid && !databaseGateway(name)
+																	? 'File-owned listeners must be edited in raw configuration'
+																	: 'Edit listener'
+															}
+														>
+															<Button
+																aria-label="Edit listener"
+																icon={<Pencil size={16} />}
+																disabled={hybrid && !databaseGateway(name)}
+																onClick={() => setDrawer(`listener:edit:${name}:${listenerIndex}`)}
+															/>
+														</Tooltip>
+														<Tooltip
+															content={
+																hybrid && !databaseGateway(name)
+																	? 'File-owned listeners cannot be deleted here'
+																	: 'Delete listener'
+															}
+														>
+															<Button
+																danger
+																aria-label="Delete listener"
+																icon={<Trash2 size={16} />}
+																disabled={hybrid && !databaseGateway(name)}
+																onClick={() =>
+																	saveGatewayListeners(name, gateway => {
+																		if (!gateway.listeners) return;
+																		gateway.listeners = gateway.listeners.filter(
+																			(_, index) => index !== listenerIndex
+																		);
+																		if (gateway.listeners.length === 0) delete gateway.listeners;
+																	})
 																}
-															>
-																<button
-																	className="icon-button"
-																	type="button"
-																	aria-label="Edit listener"
-																	disabled={traffic.hybrid && !databaseGateway(name)}
-																	onClick={() =>
-																		setDrawer(`listener:edit:${name}:${listenerIndex}`)
-																	}
-																>
-																	<Pencil size={16} />
-																</button>
-															</Tooltip>
-															<Tooltip
-																content={
-																	traffic.hybrid && !databaseGateway(name)
-																		? 'File-owned listeners cannot be deleted here'
-																		: 'Delete listener'
-																}
-															>
-																<button
-																	className="icon-button danger"
-																	type="button"
-																	aria-label="Delete listener"
-																	disabled={traffic.hybrid && !databaseGateway(name)}
-																	onClick={() =>
-																		saveGatewayListeners(name, gateway => {
-																			if (!gateway.listeners) return;
-																			gateway.listeners = gateway.listeners.filter(
-																				(_, index) => index !== listenerIndex
-																			);
-																			if (gateway.listeners.length === 0) delete gateway.listeners;
-																		})
-																	}
-																>
-																	<Trash2 size={16} />
-																</button>
-															</Tooltip>
-														</td>
-													</tr>
-												))}
-											</tbody>
-										</table>
-									</div>
+															/>
+														</Tooltip>
+													</div>
+												)
+											}
+										]}
+									/>
 								) : null}
 							</section>
 						))}
@@ -368,19 +375,16 @@ export function TrafficGatewaysPage() {
 				<GatewayEditor
 					key={`${activeGateway.previousName ?? 'new'}:${drawer ?? ''}`}
 					initial={activeGateway}
-					config={config.data}
+					config={rawConfig.data}
+					gateways={gatewayMap}
+					defaultTraffic={defaultTraffic}
 					help={help}
 					saving={saving}
 					databaseBacked={
-						traffic.hybrid &&
-						(!activeGateway.previousName ||
-							isDatabaseConfigResource(
-								traffic.resources,
-								'traffic.gateway',
-								activeGateway.previousName
-							))
+						hybrid && (!activeGateway.previousName || databaseGateway(activeGateway.previousName))
 					}
-					onCancel={closeDrawer}
+					saveError={drawerError}
+					onCancel={cancelDrawer}
 					onSave={saveGateway}
 				/>
 			) : null}
@@ -389,18 +393,13 @@ export function TrafficGatewaysPage() {
 				<GatewayListenerEditor
 					key={drawer ?? 'listener-local'}
 					editing={activeListener}
-					config={config.data}
+					config={rawConfig.data}
+					gateways={gatewayMap}
 					help={help}
 					saving={saving}
-					databaseBacked={
-						traffic.hybrid &&
-						isDatabaseConfigResource(
-							traffic.resources,
-							'traffic.gateway',
-							activeListener.gatewayName
-						)
-					}
-					onCancel={closeDrawer}
+					databaseBacked={hybrid && databaseGateway(activeListener.gatewayName)}
+					saveError={drawerError}
+					onCancel={cancelDrawer}
 					onSave={(gatewayName, listener, listenerIndex) =>
 						saveGatewayListeners(gatewayName, gateway => {
 							gateway.listeners ??= [];
@@ -414,10 +413,10 @@ export function TrafficGatewaysPage() {
 				/>
 			) : null}
 
-			{migrationOpen && config.data && migration ? (
+			{migrationOpen && rawConfig.data && migration ? (
 				<ConfigDiffDrawer
 					title="Migrate binds to gateways"
-					{...configDiffText(config.data, migration.config)}
+					{...configDiffText(rawConfig.data, migration.config)}
 					saving={update.isPending}
 					onClose={() => setMigrationOpen(false)}
 					onSave={() =>
@@ -439,9 +438,12 @@ export function TrafficGatewaysPage() {
 function GatewayEditor(props: {
 	initial: GatewayEditorState;
 	config?: GatewayConfig;
+	gateways: Record<string, TrafficGateway>;
+	defaultTraffic: string[];
 	help: SchemaHelp;
 	saving: boolean;
 	databaseBacked?: boolean;
+	saveError?: string;
 	onCancel: () => void;
 	onSave: (draft: GatewayEditorState) => void;
 }) {
@@ -456,16 +458,13 @@ function GatewayEditor(props: {
 	const hasTls = protocol === 'HTTPS' || protocol === 'TLS';
 	const canEnableMultipleListeners = !hasTls && policyCount === 0;
 	const anotherDefaultGateway = Boolean(
-		props.config?.gateways?.default && props.initial.previousName !== 'default'
+		props.gateways.default && props.initial.previousName !== 'default'
 	);
-	const defaultTraffic = defaultGatewayTraffic(props.config);
 	const invalidDefaultName = !defaultGateway && name.trim() === 'default';
 	const duplicateName = Boolean(
-		name.trim() &&
-			name.trim() !== props.initial.previousName &&
-			props.config?.gateways?.[name.trim()]
+		name.trim() && name.trim() !== props.initial.previousName && props.gateways[name.trim()]
 	);
-	const preview: TrafficGateway = cleanGateway({
+	const preview: TrafficGateway = {
 		...(multipleListeners ? withoutGatewayPolicies(gateway) : gateway),
 		listeners: multipleListeners
 			? gateway.listeners?.length
@@ -478,12 +477,36 @@ function GatewayEditor(props: {
 			(cert.trim() || key.trim())
 				? { ...(gateway.tls ?? {}), cert: cert.trim(), key: key.trim() }
 				: null
-	});
+	};
+	const merged = useMergedEdits(
+		props.initial.previousName ? props.initial.gateway : undefined,
+		preview,
+		['$defs', 'LocalGateway']
+	);
+	// Normalize after merging so fields this cleanup drops still count as edited.
+	// TLS without cert/key (e.g. SPIFFE) shows as `tls: null` either way, so the
+	// merge keeps it; drop it when the gateway no longer allows TLS.
+	const saved = cleanGateway(
+		!multipleListeners && hasTls ? merged.value : { ...merged.value, tls: null }
+	);
 
 	return (
 		<Drawer
 			title={props.initial.previousName ? 'Edit gateway' : 'Add gateway'}
 			onClose={props.onCancel}
+			error={props.saveError}
+			raw={{
+				schemaPath: ['$defs', 'LocalGateway'],
+				value: () => saved,
+				onChange: value => {
+					const next = value as TrafficGateway;
+					setGateway(next);
+					setMultipleListeners(Boolean(next.listeners?.length));
+					setCert(next.tls?.cert ?? '');
+					setKey(next.tls?.key ?? '');
+					merged.reset(next);
+				}
+			}}
 			footer={
 				<ConfigDiffSaveActions
 					config={props.config}
@@ -494,20 +517,20 @@ function GatewayEditor(props: {
 										name: props.initial.name,
 										...props.initial.gateway
 									},
-									modified: { name: name.trim(), ...preview }
+									modified: { name: name.trim(), ...saved }
 								}
 							: undefined
 					}
 					diffTitle="Gateway config diff"
 					saveLabel="Save gateway"
 					saving={props.saving}
-					saveDisabled={!name.trim() || invalidDefaultName || duplicateName}
+					saveDisabled={invalidDefaultName || duplicateName}
 					onCancel={props.onCancel}
 					onSave={() =>
 						props.onSave({
 							previousName: props.initial.previousName,
 							name: name.trim(),
-							gateway: preview
+							gateway: saved
 						})
 					}
 					applyDiff={next => {
@@ -515,22 +538,31 @@ function GatewayEditor(props: {
 						if (props.initial.previousName && props.initial.previousName !== name.trim()) {
 							delete next.gateways[props.initial.previousName];
 						}
-						next.gateways[name.trim()] = cleanGateway(preview);
+						next.gateways[name.trim()] = saved;
 					}}
 				/>
 			}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			<div className="form-grid gateway-identity-grid">
-				<Field label="Name" tooltip="Features and routes reference this gateway by name.">
-					<input
+				<Field
+					label="Name"
+					missing={!name.trim()}
+					tooltip="Features and routes reference this gateway by name."
+				>
+					<Input
 						value={name}
 						disabled={defaultGateway}
 						onChange={event => setName(event.target.value)}
 						placeholder="public"
 					/>
 				</Field>
-				<Field label="Port" tooltip={props.help.field<TrafficGateway>('LocalGateway', 'port')}>
-					<input
+				<Field
+					label="Port"
+					path="port"
+					tooltip={props.help.field<TrafficGateway>('LocalGateway', 'port')}
+				>
+					<Input
 						value={gateway.port?.toString() ?? ''}
 						onChange={event =>
 							setGateway({
@@ -544,30 +576,25 @@ function GatewayEditor(props: {
 			</div>
 
 			<div className="gateway-default-option">
-				<label className="config-option-row">
-					<input
-						type="checkbox"
-						checked={defaultGateway}
-						disabled={anotherDefaultGateway}
-						onChange={event => {
-							const checked = event.target.checked;
-							setDefaultGateway(checked);
-							setName(
-								checked
-									? 'default'
-									: availableGatewayName(props.config?.gateways, props.initial.previousName)
-							);
-						}}
-					/>
-					<span>
-						<strong>Default gateway</strong>
-						<small>
-							{anotherDefaultGateway
-								? 'Another gateway is already the default gateway.'
-								: 'Use this gateway for enabled traffic without an explicit gateway selection.'}
-						</small>
-					</span>
-				</label>
+				<Checkbox
+					className="config-option-row"
+					checked={defaultGateway}
+					disabled={anotherDefaultGateway}
+					onChange={event => {
+						const checked = event.target.checked;
+						setDefaultGateway(checked);
+						setName(
+							checked ? 'default' : availableGatewayName(props.gateways, props.initial.previousName)
+						);
+					}}
+				>
+					<strong>Default gateway</strong>
+					<small>
+						{anotherDefaultGateway
+							? 'Another gateway is already the default gateway.'
+							: 'Use this gateway for enabled traffic without an explicit gateway selection.'}
+					</small>
+				</Checkbox>
 
 				{invalidDefaultName ? (
 					<StatusBanner state="bad" title="Default name is reserved">
@@ -582,7 +609,7 @@ function GatewayEditor(props: {
 				{defaultGateway && props.initial.previousName !== 'default' ? (
 					<StatusBanner state="warn" title="Default gateway">
 						This will make the gateway the default gateway. This will impact{' '}
-						{defaultTraffic.length ? defaultTraffic.join(', ') : 'no enabled'} traffic.
+						{props.defaultTraffic.length ? props.defaultTraffic.join(', ') : 'no enabled'} traffic.
 					</StatusBanner>
 				) : null}
 			</div>
@@ -591,6 +618,7 @@ function GatewayEditor(props: {
 				<div className="form-grid">
 					<Field
 						label="Protocol"
+						path="protocol"
 						tooltip={props.help.field<TrafficGateway>('LocalGateway', 'protocol')}
 					>
 						<Dropdown
@@ -615,37 +643,34 @@ function GatewayEditor(props: {
 			) : null}
 
 			<div className="form-grid">
-				<label className="config-option-row">
-					<input
-						type="checkbox"
-						checked={multipleListeners}
-						disabled={!multipleListeners && !canEnableMultipleListeners}
-						onChange={event => {
-							const enabled = event.target.checked;
-							setMultipleListeners(enabled);
-							if (enabled) {
-								setGateway(current => ({
-									...withoutGatewayPolicies(current),
-									protocol: null,
-									tls: null,
-									listeners: current.listeners?.length ? current.listeners : [{ name: 'listener1' }]
-								}));
-								setCert('');
-								setKey('');
-							} else {
-								setGateway(current => ({ ...current, listeners: [] }));
-							}
-						}}
-					/>
-					<span>
-						<strong>Multiple listeners</strong>
-						<small>
-							{!multipleListeners && !canEnableMultipleListeners
-								? 'Unavailable while gateway TLS or policies are configured.'
-								: 'Use named listeners for per-hostname TLS and policies.'}
-						</small>
-					</span>
-				</label>
+				<Checkbox
+					className="config-option-row"
+					checked={multipleListeners}
+					disabled={!multipleListeners && !canEnableMultipleListeners}
+					onChange={event => {
+						const enabled = event.target.checked;
+						setMultipleListeners(enabled);
+						if (enabled) {
+							setGateway(current => ({
+								...withoutGatewayPolicies(current),
+								protocol: null,
+								tls: null,
+								listeners: current.listeners?.length ? current.listeners : [{ name: 'listener1' }]
+							}));
+							setCert('');
+							setKey('');
+						} else {
+							setGateway(current => ({ ...current, listeners: [] }));
+						}
+					}}
+				>
+					<strong>Multiple listeners</strong>
+					<small>
+						{!multipleListeners && !canEnableMultipleListeners
+							? 'Unavailable while gateway TLS or policies are configured.'
+							: 'Use named listeners for per-hostname TLS and policies.'}
+					</small>
+				</Checkbox>
 			</div>
 
 			{!multipleListeners ? (
@@ -668,21 +693,14 @@ function GatewayEditor(props: {
 					onChange={policies => setGateway({ ...withoutGatewayPolicies(gateway), ...policies })}
 				/>
 			) : null}
-
-			<details open>
-				<summary>Resulting YAML</summary>
-				<YamlBlock value={{ [name.trim() || 'gateway']: preview }} />
-			</details>
 		</Drawer>
 	);
 }
 
-function defaultGatewayTraffic(config: GatewayConfig | undefined) {
+function defaultGatewayTraffic(config: { llm: boolean; mcp: boolean; ui: boolean } | undefined) {
 	const traffic: string[] = [];
 	if (config?.llm) traffic.push('LLM');
-	if (config && Object.hasOwn(config, 'ui')) {
-		traffic.push('UI');
-	}
+	if (config?.ui) traffic.push('UI');
 	if (config?.mcp) traffic.push('MCP');
 	return traffic;
 }
@@ -712,9 +730,10 @@ function GatewayTLSFields(props: {
 			<div className="form-grid">
 				<Field
 					label="Certificate"
+					path="tls.cert"
 					tooltip={props.help.field<LocalTLSServerConfig>('LocalTLSServerConfig', 'cert')}
 				>
-					<input
+					<Input
 						value={props.cert}
 						onChange={event => props.onCertChange(event.target.value)}
 						placeholder="/etc/certs/tls.crt"
@@ -722,9 +741,10 @@ function GatewayTLSFields(props: {
 				</Field>
 				<Field
 					label="Key"
+					path="tls.key"
 					tooltip={props.help.field<LocalTLSServerConfig>('LocalTLSServerConfig', 'key')}
 				>
-					<input
+					<Input
 						value={props.keyValue}
 						onChange={event => props.onKeyChange(event.target.value)}
 						placeholder="/etc/certs/tls.key"
@@ -738,9 +758,11 @@ function GatewayTLSFields(props: {
 function GatewayListenerEditor(props: {
 	editing: GatewayListenerEditorState;
 	config?: GatewayConfig;
+	gateways: Record<string, TrafficGateway>;
 	help: SchemaHelp;
 	saving: boolean;
 	databaseBacked?: boolean;
+	saveError?: string;
 	onCancel: () => void;
 	onSave: (gatewayName: string, listener: TrafficGatewayListener, listenerIndex?: number) => void;
 }) {
@@ -750,21 +772,31 @@ function GatewayListenerEditor(props: {
 	const [cert, setCert] = useState(listener.tls?.cert ?? '');
 	const [key, setKey] = useState(listener.tls?.key ?? '');
 	const protocol = effectiveGatewayProtocol(listener);
-	const preview = cleanGatewayListener({
+	const preview: TrafficGatewayListener = {
 		...listener,
 		tls:
 			(protocol === 'HTTPS' || protocol === 'TLS') && (cert.trim() || key.trim())
 				? { ...(listener.tls ?? {}), cert: cert.trim(), key: key.trim() }
 				: null
-	});
-	const originalGateway = props.config?.gateways?.[props.editing.gatewayName];
+	};
+	const merged = useMergedEdits(
+		typeof props.editing.listenerIndex === 'number' ? props.editing.listener : undefined,
+		preview,
+		['$defs', 'LocalGatewayListener']
+	);
+	// Normalize after merging so fields this cleanup drops still count as edited.
+	// See GatewayEditor for why TLS is dropped here.
+	const saved = cleanGatewayListener(
+		protocol === 'HTTPS' || protocol === 'TLS' ? merged.value : { ...merged.value, tls: null }
+	);
+	const originalGateway = props.gateways[props.editing.gatewayName];
 	const modifiedGateway = originalGateway ? structuredClone(originalGateway) : undefined;
 	if (modifiedGateway) {
 		modifiedGateway.listeners ??= [];
 		if (typeof props.editing.listenerIndex === 'number') {
-			modifiedGateway.listeners[props.editing.listenerIndex] = preview;
+			modifiedGateway.listeners[props.editing.listenerIndex] = saved;
 		} else {
-			modifiedGateway.listeners.push(preview);
+			modifiedGateway.listeners.push(saved);
 		}
 	}
 
@@ -772,6 +804,18 @@ function GatewayListenerEditor(props: {
 		<Drawer
 			title={typeof props.editing.listenerIndex === 'number' ? 'Edit listener' : 'Add listener'}
 			onClose={props.onCancel}
+			error={props.saveError}
+			raw={{
+				schemaPath: ['$defs', 'LocalGatewayListener'],
+				value: () => saved,
+				onChange: value => {
+					const next = value as TrafficGatewayListener;
+					setListener(next);
+					setCert(next.tls?.cert ?? '');
+					setKey(next.tls?.key ?? '');
+					merged.reset(next);
+				}
+			}}
 			footer={
 				<ConfigDiffSaveActions
 					config={props.config}
@@ -793,28 +837,28 @@ function GatewayListenerEditor(props: {
 					saveLabel="Save listener"
 					saving={props.saving}
 					onCancel={props.onCancel}
-					onSave={() =>
-						props.onSave(props.editing.gatewayName, preview, props.editing.listenerIndex)
-					}
+					onSave={() => props.onSave(props.editing.gatewayName, saved, props.editing.listenerIndex)}
 					applyDiff={next => {
 						const gateway = next.gateways?.[props.editing.gatewayName];
 						if (!gateway) return;
 						gateway.listeners ??= [];
 						if (typeof props.editing.listenerIndex === 'number') {
-							gateway.listeners[props.editing.listenerIndex] = preview;
+							gateway.listeners[props.editing.listenerIndex] = saved;
 						} else {
-							gateway.listeners.push(preview);
+							gateway.listeners.push(saved);
 						}
 					}}
 				/>
 			}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			<div className="form-grid">
 				<Field
 					label="Name"
+					path="name"
 					tooltip={props.help.field<TrafficGatewayListener>('LocalGatewayListener', 'name')}
 				>
-					<input
+					<Input
 						value={listener.name ?? ''}
 						onChange={event => setListener({ ...listener, name: event.target.value || null })}
 						placeholder="listener1"
@@ -822,6 +866,7 @@ function GatewayListenerEditor(props: {
 				</Field>
 				<Field
 					label="Protocol"
+					path="protocol"
 					tooltip={props.help.field<TrafficGatewayListener>('LocalGatewayListener', 'protocol')}
 				>
 					<Dropdown
@@ -844,13 +889,14 @@ function GatewayListenerEditor(props: {
 				</Field>
 				<Field
 					label="Hostname"
+					path="hostname"
 					tooltip={props.help.field<TrafficGatewayListener>(
 						'LocalGatewayListener',
 						'hostname',
 						'Can be an exact hostname or wildcard. Leave blank to match all hostnames.'
 					)}
 				>
-					<input
+					<Input
 						value={listener.hostname ?? ''}
 						onChange={event => setListener({ ...listener, hostname: event.target.value || null })}
 						placeholder="*"
@@ -877,10 +923,6 @@ function GatewayListenerEditor(props: {
 					})
 				}
 			/>
-			<details open>
-				<summary>Resulting YAML</summary>
-				<YamlBlock value={preview} />
-			</details>
 		</Drawer>
 	);
 }

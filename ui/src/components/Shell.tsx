@@ -1,5 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
+import { Breadcrumb, Button, Dropdown, Layout, Menu, type MenuProps } from 'antd';
 import {
 	BarChart3,
 	Bolt,
@@ -17,7 +18,7 @@ import {
 	Home,
 	KeyRound,
 	LogOut,
-	Menu,
+	Menu as MenuIcon,
 	MessageSquarePlus,
 	Moon,
 	Network,
@@ -38,15 +39,10 @@ import type { RuntimeUser } from '@/api/runtimeApi';
 import logoDark from '@/assets/agw-dark.svg';
 import logoLight from '@/assets/agw-light.svg';
 import { StatusBanner, Tooltip, useDismissiblePopover } from '@/components/Primitives';
-import {
-	useConfigDumpMode,
-	useEffectiveGatewayConfig,
-	useMcpConfigData,
-	useRuntimeInfo,
-	useTrafficConfigData
-} from '@/hooks';
+import { useConfigDumpMode, useRuntimeInfo } from '@/hooks';
 import { enforcementLabel, isMagpie, useMagpieSession } from '@/magpie';
 import { helpTopic } from '@/pages/Help';
+import { useTheme } from '@/theme';
 
 type NavItemConfig = {
 	to: string;
@@ -78,6 +74,7 @@ const projectLinks = [
 
 export function Shell() {
 	const router = useRouterState();
+	const navigate = useNavigate();
 	const magpie = useMagpieSession();
 	const canReadGateway = !isMagpie || Boolean(magpie.data?.canReadGateway);
 	const runtime = useRuntimeInfo({ enabled: canReadGateway });
@@ -91,45 +88,18 @@ export function Shell() {
 		return () => window.removeEventListener('magpie-settings-changed', refresh);
 	}, [queryClient]);
 	const dumpMode = mode.data?.mode === 'dump';
-	const config = useEffectiveGatewayConfig({
-		enabled: canReadGateway && Boolean(mode.data && mode.data.mode !== 'dump')
-	});
-	const mcpData = useMcpConfigData({
-		enabled: canReadGateway && Boolean(mode.data && mode.data.mode !== 'dump')
-	});
-	const trafficData = useTrafficConfigData({
-		enabled: canReadGateway && Boolean(mode.data && mode.data.mode !== 'dump')
-	});
-	const [theme, setTheme] = useState(
-		() =>
-			localStorage.getItem('theme') ??
-			(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-	);
-	const [mobileNavOpen, setMobileNavOpen] = useState(false);
-	const mobileNavRef = useDismissiblePopover<HTMLDivElement>(mobileNavOpen, () =>
-		setMobileNavOpen(false)
-	);
-	const hasLlm = dumpMode ? false : config.data ? Boolean(config.data.llm) : true;
-	const hasMcp = dumpMode ? false : mcpData.data ? Boolean(mcpData.data.mcp) : true;
-	const hasTraffic = dumpMode
-		? true
-		: trafficData.data
-			? Boolean(trafficData.data.binds?.length) ||
-				'gateways' in trafficData.data ||
-				'routes' in trafficData.data ||
-				'tcpRoutes' in trafficData.data
-			: true;
-	const hasBinds = dumpMode ? true : config.data ? Boolean(config.data.binds?.length) : false;
+	const sections = runtime.data?.config;
+	const { theme, toggleTheme } = useTheme();
 	const nativeGroups = navigationGroups({
-		hasLlm,
-		hasMcp,
-		hasTraffic,
-		hasBinds,
+		hasLlm: !dumpMode && (sections?.llm ?? true),
+		hasMcp: !dumpMode && (sections?.mcp ?? true),
+		hasTraffic: dumpMode || (sections?.traffic ?? true),
+		hasBinds: dumpMode || (sections?.binds ?? false),
 		dumpMode
 	});
 	const magpieLinks = magpie.data?.links || [];
 	const hasGovLink = (href: string) => magpieLinks.some(item => item.href === href);
-	const navGroups: ReadonlyArray<{ title: string; items: readonly NavItemConfig[] }> = isMagpie
+	const navGroups: ReadonlyArray<NavGroup> = isMagpie
 		? [
 				{
 					title: 'Operate',
@@ -215,22 +185,27 @@ export function Shell() {
 	const matchedNav = nav
 		.filter(item => navItemActive(item, router.location.pathname))
 		.sort((left, right) => right.to.length - left.to.length)[0];
-	const currentNav = matchedNav ?? nav[0];
+	const currentNav = matchedNav ?? nav[0] ?? { to: '/', label: 'Home', icon: Home };
 	const currentGroup = navGroups.find(group => group.items.includes(currentNav));
 	const CurrentIcon = currentNav.icon;
-
-	useEffect(() => {
-		document.documentElement.dataset.theme = theme;
-	}, [theme]);
-
-	// biome-ignore lint/correctness/useExhaustiveDependencies: Existing lint violation; remove this suppression when the underlying issue is fixed.
-	useEffect(() => {
+	const selectedKeys = matchedNav && !matchedNav.placeholder ? [matchedNav.to] : [];
+	// Less common pages sit under a collapsed "Advanced" section in the sidebar.
+	const primaryGroups = splitNavGroups(navGroups, true);
+	const advancedGroups = splitNavGroups(navGroups, false);
+	const advancedActive = advancedGroups.some(group => group.items.includes(currentNav));
+	const [mobileNavOpen, setMobileNavOpen] = useState(false);
+	// Keyboard Enter lands on the item, not its Link; a clicked Link has already navigated.
+	const onNavClick: NonNullable<MenuProps['onClick']> = ({ key, domEvent }) => {
+		if (!(domEvent.target as Element).closest('a')) navigate({ to: key });
+	};
+	const onMobileNavClick: MenuProps['onClick'] = info => {
 		setMobileNavOpen(false);
-	}, [router.location.pathname]);
+		onNavClick(info);
+	};
 
 	return (
-		<div className={`app-shell${isMagpie ? ' magpie-shell' : ''}`}>
-			<aside className="sidebar">
+		<Layout className={`app-shell${isMagpie ? ' magpie-shell' : ''}`} hasSider>
+			<Layout.Sider className="sidebar" width={220}>
 				<Link
 					to={canReadGateway ? '/' : '/account'}
 					className="brand"
@@ -243,53 +218,102 @@ export function Shell() {
 					)}
 				</Link>
 				<nav className="nav-list" aria-label="Primary">
-					<Navigation groups={navGroups} currentPath={router.location.pathname} />
+					<Menu
+						mode="inline"
+						inlineIndent={9}
+						items={navMenuItems(primaryGroups)}
+						selectedKeys={selectedKeys}
+						onClick={onNavClick}
+					/>
+					{advancedGroups.length > 0 && (
+						<details
+							className="advanced-navigation"
+							key={router.location.pathname}
+							open={advancedActive}
+						>
+							<summary>
+								<SlidersHorizontal size={16} /> Advanced <ChevronDown size={14} />
+							</summary>
+							<Menu
+								mode="inline"
+								inlineIndent={9}
+								items={navMenuItems(advancedGroups)}
+								selectedKeys={selectedKeys}
+								onClick={onNavClick}
+							/>
+						</details>
+					)}
 				</nav>
 				<div className="sidebar-links">
 					{projectLinks.map(link => {
 						const Icon = link.icon;
 						return (
 							<Tooltip content={link.label} key={link.href} side="top">
-								<a
-									className="sidebar-link"
+								<Button
+									type="text"
 									href={link.href}
 									target="_blank"
 									rel="noreferrer"
 									aria-label={link.label}
-								>
-									<Icon size={17} />
-								</a>
+									icon={<Icon size={17} />}
+								/>
 							</Tooltip>
 						);
 					})}
 				</div>
-			</aside>
-			<div className="main-area">
-				<header className="topbar">
+			</Layout.Sider>
+			<Layout className="main-area">
+				<Layout.Header className="topbar">
 					<div className="topbar-left">
-						<div className="mobile-nav" ref={mobileNavRef}>
-							<button
-								className="mobile-nav-trigger"
-								type="button"
-								aria-expanded={mobileNavOpen}
-								onClick={() => setMobileNavOpen(open => !open)}
+						<div className="mobile-nav">
+							<Dropdown
+								transitionName=""
+								trigger={['click']}
+								open={mobileNavOpen}
+								onOpenChange={setMobileNavOpen}
+								menu={{
+									items: navMenuItems(primaryGroups),
+									selectedKeys,
+									onClick: onMobileNavClick
+								}}
+								classNames={{ root: 'mobile-nav-menu' }}
+								popupRender={menu => (
+									<div className="mobile-nav-panel">
+										{menu}
+										{advancedGroups.length > 0 && (
+											<details
+												className="advanced-navigation"
+												key={router.location.pathname}
+												open={advancedActive}
+											>
+												<summary>
+													<SlidersHorizontal size={16} /> Advanced <ChevronDown size={14} />
+												</summary>
+												<Menu
+													mode="inline"
+													inlineIndent={9}
+													items={navMenuItems(advancedGroups)}
+													selectedKeys={selectedKeys}
+													onClick={onMobileNavClick}
+												/>
+											</details>
+										)}
+									</div>
+								)}
 							>
-								<Menu size={17} />
-								<CurrentIcon size={16} />
-								<span>{currentNav.label}</span>
-							</button>
-							{mobileNavOpen ? (
-								<nav className="mobile-nav-menu" aria-label="Primary">
-									<Navigation groups={navGroups} currentPath={router.location.pathname} mobile />
-								</nav>
-							) : null}
+								<Button className="mobile-nav-trigger" icon={<MenuIcon size={17} />}>
+									<CurrentIcon size={16} />
+									<span>{currentNav.label}</span>
+								</Button>
+							</Dropdown>
 						</div>
 						{matchedNav && currentGroup && (
-							<nav className="breadcrumb" aria-label="Breadcrumb">
-								<span>{currentGroup.title}</span>
-								<ChevronRight size={14} />
-								<span aria-current="page">{matchedNav.label}</span>
-							</nav>
+							<Breadcrumb
+								className="breadcrumb"
+								aria-label="Breadcrumb"
+								separator={<ChevronRight size={14} />}
+								items={[{ title: currentGroup.title }, { title: matchedNav.label }]}
+							/>
 						)}
 					</div>
 					<div className="topbar-controls">
@@ -326,22 +350,15 @@ export function Shell() {
 							<UserMenu user={currentUser} canManagePeople={magpie.data?.canManagePeople} />
 						)}
 						<Tooltip content="Toggle theme">
-							<button
-								className="icon-button"
-								type="button"
+							<Button
 								aria-label="Toggle theme"
-								onClick={() => {
-									const next = theme === 'dark' ? 'light' : 'dark';
-									localStorage.setItem('theme', next);
-									setTheme(next);
-								}}
-							>
-								{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-							</button>
+								onClick={toggleTheme}
+								icon={theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+							/>
 						</Tooltip>
 					</div>
-				</header>
-				<main className="content">
+				</Layout.Header>
+				<Layout.Content className="content">
 					{isMagpie && (magpie.data?.killGlobal || (magpie.data?.killAgents?.length ?? 0) > 0) && (
 						<StatusBanner
 							state="bad"
@@ -377,9 +394,9 @@ export function Shell() {
 							</StatusBanner>
 						)}
 					<Outlet />
-				</main>
-			</div>
-		</div>
+				</Layout.Content>
+			</Layout>
+		</Layout>
 	);
 }
 
@@ -405,10 +422,10 @@ function UserMenu({ user, canManagePeople }: { user: RuntimeUser; canManagePeopl
 
 	return (
 		<div className="user-menu" ref={ref}>
-			<button
+			<Button
 				ref={trigger}
+				type="text"
 				className="user-menu-trigger"
-				type="button"
 				aria-label={`Account: ${label}`}
 				aria-expanded={open}
 				aria-controls="user-menu-panel"
@@ -419,7 +436,7 @@ function UserMenu({ user, canManagePeople }: { user: RuntimeUser; canManagePeopl
 				</span>
 				<span className="user-menu-name">{label}</span>
 				<ChevronDown size={14} aria-hidden="true" />
-			</button>
+			</Button>
 			{open && (
 				<section id="user-menu-panel" className="user-menu-panel" aria-label="Your account">
 					<div className="user-menu-identity">
@@ -439,16 +456,71 @@ function UserMenu({ user, canManagePeople }: { user: RuntimeUser; canManagePeopl
 					)}
 					{user.canLogout && (
 						<form action={`${apiBase}/api/auth/logout`} method="post">
-							<button className="user-menu-signout" type="submit">
-								<LogOut size={16} aria-hidden="true" />
+							<Button type="text" block htmlType="submit" icon={<LogOut size={16} />}>
 								Sign out
-							</button>
+							</Button>
 						</form>
 					)}
 				</section>
 			)}
 		</div>
 	);
+}
+
+type NavGroup = { title: string; items: readonly NavItemConfig[] };
+
+const essentialPaths = new Set([
+	'/',
+	'/control-centre',
+	'/approvals',
+	'/evidence',
+	'/siem',
+	'/identity',
+	'/account',
+	'/llm/subscription-pools',
+	'/help',
+	'/dlp-tuning',
+	'/people',
+	'/governance/access',
+	'/llm/get-started',
+	'/llm/models',
+	'/llm/keys',
+	'/llm/playground',
+	'/llm/client-setup',
+	'/governance/audit',
+	'/governance/alerts',
+	'/governance/controls'
+]);
+
+function splitNavGroups(groups: ReadonlyArray<NavGroup>, essential: boolean): NavGroup[] {
+	return groups
+		.map(group => ({
+			...group,
+			items: group.items.filter(item => essentialPaths.has(item.to) === essential)
+		}))
+		.filter(group => group.items.length);
+}
+
+function navMenuItems(groups: ReadonlyArray<NavGroup>): MenuProps['items'] {
+	return groups.map(group => ({
+		type: 'group',
+		key: group.title,
+		label: group.title,
+		children: group.items.map(item => {
+			const Icon = item.icon;
+			return {
+				key: item.to,
+				icon: <Icon size={17} />,
+				label: (
+					<Link to={item.to}>
+						{item.label}
+						{item.badge && item.badge > 0 ? <span className="nav-badge">{item.badge}</span> : null}
+					</Link>
+				),
+				className: item.groupStart ? 'nav-group-start' : undefined
+			};
+		})
+	}));
 }
 
 function navigationGroups(options: {
@@ -584,173 +656,6 @@ function navigationGroups(options: {
 				]
 	});
 	return groups;
-}
-
-const essentialPaths = new Set([
-	'/',
-	'/control-centre',
-	'/approvals',
-	'/evidence',
-	'/siem',
-	'/identity',
-	'/account',
-	'/llm/subscription-pools',
-	'/help',
-	'/dlp-tuning',
-	'/people',
-	'/governance/access',
-	'/llm/get-started',
-	'/llm/models',
-	'/llm/keys',
-	'/llm/playground',
-	'/llm/client-setup',
-	'/governance/audit',
-	'/governance/alerts',
-	'/governance/controls'
-]);
-
-function Navigation(props: {
-	groups: ReadonlyArray<{ title: string; items: readonly NavItemConfig[] }>;
-	currentPath: string;
-	mobile?: boolean;
-}) {
-	const Section = props.mobile ? MobileNavSection : NavSection;
-	const primary = props.groups
-		.map(group => ({
-			...group,
-			items: group.items.filter(item => essentialPaths.has(item.to))
-		}))
-		.filter(group => group.items.length);
-	const advanced = props.groups
-		.map(group => ({
-			...group,
-			items: group.items.filter(item => !essentialPaths.has(item.to))
-		}))
-		.filter(group => group.items.length);
-	const activeAdvanced = advanced.some(group =>
-		group.items.some(item => navItemActive(item, props.currentPath))
-	);
-	return (
-		<>
-			{primary.map(group => (
-				<Section key={group.title} {...group} currentPath={props.currentPath} />
-			))}
-			{advanced.length > 0 && (
-				<details className="advanced-navigation" key={props.currentPath} open={activeAdvanced}>
-					<summary>
-						<SlidersHorizontal size={16} /> Advanced <ChevronDown size={14} />
-					</summary>
-					{advanced.map(group => (
-						<Section key={group.title} {...group} currentPath={props.currentPath} />
-					))}
-				</details>
-			)}
-		</>
-	);
-}
-
-function NavSection(props: {
-	title: string;
-	items: readonly NavItemConfig[];
-	currentPath: string;
-}) {
-	return (
-		<>
-			<div className="nav-section">{props.title}</div>
-			{props.items.map(item => (
-				<NavItem key={item.to} {...item} currentPath={props.currentPath} />
-			))}
-		</>
-	);
-}
-
-function MobileNavSection(props: {
-	title: string;
-	items: readonly NavItemConfig[];
-	currentPath: string;
-}) {
-	return (
-		<>
-			<div className="mobile-nav-section">{props.title}</div>
-			{props.items.map(item => (
-				<MobileNavItem key={item.to} {...item} currentPath={props.currentPath} />
-			))}
-		</>
-	);
-}
-
-function MobileNavItem(props: {
-	to: string;
-	label: string;
-	icon: React.ComponentType<{ size?: number }>;
-	badge?: number;
-	currentPath: string;
-	placeholder?: boolean;
-	groupStart?: boolean;
-	exact?: boolean;
-}) {
-	const Icon = props.icon;
-	const navigate = useNavigate();
-	const active = props.placeholder ? false : navItemActive(props, props.currentPath);
-	if (props.placeholder) {
-		return (
-			<button
-				type="button"
-				className={props.groupStart ? 'mobile-nav-item nav-group-start' : 'mobile-nav-item'}
-				onClick={() => void navigate({ to: props.to })}
-			>
-				<Icon size={16} />
-				<span>{props.label}</span>
-			</button>
-		);
-	}
-	return (
-		<Link
-			to={props.to}
-			className={`${active ? 'mobile-nav-item active' : 'mobile-nav-item'}${props.groupStart ? ' nav-group-start' : ''}`}
-		>
-			<Icon size={16} />
-			<span>{props.label}</span>
-			{props.badge && props.badge > 0 ? <span className="nav-badge">{props.badge}</span> : null}
-		</Link>
-	);
-}
-
-function NavItem(props: {
-	to: string;
-	label: string;
-	icon: React.ComponentType<{ size?: number }>;
-	badge?: number;
-	currentPath: string;
-	placeholder?: boolean;
-	groupStart?: boolean;
-	exact?: boolean;
-}) {
-	const Icon = props.icon;
-	const navigate = useNavigate();
-	const active = props.placeholder ? false : navItemActive(props, props.currentPath);
-	if (props.placeholder) {
-		return (
-			<button
-				type="button"
-				className={props.groupStart ? 'nav-item nav-group-start' : 'nav-item'}
-				onClick={() => void navigate({ to: props.to })}
-			>
-				<Icon size={17} />
-				<span>{props.label}</span>
-			</button>
-		);
-	}
-	return (
-		<Link
-			to={props.to}
-			className={`${active ? 'nav-item active' : 'nav-item'}${props.groupStart ? ' nav-group-start' : ''}`}
-		>
-			<Icon size={17} />
-			<span>{props.label}</span>
-			{props.badge && props.badge > 0 ? <span className="nav-badge">{props.badge}</span> : null}
-		</Link>
-	);
 }
 
 function navItemActive(item: { to: string; exact?: boolean }, path: string) {

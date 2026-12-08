@@ -1,7 +1,8 @@
+import { Input } from 'antd';
 import { Gauge, Send, Tags } from 'lucide-react';
 import { useState } from 'react';
 
-import { UnsupportedYamlFallback } from '@/components/EditorContracts';
+import { UnsupportedInForm, useMergedEdits } from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { Field, FieldGroup } from '@/components/Primitives';
@@ -11,12 +12,10 @@ import {
 	hasUnsupportedTarget,
 	KeyValueEditor,
 	TargetEditor,
-	targetFrom,
-	unsupportedTargetLabel
+	targetFrom
 } from '@/policies/PolicyFormControls';
 import { PolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import type { SchemaHelp } from '@/schemaHelp';
 
 type Protocol = 'grpc' | 'http';
@@ -47,33 +46,26 @@ export function TracingPolicyEditor(props: {
 	const [resources, setResources] = useState(original?.resources ?? {});
 	const [remove, setRemove] = useState(original?.remove ?? []);
 
-	if (hasUnsupportedTarget(original)) {
-		return (
-			<UnsupportedYamlFallback
-				title="Unsupported target type"
-				value={original ?? {}}
-				schema={props.help.node(['$defs', 'TracingConfig'])}
-				help={props.help}
-			>
-				This policy uses a {unsupportedTargetLabel(original)} target. The visual editor currently
-				supports host targets only.
-			</UnsupportedYamlFallback>
-		);
-	}
+	const merged = useMergedEdits(
+		original,
+		cleanEmpty({
+			...target,
+			protocol,
+			path: protocol === 'http' ? path.trim() : undefined,
+			randomSampling: samplingValue(randomSampling),
+			clientSampling: samplingValue(clientSampling),
+			parentNotSampled: samplingValue(parentNotSampled),
+			filter: filter.trim(),
+			attributes: Object.keys(attributes).length ? attributes : undefined,
+			resources: Object.keys(resources).length ? resources : undefined,
+			remove
+		}) as TracingConfig
+	);
+	const policy = merged.value;
 
-	const policy = cleanEmpty({
-		...original,
-		...target,
-		protocol,
-		path: protocol === 'http' ? path.trim() : undefined,
-		randomSampling: samplingValue(randomSampling),
-		clientSampling: samplingValue(clientSampling),
-		parentNotSampled: samplingValue(parentNotSampled),
-		filter: filter.trim(),
-		attributes: Object.keys(attributes).length ? attributes : undefined,
-		resources: Object.keys(resources).length ? resources : undefined,
-		remove
-	}) as TracingConfig;
+	if (hasUnsupportedTarget(original)) {
+		return <UnsupportedInForm supports="host targets" />;
+	}
 
 	return (
 		<form
@@ -84,7 +76,12 @@ export function TracingPolicyEditor(props: {
 				props.onSave(policy);
 			}}
 		>
-			<TargetEditor value={target} tooltip="OTLP collector address." onChange={setTarget} />
+			<TargetEditor
+				value={target}
+				help={props.help}
+				tooltip="OTLP collector address."
+				onChange={setTarget}
+			/>
 			<PolicySection
 				icon={<Send size={17} />}
 				title="Export"
@@ -99,12 +96,13 @@ export function TracingPolicyEditor(props: {
 							ariaLabel="Protocol"
 							value={protocol}
 							options={otlpProtocolOptions}
+							schema={props.help.fieldNode<TracingConfig>('TracingConfig', 'protocol')}
 							onChange={setProtocol}
 						/>
 					</FieldGroup>
 					{protocol === 'http' ? (
 						<Field label="Path" tooltip={props.help.field<TracingConfig>('TracingConfig', 'path')}>
-							<input
+							<Input
 								value={path}
 								onChange={event => setPath(event.target.value)}
 								placeholder="/v1/traces"
@@ -123,7 +121,7 @@ export function TracingPolicyEditor(props: {
 						label="Random sampling"
 						tooltip={props.help.field<TracingConfig>('TracingConfig', 'randomSampling')}
 					>
-						<input
+						<Input
 							className="mono-input"
 							value={randomSampling}
 							onChange={event => setRandomSampling(event.target.value)}
@@ -134,7 +132,7 @@ export function TracingPolicyEditor(props: {
 						label="Client sampling"
 						tooltip={props.help.field<TracingConfig>('TracingConfig', 'clientSampling')}
 					>
-						<input
+						<Input
 							className="mono-input"
 							value={clientSampling}
 							onChange={event => setClientSampling(event.target.value)}
@@ -145,7 +143,7 @@ export function TracingPolicyEditor(props: {
 						label="Parent not sampled"
 						tooltip={props.help.field<TracingConfig>('TracingConfig', 'parentNotSampled')}
 					>
-						<input
+						<Input
 							className="mono-input"
 							value={parentNotSampled}
 							onChange={event => setParentNotSampled(event.target.value)}
@@ -198,7 +196,6 @@ export function TracingPolicyEditor(props: {
 					onChange={setRemove}
 				/>
 			</PolicySection>
-			<ResultingYaml value={policy} />
 		</form>
 	);
 }

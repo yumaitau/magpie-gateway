@@ -67,10 +67,14 @@ impl LegacySSEService {
 		})?;
 		let message = serde_json::from_slice::<ClientJsonRpcMessage>(&bytes)
 			.map_err(|err| mcp::Error::Deserialize(http::Error::new(err)))?;
+		mcp::validate_client_message(&message)?;
 		let mut ctx = crate::mcp::upstream::IncomingRequestContext::new(&part);
 		*ctx.request.body_mut() = Some(bytes);
 
-		let Some(mut session) = self.session_manager.get_session(&session_id, inputs) else {
+		let Some(mut session) = self
+			.session_manager
+			.get_session(&session_id, inputs, &ctx)?
+		else {
 			return mcp::Error::UnknownSession.into();
 		};
 
@@ -103,7 +107,7 @@ impl LegacySSEService {
 		let backend_id = inputs.backend_id.clone();
 		let (parts, _) = request.into_parts();
 		let ctx = crate::mcp::upstream::IncomingRequestContext::new(&parts);
-		let relay = inputs.build_new_connections(&ctx)?;
+		let relay = inputs.build(&ctx, None)?;
 
 		// GET requests establish an SSE stream.
 		// We will return the sessionId, and all future responses will get sent on the rx channel to send to this channel.

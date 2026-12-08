@@ -58,13 +58,7 @@ podLabels: {}
 podSecurityContext: {}
 
 # -- The container-level security context for the agentgateway proxy container.
-securityContext:
-  allowPrivilegeEscalation: false
-  readOnlyRootFilesystem: true
-  runAsNonRoot: true
-  capabilities:
-    drop:
-    - ALL
+securityContext: {}
 
 # -- The compute resource requests and limits for the agentgateway proxy container.
 resources:
@@ -155,20 +149,23 @@ monitoring:
     scrapeNativeHistograms: false
     # -- Scrape classic (legacy bucket) histograms.
     scrapeClassicHistograms: true
-    # -- Relabeling rules applied to the scrape target before metrics are ingested
-    #    (https://prometheus.io/docs/prometheus/latest/configuration/configuration/#relabel_config).
+    # -- Relabeling rules applied to the scrape target before metrics are ingested.
+    #    See the [Prometheus relabel_config docs](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#relabel_config).
     relabelings: []
-    # -- Relabeling rules applied to scraped metrics before ingestion
-    #    (https://prometheus.io/docs/prometheus/latest/configuration/configuration/#metric_relabel_config).
+    # -- Relabeling rules applied to scraped metrics before ingestion.
+    #    See the [Prometheus metric_relabel_configs docs](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#metric_relabel_configs).
     metricRelabelings: []
 
 # -- The standalone agentgateway configuration to serve, in the same format as a local agentgateway config file. Changes outside the nested 'config' section, plus 'config.modelCatalog', are applied without restarting the pods. Changes to other nested 'config' settings restart the pods because agentgateway reads them only at startup. The chart manages the 'config.storage' and 'config.database' sections for you based on the 'mode' value, so do not set them here.
 config: {}
 
+# -- Sensitive values to store in a secret named after the Helm release, keyed by environment variable name. The chart sets each one as an environment variable on the agentgateway proxy container, so you can reference it in 'config' as '${NAME}', such as 'apiKey: ${OPENAI_API_KEY}'. Values must be strings. Environment variables that the chart sets directly, including those from 'extraEnv', take precedence over entries with the same name. Changes restart the pods.
+secrets: {}
+
 # Postgres connection used by database mode.
 database:
   postgres:
-    # -- The PostgreSQL connection string that the the chart renders into the ConfigMap. Required in database mode.
+    # -- The PostgreSQL connection string, which the chart renders into the ConfigMap. Required in database mode. To keep a password out of the ConfigMap, store the connection string in 'secrets' and reference it here, such as 'url: ${DATABASE_URL}'.
     url: ""
 
 # OIDC secret that agentgateway uses to sign the Admin UI session cookie.
@@ -185,6 +182,9 @@ session:
 
 # -- Additional containers to run in the agentgateway proxy pod, such as a sidecar.
 extraContainers: []
+
+# -- Additional init containers to run in the agentgateway proxy pod.
+extraInitContainers: []
 
 # -- Additional environment variables to set on the agentgateway proxy container.
 extraEnv: []

@@ -167,6 +167,7 @@ output:
             model: does-not-exist
             when: request.headers["x-use-missing"] == "true"
           - model: gpt-working
+            route: default/wildcard-model.llm
 - gateway:
     Name: virtual-model-errors
     Namespace: default
@@ -183,6 +184,7 @@ output:
             model: does-not-exist
             weight: 20
           - model: gpt-working
+            route: default/wildcard-model.llm
             weight: 80
 - gateway:
     Name: virtual-model-errors
@@ -208,6 +210,8 @@ output:
         backend:
           backend: default/wildcard-model/backend.llm
         discoveryProvider: openai
+        discoveryProviderConfig:
+          openai: {}
         modelVisibility: INTERNAL
       key: default/wildcard-model.llm
       listenerKey: default/virtual-model-errors.llm

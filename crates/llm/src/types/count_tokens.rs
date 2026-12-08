@@ -3,7 +3,7 @@ use agent_core::strng;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ContentScope, RequestType, messages};
+use crate::types::{NormalizedMessage, RequestType, messages};
 use crate::{
 	AIError, InputFormat, LLMRequest, SimpleChatCompletionMessage, logged_response_parsing,
 };
@@ -45,21 +45,20 @@ impl RequestType for Request {
 	fn to_llm_request(&self, provider: Strng, _tokenize: bool) -> Result<LLMRequest, AIError> {
 		let model = strng::new(self.model.as_deref().unwrap_or_default());
 		Ok(LLMRequest {
-			// We never tokenize these, so always empty
-			input_tokens: None,
 			input_format: InputFormat::CountTokens,
 			cache_convention: crate::CacheTokenConvention::pending(),
 			request_model: model,
 			provider,
-			streaming: false,
-			params: Default::default(),
-			prompt: Default::default(),
-			provider_state: None,
+			..Default::default()
 		})
 	}
 
 	fn get_messages(&self) -> Vec<SimpleChatCompletionMessage> {
 		messages::get_messages_helper(&self.messages, &self.system)
+	}
+
+	fn get_messages_v2(&self) -> Vec<NormalizedMessage> {
+		messages::get_messages_v2_helper(&self.messages, &self.system)
 	}
 
 	fn set_messages(&mut self, _messages: Vec<SimpleChatCompletionMessage>) {
@@ -68,7 +67,7 @@ impl RequestType for Request {
 		)
 	}
 
-	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(ContentScope, &mut String)) {
+	fn visit_text_mut(&mut self, _f: &mut dyn FnMut(crate::types::RequestText, &mut String)) {
 		unimplemented!(
 			"visit_text_mut is used for prompt guard; prompt guard is disable for token counting."
 		)

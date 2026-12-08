@@ -1,5 +1,3 @@
-import { parseJsonOrText } from '@/api/base';
-
 export async function sendChatCompletion(args: {
 	baseUrl: string;
 	model: string;
@@ -7,14 +5,17 @@ export async function sendChatCompletion(args: {
 	messages: Array<Record<string, unknown>>;
 	tools?: unknown[];
 	stream?: boolean;
+	headers?: Record<string, string>;
 }) {
 	const url = `${args.baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
 	const headers: Record<string, string> = {
+		...args.headers,
 		'Content-Type': 'application/json'
 	};
 	if (args.apiKey) headers.Authorization = `Bearer ${args.apiKey}`;
 	const response = await fetch(url, {
 		method: 'POST',
+		credentials: 'omit',
 		headers,
 		body: JSON.stringify({
 			model: args.model,
@@ -28,6 +29,14 @@ export async function sendChatCompletion(args: {
 		throw new Error(text || `${response.status} ${response.statusText}`);
 	}
 	return parseJsonOrText(text);
+}
+
+function parseJsonOrText(text: string) {
+	try {
+		return JSON.parse(text) as unknown;
+	} catch {
+		return text;
+	}
 }
 
 export async function sendMcpJsonRpc(args: {
@@ -46,6 +55,7 @@ export async function sendMcpJsonRpc(args: {
 	try {
 		response = await fetch(args.baseUrl, {
 			method: 'POST',
+			credentials: 'omit',
 			headers,
 			body: JSON.stringify(args.body)
 		});
