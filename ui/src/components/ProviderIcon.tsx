@@ -6,6 +6,8 @@ import bedrockIcon from '@/assets/providers/bedrock.svg';
 import cerebrasIcon from '@/assets/providers/cerebras.svg';
 import cohereIcon from '@/assets/providers/cohere.svg';
 import copilotIcon from '@/assets/providers/copilot.svg';
+import coreweaveIcon from '@/assets/providers/coreweave.svg';
+import coreweaveDarkIcon from '@/assets/providers/coreweave-dark.svg';
 import deepinfraIcon from '@/assets/providers/deepinfra.svg';
 import deepseekIcon from '@/assets/providers/deepseek.svg';
 import fireworksIcon from '@/assets/providers/fireworks.svg';
@@ -14,6 +16,7 @@ import groqIcon from '@/assets/providers/groq.svg';
 import huggingfaceIcon from '@/assets/providers/huggingface.svg';
 import metaIcon from '@/assets/providers/meta.svg';
 import mistralIcon from '@/assets/providers/mistral.svg';
+import nebiusIcon from '@/assets/providers/nebius.svg';
 import ollamaIcon from '@/assets/providers/ollama.svg';
 import openAiIcon from '@/assets/providers/openai.svg';
 import openrouterIcon from '@/assets/providers/openrouter.svg';
@@ -51,11 +54,14 @@ const providerIcons: Record<string, string> = {
 	fireworks: fireworksIcon,
 	meta: metaIcon,
 	perplexity: perplexityIcon,
+	nebius: nebiusIcon,
+	coreweave: coreweaveIcon,
 	custom: agwIcon
 };
 
 const darkProviderIcons: Record<string, string> = {
-	typesafe: typesafeDarkIcon
+	typesafe: typesafeDarkIcon,
+	coreweave: coreweaveDarkIcon
 };
 
 const monochromeProviders = new Set<string>([
@@ -64,6 +70,7 @@ const monochromeProviders = new Set<string>([
 	'anthropic',
 	'baseten',
 	'copilot',
+	'nebius',
 	'ollama',
 	'openrouter',
 	'togetherai',

@@ -38,8 +38,8 @@ use crate::transport::tls;
 use crate::types::agent::{
 	Backend, BackendReference, BackendTarget, BackendTrafficPolicy, BackendWithPolicies, Bind,
 	BindKey, BindProtocol, BindSnapshot, FrontendPolicy, Listener, ListenerProtocol, ListenerSet,
-	ListenerTarget, McpBackend, McpTarget, McpTargetSpec, PathMatch, PolicyInheritance, PolicyPhase,
-	PolicyTarget, ResourceName, Route, RouteBackendReference, RouteMatch, RouteName,
+	ListenerTarget, McpBackend, McpListCache, McpTarget, McpTargetSpec, PathMatch, PolicyInheritance,
+	PolicyPhase, PolicyTarget, ResourceName, Route, RouteBackendReference, RouteMatch, RouteName,
 	SimpleBackendReference, SseTargetSpec, StreamableHTTPTargetSpec, TCPRoute,
 	TCPRouteBackendReference, Target, TargetedPolicy,
 };
@@ -316,6 +316,7 @@ pub fn simple_bind() -> BindSnapshot {
 			name: Default::default(),
 			hostname: Default::default(),
 			protocol: ListenerProtocol::HTTP,
+			..Default::default()
 		}])),
 	}
 }
@@ -339,6 +340,7 @@ pub fn waypoint_bind(protocol: ListenerProtocol) -> BindSnapshot {
 			},
 			hostname: Default::default(),
 			protocol,
+			..Default::default()
 		}])),
 	}
 }
@@ -358,6 +360,7 @@ pub fn simple_tcp_bind() -> BindSnapshot {
 			name: Default::default(),
 			hostname: Default::default(),
 			protocol: ListenerProtocol::TCP,
+			..Default::default()
 		}])),
 	}
 }
@@ -765,6 +768,8 @@ impl TestBind {
 							path: "/sse".to_string(),
 						})
 					},
+					list_cache: None,
+					list_responses: Default::default(),
 				})],
 				stateful,
 				prefix_mode: Default::default(),
@@ -819,6 +824,7 @@ impl TestBind {
 			Default::default(),
 			failure_mode,
 			vec![],
+			vec![],
 		)
 	}
 
@@ -854,6 +860,7 @@ impl TestBind {
 			prefix_mode,
 			FailureMode::FailClosed,
 			vec![],
+			vec![],
 		)
 	}
 
@@ -872,6 +879,25 @@ impl TestBind {
 			Default::default(),
 			FailureMode::FailClosed,
 			conditions,
+			vec![],
+		)
+	}
+
+	pub fn with_multiplex_mcp_backend_list_caches(
+		self,
+		name: &str,
+		servers: Vec<(&str, SocketAddr, bool)>,
+		list_caches: Vec<Option<McpListCache>>,
+	) -> Self {
+		self.with_multiplex_mcp_backend_options(
+			name,
+			servers,
+			true,
+			vec![],
+			Default::default(),
+			FailureMode::FailClosed,
+			vec![],
+			list_caches,
 		)
 	}
 
@@ -885,6 +911,7 @@ impl TestBind {
 		prefix_mode: crate::types::agent::McpPrefixMode,
 		failure_mode: FailureMode,
 		conditions: Vec<Option<Arc<crate::cel::Expression>>>,
+		list_caches: Vec<Option<McpListCache>>,
 	) -> Self {
 		let b = Backend::MCP(
 			ResourceName::new(name.into(), "".into()),
@@ -892,7 +919,8 @@ impl TestBind {
 				targets: servers
 					.iter()
 					.zip(conditions.into_iter().chain(std::iter::repeat(None)))
-					.map(|((name, addr, legacy_sse), condition)| {
+					.zip(list_caches.into_iter().chain(std::iter::repeat(None)))
+					.map(|(((name, addr, legacy_sse), condition), list_cache)| {
 						let sb = SimpleBackendReference::Backend(strng::format!("/basic-{}", addr));
 						Arc::new(McpTarget {
 							name: strng::new(name),
@@ -908,6 +936,8 @@ impl TestBind {
 									path: "/sse".to_string(),
 								})
 							},
+							list_cache,
+							list_responses: Default::default(),
 						})
 					})
 					.collect_vec(),
@@ -1068,6 +1098,14 @@ impl TestBind {
 		}
 	}
 	pub async fn attach_frontend_policy(&mut self, p: serde_json::Value) {
+		self.attach_frontend_policy_with_port(p, None).await;
+	}
+
+	pub async fn attach_frontend_policy_with_port(
+		&mut self,
+		p: serde_json::Value,
+		port: Option<u16>,
+	) {
 		let cfg = serde_json::json!({
 			"frontendPolicies": p,
 		});
@@ -1086,7 +1124,10 @@ impl TestBind {
 			.budget_policy
 			.apply_registration(normalized.budget_registration.clone())
 			.unwrap();
-		for v in normalized.policies.into_iter() {
+		for mut v in normalized.policies.into_iter() {
+			if let PolicyTarget::Gateway(target) = &mut v.target {
+				target.port = port;
+			}
 			self.policies += 1;
 			self.with_policy(TargetedPolicy {
 				key: strng::format!("pol/{}", self.policies),
@@ -1110,6 +1151,7 @@ impl TestBind {
 					name: addr.to_string().into(),
 					namespace: Default::default(),
 					section: None,
+					kind: None,
 				}),
 				inheritance: Default::default(),
 				policy: v.into(),
@@ -1178,6 +1220,9 @@ impl TestBind {
 			alpn: None,
 			subject_alt_names: None,
 			key_exchange_groups: None,
+			cert_path: None,
+			key_path: None,
+			root_path: None,
 			spiffe: false,
 		}
 		.try_into()
@@ -1216,6 +1261,9 @@ impl TestBind {
 			alpn: None,
 			subject_alt_names: None,
 			key_exchange_groups: None,
+			cert_path: None,
+			key_path: None,
+			root_path: None,
 			spiffe: false,
 		}
 		.try_into()
@@ -1484,15 +1532,17 @@ pub fn setup_proxy_test_with_spiffe(
 }
 
 pub fn setup_proxy_test_with_config_and_spiffe(
-	config: crate::Config,
+	mut config: crate::Config,
 	spiffe: Option<Arc<crate::control::spiffe::SpiffeClient>>,
 ) -> TestBind {
+	// Mock backends listen on loopback.
+	config.backend.allow_dynamic_loopback = true;
 	agent_core::telemetry::testing::setup_test_logging();
 	crate::crypto::init();
 	let encoder = config.session_encoder.clone();
 	let histogram_mode = config.histograms;
 	let stores = Stores::new(config.ipv6_enabled, config.threading_mode);
-	let client = client::Client::new(&config.dns, None, Default::default(), None);
+	let client = client::Client::new(&config.dns, None, config.backend.clone(), None);
 	let (drain_tx, drain_rx) = drain::new();
 	let pi = Arc::new(ProxyInputs {
 		cfg: Arc::new(config),
@@ -1504,6 +1554,7 @@ pub fn setup_proxy_test_with_config_and_spiffe(
 		)),
 		model_catalog: catalog::ModelCatalog::empty(),
 		admin: None,
+		stats: None,
 		upstream: client.clone(),
 		ca: None,
 		spiffe,

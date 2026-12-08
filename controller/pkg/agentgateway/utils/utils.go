@@ -3,9 +3,7 @@ package utils
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
-	"istio.io/istio/pkg/kube/krt"
 	"k8s.io/apimachinery/pkg/types"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -58,6 +56,12 @@ func InternalBackendKey(backendNamespace, backendName, targetName string) string
 		name += "/" + targetName
 	}
 	return name
+}
+
+// InternalTypedBackendKey returns the internal key for a backend Kubernetes resource whose
+// group and kind must be retained to distinguish it from other backend resource types.
+func InternalTypedBackendKey(group, kind, namespace, name string) string {
+	return group + "/" + kind + "/" + namespace + "/" + name
 }
 
 func ListenerName(namespace, name, listener string, listenerSet *api.ResourceName) *api.ListenerName {
@@ -176,30 +180,28 @@ func RouteTarget[T ~string](namespace, name, kind string, ruleName *T) *api.Poli
 }
 
 func BackendTarget[T ~string](backendNamespace, backendName string, section *T) *api.PolicyTarget_Backend {
-	var ls *string
+	return TypedBackendTarget("", backendNamespace, backendName, section)
+}
+
+// TypedBackendTarget is BackendTarget for backend resources that must be distinguished from other
+// backend resource types sharing the same namespace and name. An empty kind is untyped.
+func TypedBackendTarget[T ~string](kind, backendNamespace, backendName string, section *T) *api.PolicyTarget_Backend {
+	var ls, k *string
 	if section != nil {
 		ls = new((string)(*section))
+	}
+	if kind != "" {
+		k = &kind
 	}
 	return &api.PolicyTarget_Backend{
 		Backend: &api.PolicyTarget_BackendTarget{
 			Name:      backendName,
 			Namespace: backendNamespace,
 			Section:   ls,
+			Kind:      k,
 		},
 	}
 }
-
-var TypedNamespacedNameIndexCollectionFunc = krt.WithIndexCollectionFromString(func(s string) TypedNamespacedName {
-	parts := strings.Split(s, "/")
-	if len(parts) != 3 {
-		panic("invalid TypedNamespacedName: " + s)
-	}
-	return TypedNamespacedName{
-		Namespace: parts[1],
-		Name:      parts[2],
-		Kind:      parts[0],
-	}
-})
 
 type TypedNamespacedName struct {
 	types.NamespacedName
@@ -209,18 +211,6 @@ type TypedNamespacedName struct {
 func (n TypedNamespacedName) String() string {
 	return n.Kind + "/" + n.NamespacedName.String()
 }
-
-var SectionedNamespacedNameIndexCollectionFunc = krt.WithIndexCollectionFromString(func(s string) SectionedNamespacedName {
-	parts := strings.Split(s, "/")
-	if len(parts) != 3 {
-		panic("invalid SectionedNamespacedName: " + s)
-	}
-	return SectionedNamespacedName{
-		Namespace:   parts[0],
-		Name:        parts[1],
-		SectionName: gwv1.SectionName(parts[2]),
-	}
-})
 
 type SectionedNamespacedName struct {
 	types.NamespacedName

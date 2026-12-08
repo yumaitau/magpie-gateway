@@ -25,7 +25,7 @@ pub mod from_responses {
 		let namespaces =
 			crate::conversion::namespace_tools::NamespaceToolMap::rewrite_request(&mut typed)?;
 		Ok(TranslatedRequest {
-			request: translate_internal(typed),
+			request: translate_internal(typed)?,
 			namespaces,
 		})
 	}
@@ -35,10 +35,11 @@ pub mod from_responses {
 	) -> Option<completions::PromptCacheBreakpointParam> {
 		breakpoint.map(|_| completions::PromptCacheBreakpointParam {
 			mode: completions::PromptCacheBreakpointParamMode::Explicit,
+			ttl: None,
 		})
 	}
 
-	fn translate_internal(req: responses::CreateResponse) -> completions::Request {
+	fn translate_internal(req: responses::CreateResponse) -> Result<completions::Request, AIError> {
 		use responses::{
 			EasyInputContent, InputContent, InputItem, InputMessage, InputParam, InputRole,
 			InputTextContent, Item, MessageItem, OutputMessageContent, Role as ResponsesRole,
@@ -46,6 +47,7 @@ pub mod from_responses {
 		};
 
 		let mut messages: Vec<completions::RequestMessage> = Vec::new();
+		let mut gemini_signatures = std::collections::HashMap::new();
 
 		if let Some(instructions) = &req.instructions {
 			messages.push(completions::RequestMessage::Developer(
@@ -74,24 +76,7 @@ pub mod from_responses {
 					ResponsesRole::User => {
 						let content = match msg.content {
 							EasyInputContent::Text(text) => completions::RequestUserMessageContent::Text(text),
-							EasyInputContent::ContentList(parts) => {
-								completions::RequestUserMessageContent::Array(
-									parts
-										.into_iter()
-										.filter_map(|part| match part {
-											InputContent::InputText(text) => {
-												Some(completions::RequestUserMessageContentPart::Text(
-													completions::RequestMessageContentPartText {
-														text: text.text,
-														prompt_cache_breakpoint: cache_breakpoint(text.prompt_cache_breakpoint),
-													},
-												))
-											},
-											_ => None,
-										})
-										.collect(),
-								)
-							},
+							EasyInputContent::ContentList(parts) => translate_user_content(parts)?,
 						};
 						messages.push(completions::RequestMessage::User(
 							completions::RequestUserMessage {
@@ -109,18 +94,11 @@ pub mod from_responses {
 								completions::RequestAssistantMessageContent::Array(
 									parts
 										.into_iter()
-										.filter_map(|part| match part {
-											InputContent::InputText(text) => {
-												Some(completions::RequestAssistantMessageContentPart::Text(
-													completions::RequestMessageContentPartText {
-														text: text.text,
-														prompt_cache_breakpoint: cache_breakpoint(text.prompt_cache_breakpoint),
-													},
-												))
-											},
-											_ => None,
+										.map(|part| {
+											translate_text_content(part)
+												.map(completions::RequestAssistantMessageContentPart::Text)
 										})
-										.collect(),
+										.collect::<Result<_, _>>()?,
 								)
 							},
 						};
@@ -140,18 +118,11 @@ pub mod from_responses {
 								completions::RequestDeveloperMessageContent::Array(
 									parts
 										.into_iter()
-										.filter_map(|part| match part {
-											InputContent::InputText(text) => {
-												Some(completions::RequestDeveloperMessageContentPart::Text(
-													completions::RequestMessageContentPartText {
-														text: text.text,
-														prompt_cache_breakpoint: cache_breakpoint(text.prompt_cache_breakpoint),
-													},
-												))
-											},
-											_ => None,
+										.map(|part| {
+											translate_text_content(part)
+												.map(completions::RequestDeveloperMessageContentPart::Text)
 										})
-										.collect(),
+										.collect::<Result<_, _>>()?,
 								)
 							},
 						};
@@ -171,30 +142,21 @@ pub mod from_responses {
 					continue;
 				},
 				InputItem::Item(item) => match item {
+					Item::Reasoning(reasoning) => {
+						if let Some(value) = reasoning
+							.encrypted_content
+							.as_deref()
+							.and_then(crate::conversion::GeminiThoughtSignature::decode)
+						{
+							gemini_signatures.insert(value.call_id, value.signature);
+						}
+					},
 					Item::Message(msg_item) => match msg_item {
 						MessageItem::Input(msg) => match msg.role {
 							InputRole::User => {
 								messages.push(completions::RequestMessage::User(
 									completions::RequestUserMessage {
-										content: completions::RequestUserMessageContent::Array(
-											msg
-												.content
-												.into_iter()
-												.filter_map(|content| match content {
-													InputContent::InputText(text) => {
-														Some(completions::RequestUserMessageContentPart::Text(
-															completions::RequestMessageContentPartText {
-																text: text.text,
-																prompt_cache_breakpoint: cache_breakpoint(
-																	text.prompt_cache_breakpoint,
-																),
-															},
-														))
-													},
-													_ => None,
-												})
-												.collect(),
-										),
+										content: translate_user_content(msg.content)?,
 										name: None,
 									},
 								));
@@ -206,20 +168,11 @@ pub mod from_responses {
 											msg
 												.content
 												.into_iter()
-												.filter_map(|content| match content {
-													InputContent::InputText(text) => {
-														Some(completions::RequestSystemMessageContentPart::Text(
-															completions::RequestMessageContentPartText {
-																text: text.text,
-																prompt_cache_breakpoint: cache_breakpoint(
-																	text.prompt_cache_breakpoint,
-																),
-															},
-														))
-													},
-													_ => None,
+												.map(|part| {
+													translate_text_content(part)
+														.map(completions::RequestSystemMessageContentPart::Text)
 												})
-												.collect(),
+												.collect::<Result<_, _>>()?,
 										),
 										name: None,
 									},
@@ -232,20 +185,11 @@ pub mod from_responses {
 											msg
 												.content
 												.into_iter()
-												.filter_map(|content| match content {
-													InputContent::InputText(text) => {
-														Some(completions::RequestDeveloperMessageContentPart::Text(
-															completions::RequestMessageContentPartText {
-																text: text.text,
-																prompt_cache_breakpoint: cache_breakpoint(
-																	text.prompt_cache_breakpoint,
-																),
-															},
-														))
-													},
-													_ => None,
+												.map(|part| {
+													translate_text_content(part)
+														.map(completions::RequestDeveloperMessageContentPart::Text)
 												})
-												.collect(),
+												.collect::<Result<_, _>>()?,
 										),
 										name: None,
 									},
@@ -276,13 +220,18 @@ pub mod from_responses {
 						},
 					},
 					Item::FunctionCall(call) => {
-						let tool_call = completions::MessageToolCalls::Function(completions::MessageToolCall {
+						let mut function_call = completions::MessageToolCall {
 							id: call.call_id.clone(),
 							function: completions::FunctionCall {
 								name: call.name.clone(),
 								arguments: call.arguments.clone(),
 							},
-						});
+							extra_content: None,
+						};
+						if let Some(signature) = gemini_signatures.remove(&call.call_id) {
+							function_call.set_thought_signature(signature);
+						}
+						let tool_call = completions::MessageToolCalls::Function(function_call);
 						if let Some(completions::RequestMessage::Assistant(message)) = messages.last_mut()
 							&& let Some(tool_calls) = &mut message.tool_calls
 						{
@@ -321,11 +270,12 @@ pub mod from_responses {
 					Item::CustomToolCall(call) => {
 						let arguments = serde_json::to_string(&call.input).unwrap_or_else(|_| "{}".to_string());
 						let tool_call = completions::MessageToolCalls::Function(completions::MessageToolCall {
-							id: call.id.clone(),
+							id: call.call_id.clone(),
 							function: completions::FunctionCall {
 								name: call.name.clone(),
 								arguments,
 							},
+							extra_content: None,
 						});
 						if let Some(completions::RequestMessage::Assistant(message)) = messages.last_mut()
 							&& let Some(tool_calls) = &mut message.tool_calls
@@ -348,7 +298,7 @@ pub mod from_responses {
 						messages.push(completions::RequestMessage::Tool(
 							completions::RequestToolMessage {
 								content: completions::RequestToolMessageContent::Text(text),
-								tool_call_id: output.id.clone().unwrap_or_default(),
+								tool_call_id: output.call_id.clone(),
 							},
 						));
 					},
@@ -375,8 +325,10 @@ pub mod from_responses {
 				})
 				.collect()
 		});
+		let tools = tools.filter(|tools| !tools.is_empty());
 
-		let tool_choice = req.tool_choice.as_ref().and_then(|tc| {
+		let parallel_tool_calls = tools.as_ref().and(req.parallel_tool_calls);
+		let tool_choice = tools.as_ref().and(req.tool_choice.as_ref()).and_then(|tc| {
 			use responses::{ToolChoiceFunction, ToolChoiceOptions, ToolChoiceParam};
 			match tc {
 				ToolChoiceParam::Option(ToolChoiceOptions::Auto) => Some(
@@ -447,7 +399,7 @@ pub mod from_responses {
 		};
 
 		#[allow(deprecated)]
-		completions::Request {
+		Ok(completions::Request {
 			messages,
 			tools,
 			tool_choice,
@@ -460,7 +412,7 @@ pub mod from_responses {
 			temperature: req.temperature,
 			top_p: req.top_p,
 			max_completion_tokens: req.max_output_tokens,
-			parallel_tool_calls: req.parallel_tool_calls,
+			parallel_tool_calls,
 			vendor_extensions: completions::RequestVendorExtensions::default(),
 			max_tokens: None,
 			stop: None,
@@ -481,6 +433,78 @@ pub mod from_responses {
 			functions: None,
 			service_tier: None,
 			web_search_options: None,
+		})
+	}
+
+	fn translate_user_content(
+		content: Vec<responses::InputContent>,
+	) -> Result<completions::RequestUserMessageContent, AIError> {
+		use completions::RequestUserMessageContentPart;
+
+		let mut parts = Vec::with_capacity(content.len());
+		for part in content {
+			parts.push(match part {
+				responses::InputContent::InputText(text) => {
+					RequestUserMessageContentPart::Text(completions::RequestMessageContentPartText {
+						text: text.text,
+						prompt_cache_breakpoint: cache_breakpoint(text.prompt_cache_breakpoint),
+					})
+				},
+				responses::InputContent::InputImage(image) => {
+					let url = image
+						.image_url
+						.filter(|url| !url.is_empty())
+						.ok_or_else(|| {
+							AIError::UnsupportedConversion(agent_core::strng::literal!(
+								"Responses input_image requires image_url for Chat Completions"
+							))
+						})?;
+					RequestUserMessageContentPart::ImageUrl(completions::RequestMessageContentPartImage {
+						image_url: completions::ImageUrl {
+							url,
+							detail: Some(image.detail),
+						},
+						prompt_cache_breakpoint: cache_breakpoint(image.prompt_cache_breakpoint),
+					})
+				},
+				responses::InputContent::InputFile(file) => {
+					let file_data = file
+						.file_data
+						.filter(|data| !data.is_empty())
+						.or_else(|| file.file_url.filter(|url| url.starts_with("data:")));
+					let file_id = file.file_id.filter(|id| !id.is_empty());
+					if file_data.is_none() && file_id.is_none() {
+						return Err(AIError::UnsupportedConversion(agent_core::strng::literal!(
+							"Responses input_file requires file_data, file_id, or a data URL in file_url for Chat Completions"
+						)));
+					}
+					RequestUserMessageContentPart::File(completions::RequestMessageContentPartFile {
+						file: completions::FileObject {
+							file_data,
+							file_id,
+							filename: file.filename,
+						},
+						prompt_cache_breakpoint: cache_breakpoint(file.prompt_cache_breakpoint),
+					})
+				},
+			});
+		}
+		Ok(completions::RequestUserMessageContent::Array(parts))
+	}
+
+	fn translate_text_content(
+		part: responses::InputContent,
+	) -> Result<completions::RequestMessageContentPartText, AIError> {
+		match part {
+			responses::InputContent::InputText(text) => Ok(completions::RequestMessageContentPartText {
+				text: text.text,
+				prompt_cache_breakpoint: cache_breakpoint(text.prompt_cache_breakpoint),
+			}),
+			responses::InputContent::InputImage(_) | responses::InputContent::InputFile(_) => {
+				Err(AIError::UnsupportedConversion(agent_core::strng::literal!(
+					"Chat Completions accepts Responses image and file inputs only in user messages"
+				)))
+			},
 		}
 	}
 }
@@ -496,6 +520,7 @@ pub mod to_responses {
 	use types::completions::typed as completions;
 	use types::responses::typed as responses;
 
+	use crate::conversion::ToolCallSource;
 	use crate::parse::sse::SseJsonEvent;
 	use crate::types::ResponseType;
 	use crate::{AIError, StreamingUsageGuard, json, logged_response_parsing, parse, types};
@@ -511,13 +536,26 @@ pub mod to_responses {
 	) -> Result<Box<dyn ResponseType>, AIError> {
 		let resp = serde_json::from_slice::<completions::Response>(bytes)
 			.map_err(logged_response_parsing(bytes))?;
+		let id = Some(strng::new(&resp.id));
+		let finish_reasons = resp.finish_reasons();
+		let tool_calls = types::completions::typed_tool_calls(&resp);
 		let mut typed = translate_response_internal(resp, model);
 		if let Some(namespaces) = namespaces {
 			namespaces.restore_response(&mut typed);
 		}
 		let passthrough =
 			json::convert::<_, types::responses::Response>(&typed).map_err(AIError::ResponseParsing)?;
-		Ok(Box::new(passthrough))
+		let finish_reason = Some(strng::new(&passthrough.status));
+		Ok(Box::new(super::super::ProviderResponse {
+			response: passthrough,
+			usage: None,
+			id,
+			finish_reasons,
+			tool_calls: ToolCallSource::Provider {
+				tool_calls,
+				finish_reason,
+			},
+		}))
 	}
 
 	fn translate_response_internal(resp: completions::Response, model: &str) -> responses::Response {
@@ -531,6 +569,19 @@ pub mod to_responses {
 		let mut tool_calls: Vec<responses::OutputItem> = Vec::new();
 
 		if let Some(choice) = &choice {
+			if let Some(text) = choice.message.reasoning() {
+				outputs.push(responses::OutputItem::Reasoning(responses::ReasoningItem {
+					id: Some(format!("rs_{:016x}", rand::rng().random::<u64>())),
+					summary: vec![],
+					content: Some(vec![responses::ReasoningItemContent::ReasoningText(
+						responses::ReasoningTextContent {
+							text: text.to_string(),
+						},
+					)]),
+					encrypted_content: None,
+					status: Some(responses::OutputStatus::Completed),
+				}));
+			}
 			if let Some(content) = &choice.message.content {
 				text_parts.push(responses::OutputMessageContent::OutputText(
 					responses::OutputTextContent {
@@ -545,6 +596,17 @@ pub mod to_responses {
 				for tc in tcs {
 					match tc {
 						completions::MessageToolCalls::Function(f) => {
+							if let Some(signature) = f.thought_signature() {
+								tool_calls.push(responses::OutputItem::Reasoning(responses::ReasoningItem {
+									id: Some(format!("rs_{:016x}", rand::rng().random::<u64>())),
+									summary: vec![],
+									content: None,
+									encrypted_content: Some(crate::conversion::GeminiThoughtSignature::encode(
+										&f.id, signature,
+									)),
+									status: Some(responses::OutputStatus::Completed),
+								}));
+							}
 							tool_calls.push(responses::OutputItem::FunctionCall(
 								responses::FunctionToolCall {
 									arguments: f.function.arguments.clone(),
@@ -597,6 +659,8 @@ pub mod to_responses {
 				code: responses::ResponseErrorCode::Other("content_filter".to_string()),
 				message: "Content filtered".to_string(),
 				misalignment: None,
+				param: None,
+				r#type: None,
 			}),
 			_ => None,
 		};
@@ -617,6 +681,7 @@ pub mod to_responses {
 					.and_then(|d| d.cache_write_tokens)
 					.or(u.cache_creation_input_tokens)
 					.map(|tokens| tokens as i64),
+				cache_write_tokens_details: None,
 			},
 			output_tokens_details: responses::OutputTokenDetails {
 				reasoning_tokens: u
@@ -640,12 +705,12 @@ pub mod to_responses {
 		namespaces: Option<std::sync::Arc<crate::conversion::namespace_tools::NamespaceToolMap>>,
 	) -> Body {
 		use responses::{
-			AssistantRole, FunctionToolCall, OutputContent, OutputItem, OutputMessage, OutputStatus,
-			OutputTextContent, ResponseContentPartAddedEvent, ResponseFunctionCallArgumentsDeltaEvent,
-			ResponseOutputItemAddedEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
+			FunctionToolCall, OutputContent, OutputItem, OutputStatus, OutputTextContent, ReasoningItem,
+			ResponseContentPartAddedEvent, ResponseFunctionCallArgumentsDeltaEvent,
+			ResponseOutputItemAddedEvent, ResponseReasoningTextDeltaEvent, ResponseStreamEvent,
+			ResponseTextDeltaEvent,
 		};
 
-		let mut saw_token = false;
 		let mut last_token_at: Option<Instant> = None;
 		let mut sent_created = false;
 		let mut sent_content_part = false;
@@ -656,8 +721,15 @@ pub mod to_responses {
 		let message_item_id = format!("msg_{:016x}", rand::rng().random::<u64>());
 		let mut response_builder: Option<types::responses::ResponseBuilder> = None;
 
-		let mut next_output_index: u32 = 1;
+		// Output indexes follow arrival order. The message opens lazily so reasoning, which streams
+		// first, takes index 0 as it does in the Responses API.
+		let mut next_output_index: u32 = 0;
+		let mut message_output_index: Option<u32> = None;
+		// (item_id, output_index, text)
+		let mut reasoning: Option<(String, u32, String)> = None;
 		let mut tool_calls: HashMap<u32, (String, String, String, u32)> = HashMap::new();
+		// Gemini thought signatures, each as a finished reasoning item: (output_index, item).
+		let mut signature_items: Vec<(u32, OutputItem)> = Vec::new();
 		let mut logged_tool_calls: Option<LoggedToolCalls> = log_content.tool_calls.then(HashMap::new);
 		let mut completion = log_content.completion.then(String::new);
 		// The full text, for `output_text.done` and the finished items: clients
@@ -685,9 +757,13 @@ pub mod to_responses {
 								&mut events,
 								&mut sequence_number,
 								&mut tool_calls,
+								&mut signature_items,
+								&mut reasoning,
 								&mut pending_stop_reason,
 								&mut pending_usage,
 								&message_item_id,
+								&mut message_output_index,
+								&mut next_output_index,
 								&sent_content_part,
 								&text,
 								&log,
@@ -729,24 +805,9 @@ pub mod to_responses {
 								}),
 							));
 
-							sequence_number += 1;
-							events.push((
-								"event",
-								ResponseStreamEvent::ResponseOutputItemAdded(ResponseOutputItemAddedEvent {
-									sequence_number,
-									output_index: 0,
-									item: OutputItem::Message(OutputMessage {
-										content: Vec::new(),
-										id: message_item_id.clone(),
-										role: AssistantRole::Assistant,
-										phase: None,
-										status: OutputStatus::InProgress,
-									}),
-								}),
-							));
-
 							log.update(|r| {
 								r.response.provider_model = Some(strng::new(&chunk.model));
+								r.response.response_id = Some(strng::new(&chunk.id));
 								if let Some(st) = &chunk.service_tier {
 									r.response.service_tier = Some(strng::new(st));
 								}
@@ -758,11 +819,59 @@ pub mod to_responses {
 						}
 
 						if let Some(choice) = chunk.choices.first() {
-							if let Some(content) = &choice.delta.content {
+							if let Some(delta) = choice.delta.reasoning() {
+								let (item_id, output_index, reasoning_text) = reasoning.get_or_insert_with(|| {
+									let item_id = format!("rs_{:016x}", rand::rng().random::<u64>());
+									let output_index = next_output_index;
+									next_output_index += 1;
+									sequence_number += 1;
+									events.push((
+										"event",
+										ResponseStreamEvent::ResponseOutputItemAdded(ResponseOutputItemAddedEvent {
+											sequence_number,
+											output_index,
+											item: OutputItem::Reasoning(ReasoningItem {
+												id: Some(item_id.clone()),
+												summary: vec![],
+												content: None,
+												encrypted_content: None,
+												status: Some(OutputStatus::InProgress),
+											}),
+										}),
+									));
+									(item_id, output_index, String::new())
+								});
+								reasoning_text.push_str(delta);
+
+								record_token(&mut last_token_at, &log);
+
+								sequence_number += 1;
+								events.push((
+									"event",
+									ResponseStreamEvent::ResponseReasoningTextDelta(
+										ResponseReasoningTextDeltaEvent {
+											sequence_number,
+											item_id: item_id.clone(),
+											output_index: *output_index,
+											content_index: 0,
+											delta: delta.to_string(),
+										},
+									),
+								));
+							}
+
+							if let Some(content) = choice.delta.content.as_ref().filter(|c| !c.is_empty()) {
 								if let Some(completion) = completion.as_mut() {
 									completion.push_str(content);
 								}
 								text.push_str(content);
+								let message_output_index = open_message(
+									&mut events,
+									&mut sequence_number,
+									&mut message_output_index,
+									&mut next_output_index,
+									&message_item_id,
+								);
 								if !sent_content_part {
 									sent_content_part = true;
 									sequence_number += 1;
@@ -771,7 +880,7 @@ pub mod to_responses {
 										ResponseStreamEvent::ResponseContentPartAdded(ResponseContentPartAddedEvent {
 											sequence_number,
 											item_id: message_item_id.clone(),
-											output_index: 0,
+											output_index: message_output_index,
 											content_index: 0,
 											part: OutputContent::OutputText(OutputTextContent {
 												text: String::new(),
@@ -782,19 +891,7 @@ pub mod to_responses {
 									));
 								}
 
-								{
-									let now = Instant::now();
-									if !saw_token {
-										saw_token = true;
-										last_token_at = Some(now);
-										log.update(|r| {
-											r.response.first_token = Some(now);
-										});
-									} else if let Some(prev) = last_token_at.replace(now) {
-										let gap = now.duration_since(prev);
-										log.update(|r| r.response.inter_chunk_latencies.record(gap));
-									}
-								}
+								record_token(&mut last_token_at, &log);
 
 								sequence_number += 1;
 								events.push((
@@ -802,7 +899,7 @@ pub mod to_responses {
 									ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
 										sequence_number,
 										item_id: message_item_id.clone(),
-										output_index: 0,
+										output_index: message_output_index,
 										content_index: 0,
 										delta: content.clone(),
 										logprobs: None,
@@ -811,6 +908,14 @@ pub mod to_responses {
 							}
 
 							if let Some(tcs) = &choice.delta.tool_calls {
+								// The message keeps its place ahead of the tool calls.
+								open_message(
+									&mut events,
+									&mut sequence_number,
+									&mut message_output_index,
+									&mut next_output_index,
+									&message_item_id,
+								);
 								for tc in tcs {
 									let tool_index = tc.index;
 									if let Some(logged_tool_calls) = logged_tool_calls.as_mut() {
@@ -832,6 +937,46 @@ pub mod to_responses {
 
 									let entry = tool_calls.entry(tool_index).or_insert_with(|| {
 										let item_id = format!("call_{:016x}", rand::rng().random::<u64>());
+										if let Some(signature) = tc.thought_signature() {
+											let output_index = next_output_index;
+											next_output_index += 1;
+											let reasoning_id = format!("rs_{:016x}", rand::rng().random::<u64>());
+											let item = |status| {
+												OutputItem::Reasoning(ReasoningItem {
+													id: Some(reasoning_id.clone()),
+													summary: vec![],
+													content: None,
+													encrypted_content: Some(
+														crate::conversion::GeminiThoughtSignature::encode(&item_id, signature),
+													),
+													status: Some(status),
+												})
+											};
+											sequence_number += 1;
+											events.push((
+												"event",
+												ResponseStreamEvent::ResponseOutputItemAdded(
+													ResponseOutputItemAddedEvent {
+														sequence_number,
+														output_index,
+														item: item(OutputStatus::InProgress),
+													},
+												),
+											));
+											let done = item(OutputStatus::Completed);
+											sequence_number += 1;
+											events.push((
+												"event",
+												ResponseStreamEvent::ResponseOutputItemDone(
+													responses::ResponseOutputItemDoneEvent {
+														sequence_number,
+														output_index,
+														item: done.clone(),
+													},
+												),
+											));
+											signature_items.push((output_index, done));
+										}
 										let output_index = next_output_index;
 										next_output_index += 1;
 										(item_id, String::new(), String::new(), output_index)
@@ -847,17 +992,7 @@ pub mod to_responses {
 									}
 
 									if is_new {
-										let now = Instant::now();
-										if !saw_token {
-											saw_token = true;
-											last_token_at = Some(now);
-											log.update(|r| {
-												r.response.first_token = Some(now);
-											});
-										} else if let Some(prev) = last_token_at.replace(now) {
-											let gap = now.duration_since(prev);
-											log.update(|r| r.response.inter_chunk_latencies.record(gap));
-										}
+										record_token(&mut last_token_at, &log);
 
 										sequence_number += 1;
 										events.push((
@@ -901,6 +1036,12 @@ pub mod to_responses {
 
 							if let Some(reason) = &choice.finish_reason {
 								pending_stop_reason = Some(*reason);
+								if let Some(reason) = crate::types::serialize_str(reason) {
+									log.update(|r| {
+										r.response
+											.set_finish_reason(choice.index as usize, reason.clone())
+									});
+								}
 							}
 						}
 
@@ -913,9 +1054,13 @@ pub mod to_responses {
 								&mut events,
 								&mut sequence_number,
 								&mut tool_calls,
+								&mut signature_items,
+								&mut reasoning,
 								&mut pending_stop_reason,
 								&mut pending_usage,
 								&message_item_id,
+								&mut message_output_index,
+								&mut next_output_index,
 								&sent_content_part,
 								&text,
 								&log,
@@ -937,14 +1082,62 @@ pub mod to_responses {
 		)
 	}
 
+	/// Records the first token time, or the gap since the previous token.
+	fn record_token(last_token_at: &mut Option<Instant>, log: &StreamingUsageGuard) {
+		let now = Instant::now();
+		match last_token_at.replace(now) {
+			None => log.update(|r| r.response.first_token = Some(now)),
+			Some(prev) => {
+				let gap = now.duration_since(prev);
+				log.update(|r| r.response.inter_chunk_latencies.record(gap));
+			},
+		}
+	}
+
+	/// Emits the message's `output_item.added` the first time it is needed and returns its index.
+	fn open_message(
+		events: &mut Vec<(&'static str, responses::ResponseStreamEvent)>,
+		sequence_number: &mut u64,
+		message_output_index: &mut Option<u32>,
+		next_output_index: &mut u32,
+		message_item_id: &str,
+	) -> u32 {
+		*message_output_index.get_or_insert_with(|| {
+			let output_index = *next_output_index;
+			*next_output_index += 1;
+			*sequence_number += 1;
+			events.push((
+				"event",
+				responses::ResponseStreamEvent::ResponseOutputItemAdded(
+					responses::ResponseOutputItemAddedEvent {
+						sequence_number: *sequence_number,
+						output_index,
+						item: responses::OutputItem::Message(responses::OutputMessage {
+							content: Vec::new(),
+							id: message_item_id.to_string(),
+							role: responses::AssistantRole::Assistant,
+							phase: None,
+							status: responses::OutputStatus::InProgress,
+						}),
+					},
+				),
+			));
+			output_index
+		})
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	fn flush_end(
 		events: &mut Vec<(&'static str, responses::ResponseStreamEvent)>,
 		sequence_number: &mut u64,
 		tool_calls: &mut HashMap<u32, (String, String, String, u32)>,
+		signature_items: &mut Vec<(u32, responses::OutputItem)>,
+		reasoning: &mut Option<(String, u32, String)>,
 		pending_stop_reason: &mut Option<completions::FinishReason>,
 		pending_usage: &mut Option<completions::Usage>,
 		message_item_id: &str,
+		message_output_index: &mut Option<u32>,
+		next_output_index: &mut u32,
 		sent_content_part: &bool,
 		text: &str,
 		log: &StreamingUsageGuard,
@@ -955,8 +1148,9 @@ pub mod to_responses {
 		use responses::{
 			AssistantRole, FunctionToolCall, IncompleteDetails, InputTokenDetails, OutputContent,
 			OutputItem, OutputMessage, OutputMessageContent, OutputStatus, OutputTextContent,
-			OutputTokenDetails, ResponseContentPartDoneEvent, ResponseError,
-			ResponseFunctionCallArgumentsDoneEvent, ResponseOutputItemDoneEvent, ResponseStreamEvent,
+			OutputTokenDetails, ReasoningItem, ReasoningItemContent, ReasoningTextContent,
+			ResponseContentPartDoneEvent, ResponseError, ResponseFunctionCallArgumentsDoneEvent,
+			ResponseOutputItemDoneEvent, ResponseReasoningTextDoneEvent, ResponseStreamEvent,
 			ResponseTextDoneEvent, ResponseUsage,
 		};
 
@@ -991,8 +1185,49 @@ pub mod to_responses {
 			);
 		});
 
-		// Finished items, in output order — what `response.completed` carries.
-		let mut output: Vec<OutputItem> = Vec::new();
+		// Finished items, sorted into output order below — what `response.completed` carries.
+		let mut output: Vec<(u32, OutputItem)> = std::mem::take(signature_items);
+
+		if let Some((item_id, output_index, text)) = reasoning.take() {
+			*sequence_number += 1;
+			events.push((
+				"event",
+				ResponseStreamEvent::ResponseReasoningTextDone(ResponseReasoningTextDoneEvent {
+					sequence_number: *sequence_number,
+					item_id: item_id.clone(),
+					output_index,
+					content_index: 0,
+					text: text.clone(),
+				}),
+			));
+			let item = OutputItem::Reasoning(ReasoningItem {
+				id: Some(item_id),
+				summary: vec![],
+				content: Some(vec![ReasoningItemContent::ReasoningText(
+					ReasoningTextContent { text },
+				)]),
+				encrypted_content: None,
+				status: Some(OutputStatus::Completed),
+			});
+			*sequence_number += 1;
+			events.push((
+				"event",
+				ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
+					sequence_number: *sequence_number,
+					output_index,
+					item: item.clone(),
+				}),
+			));
+			output.push((output_index, item));
+		}
+
+		let message_output_index = open_message(
+			events,
+			sequence_number,
+			message_output_index,
+			next_output_index,
+			message_item_id,
+		);
 
 		let mut sorted_tools: Vec<_> = tool_calls.drain().collect();
 		sorted_tools.sort_by_key(|(_, (_, _, _, output_index))| *output_index);
@@ -1031,7 +1266,7 @@ pub mod to_responses {
 					item: item.clone(),
 				}),
 			));
-			output.push(item);
+			output.push((output_index, item));
 		}
 
 		let mut content = Vec::new();
@@ -1042,7 +1277,7 @@ pub mod to_responses {
 				ResponseStreamEvent::ResponseOutputTextDone(ResponseTextDoneEvent {
 					sequence_number: *sequence_number,
 					item_id: message_item_id.to_string(),
-					output_index: 0,
+					output_index: message_output_index,
 					content_index: 0,
 					text: text.to_string(),
 					logprobs: None,
@@ -1054,7 +1289,7 @@ pub mod to_responses {
 				ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
 					sequence_number: *sequence_number,
 					item_id: message_item_id.to_string(),
-					output_index: 0,
+					output_index: message_output_index,
 					content_index: 0,
 					part: OutputContent::OutputText(OutputTextContent {
 						annotations: Vec::new(),
@@ -1082,11 +1317,13 @@ pub mod to_responses {
 			"event",
 			ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
 				sequence_number: *sequence_number,
-				output_index: 0,
+				output_index: message_output_index,
 				item: message.clone(),
 			}),
 		));
-		output.insert(0, message);
+		output.push((message_output_index, message));
+		output.sort_by_key(|(output_index, _)| *output_index);
+		let output: Vec<OutputItem> = output.into_iter().map(|(_, item)| item).collect();
 
 		if let Some(ref u) = usage {
 			log.update(|r| {
@@ -1125,6 +1362,7 @@ pub mod to_responses {
 					.and_then(|d| d.cache_write_tokens)
 					.or(u.cache_creation_input_tokens)
 					.map(|tokens| tokens as i64),
+				cache_write_tokens_details: None,
 			},
 			output_tokens_details: OutputTokenDetails {
 				reasoning_tokens: u
@@ -1155,6 +1393,8 @@ pub mod to_responses {
 					code: responses::ResponseErrorCode::Other("content_filter".to_string()),
 					message: "Content filtered".to_string(),
 					misalignment: None,
+					param: None,
+					r#type: None,
 				},
 			),
 		};

@@ -12,6 +12,8 @@ span more than one agentgateway traffic type.
   authorize OpenAI and Anthropic traffic with NetBird Agent Network before
   routing it through a private agentgateway listener. Includes Kubernetes and
   standalone Docker Compose deployments.
+* [openshell](openshell/README.md): run OpenShell sandbox workloads behind a
+  dedicated agentgateway-managed Kubernetes Gateway.
 * [render-deploy](render-deploy/README.md): deploy standalone agentgateway on
   Render with a public HTTPS URL, a persistent `/config` disk, and a Blueprint
   (`render.yaml`).
@@ -20,6 +22,7 @@ span more than one agentgateway traffic type.
 
 * [mcp-basic](mcp-basic/README.md): the simplest way to get started with agentgateway, exposing a single MCP server over Stdio.
 * [mcp-multiplex](mcp-multiplex/README.md): multiplex multiple MCP targets on a single listener.
+* [mcp-keyed-rate-limit](mcp-keyed-rate-limit/README.md): allow each client its own allowance for each tool on each server.
 * [mcp-guardrails/expression](mcp-guardrails/expression/README.md): deny MCP calls and mask request/response text with CEL guardrails.
 * [mcp-authorization](mcp-authorization/README.md): apply JWT authentication and MCP authorization policies to incoming requests.
 * [mcp-authzen](mcp-authzen/README.md): authorize MCP tool calls based OpenID [AuthZEN](https://openid.net/specs/openid-authzen-authorization-api-1_0-ID1.html) standard.
@@ -48,12 +51,14 @@ span more than one agentgateway traffic type.
 * [traffic-egress-proxy](traffic-egress-proxy/README.md): use agentgateway as an allowlisted CONNECT egress proxy with dynamic public backends and a fixed in-cluster route.
 * [traffic-a2a](traffic-a2a/README.md): proxy [A2A](https://a2aproject.github.io/A2A/) traffic.
 * [traffic-aws-agentcore](traffic-aws-agentcore/README.md): proxy AWS AgentCore traffic with JWT auth and user-id header forwarding.
+* [traffic-cognito](traffic-cognito/README.md): authenticate requests with Amazon Cognito access tokens and restrict a path to a Cognito group.
 * [traffic-token-exchange](traffic-token-exchange/README.md): exchange inbound user credentials for per-upstream tokens — via `extAuthz` + CEL, the `backendAuth.oauth` RFC 8693 token-exchange grant, or the RFC 7523 JWT bearer grant.
 * [traffic-cross-app-access](traffic-cross-app-access/README.md): use Cross App Access (OAuth Identity Assertion Authorization Grant / ID-JAG) to exchange an authenticated user's identity for a backend-scoped access token — with local Keycloak, xaa.dev, or Okta+Auth0 demos.
 * [traffic-jwt-sign](traffic-jwt-sign/README.md): sign a short-lived JWT with a private key on every backend request, for upstreams like the Snowflake SQL API that require keypair JWTs instead of static credentials.
 * [traffic-oidc](traffic-oidc/README.md): use the built-in `oidc` browser auth flow with a local Keycloak issuer.
 * [traffic-oauth2-proxy](traffic-oauth2-proxy/README.md): integrate with an external `oauth2-proxy` deployment.
 * [fault-injection](fault-injection/README.md): inject synthetic latency and aborts into a subset of traffic for fault-injection testing.
+* [traffic-compression](traffic-compression/README.md): compress responses and decompress request bodies.
 * [traffic-ratelimiting-local](traffic-ratelimiting-local/README.md): apply local rate limiting to HTTP traffic.
 * [traffic-ratelimiting-global](traffic-ratelimiting-global/README.md): apply global rate limiting with Envoy's ratelimit service.
 * [traffic-tailscale-auth](traffic-tailscale-auth/README.md): authenticate HTTP requests with Tailscale identity headers.

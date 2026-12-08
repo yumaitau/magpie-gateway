@@ -14,9 +14,10 @@ use rmcp::model::{
 	CacheScope, CallToolRequestMethod, ClientJsonRpcMessage, ClientNotification, ClientRequest,
 	ConstString, DiscoverResult, ExtensionCapabilities, Extensions, GetMeta, Implementation,
 	JsonRpcNotification, JsonRpcRequest, ListPromptsResult, ListResourceTemplatesResult,
-	ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, RequestId,
-	RequestMetaObject, ResultType, ServerCapabilities, ServerConfig, ServerJsonRpcMessage,
-	ServerNotification, ServerRequest, ServerResult, SubscriptionFilter,
+	ListResourcesResult, ListSkillsRequestMethod, ListSkillsResult, ListToolsResult,
+	PaginatedRequestParams, ProtocolVersion, RequestId, RequestMetaObject, ResultType,
+	ServerCapabilities, ServerConfig, ServerJsonRpcMessage, ServerNotification, ServerRequest,
+	ServerResult, SubscriptionFilter,
 };
 use tracing::{debug, info, warn};
 
@@ -36,6 +37,11 @@ use crate::types::agent::{McpPrefixMode, McpServerOverrides, ResourceName};
 
 const DELIMITER: &str = "_";
 
+// Both futures are boxed on every MCP request that reaches them, so their size is allocated
+// per call. A larger future usually means some value is now held across an await.
+const GUARDRAILS_CALL_REQUEST_FUTURE_SIZE: usize = 4 * 1024;
+const GENERIC_STREAM_FUTURE_SIZE: usize = 3 * 1024;
+
 // Pagination state is carried by the client using the same base64/AES encoder as sessions.
 // Encode a list of per-target cursors; absent targets are finished.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -46,9 +52,12 @@ struct ListCursor {
 	cursor: String,
 }
 
-fn list_params_mut(request: &mut ClientRequest) -> Option<&mut Option<PaginatedRequestParams>> {
+pub(super) fn list_params_mut(
+	request: &mut ClientRequest,
+) -> Option<&mut Option<PaginatedRequestParams>> {
 	match request {
 		ClientRequest::ListToolsRequest(r) => Some(&mut r.params),
+		ClientRequest::ListSkillsRequest(r) => Some(&mut r.params),
 		ClientRequest::ListPromptsRequest(r) => Some(&mut r.params),
 		ClientRequest::ListResourcesRequest(r) => Some(&mut r.params),
 		ClientRequest::ListResourceTemplatesRequest(r) => Some(&mut r.params),
@@ -59,6 +68,7 @@ fn list_params_mut(request: &mut ClientRequest) -> Option<&mut Option<PaginatedR
 fn list_next_cursor_mut(result: &mut ServerResult) -> Option<&mut Option<String>> {
 	match result {
 		ServerResult::ListToolsResult(r) => Some(&mut r.next_cursor),
+		ServerResult::ListSkillsResult(r) => Some(&mut r.next_cursor),
 		ServerResult::ListPromptsResult(r) => Some(&mut r.next_cursor),
 		ServerResult::ListResourcesResult(r) => Some(&mut r.next_cursor),
 		ServerResult::ListResourceTemplatesResult(r) => Some(&mut r.next_cursor),
@@ -156,6 +166,11 @@ fn resource_uri(default_target_name: Option<&String>, target: &str, uri: &str) -
 		if let Some(rewritten) = apps::encode_ui_uri(target, uri) {
 			return rewritten;
 		}
+		// Keep the skill scheme and the path leading to SKILL.md intact for manifest
+		// verification and relative references.
+		if let Some(path) = uri.strip_prefix("skill://") {
+			return format!("skill://{target}/{path}");
+		}
 		// Prefix with `service+` for multiplexing whenever the URI has a scheme.
 		// e.g. "http://example.com" → "service+http://example.com"
 		//      "memo:insights"      → "service+memo:insights"
@@ -199,6 +214,26 @@ pub(super) fn rewrite_resource_messages(
 		}
 	}
 	message
+}
+
+/// Rewrites a skill's URIs for the client, keeping only the manifest files that
+/// `allowed` accepts by their upstream URI.
+fn rewrite_skill(
+	default_target_name: Option<&String>,
+	target: &str,
+	skill: &mut rmcp::model::Skill,
+	mut allowed: impl FnMut(&str) -> bool,
+) {
+	skill.uri = resource_uri(default_target_name, target, &skill.uri);
+	if let rmcp::model::SkillResources::Files(resources) = &mut skill.resources {
+		resources.retain_mut(|resource| {
+			if !allowed(&resource.uri) {
+				return false;
+			}
+			resource.uri = resource_uri(default_target_name, target, &resource.uri);
+			true
+		});
+	}
 }
 
 // Namespaces a task id as `<target>+<task id>`, mirroring `resource_uri`.
@@ -331,6 +366,7 @@ pub struct Relay {
 	pub policies: McpAuthorizationSet,
 	pub(crate) mcp_guardrails: Option<Arc<crate::mcp::guardrails::McpGuardrails>>,
 	pub(crate) policy_client: PolicyClient,
+	pub(crate) backend_id: Option<ResourceName>,
 }
 
 pub struct RelayInputs {
@@ -342,44 +378,45 @@ pub struct RelayInputs {
 }
 
 impl RelayInputs {
-	pub fn build_new_connections(
+	/// Builds the relay for a request. Targets, clients, and policies always come from these
+	/// inputs; `prev`, the session's existing relay, only supplies upstream connection state.
+	pub fn build(
 		self,
 		ctx: &upstream::IncomingRequestContext,
+		prev: Option<&Relay>,
 	) -> Result<Relay, mcp::Error> {
-		let r = Relay::new_for_request(self.backend, self.policies, self.client, ctx)?;
+		let client = PolicyClient::new(self.client.inputs.clone());
 		Ok(Relay {
+			upstreams: Arc::new(upstream::UpstreamGroup::new_for_request(
+				client.clone(),
+				self.backend,
+				ctx,
+				prev.map(|p| p.upstreams.as_ref()),
+			)?),
+			policies: self.policies,
 			mcp_guardrails: self.mcp_guardrails,
-			..r
+			policy_client: client,
+			backend_id: Some(self.backend_id),
 		})
 	}
 }
 
 impl Relay {
+	#[cfg(test)]
 	pub fn new_for_request(
 		backend: McpBackendGroup,
 		policies: McpAuthorizationSet,
 		client: PolicyClient,
 		ctx: &upstream::IncomingRequestContext,
 	) -> Result<Self, mcp::Error> {
-		let client = PolicyClient::new(client.inputs.clone());
-		Ok(Self {
-			upstreams: Arc::new(upstream::UpstreamGroup::new_for_request(
-				client.clone(),
-				backend,
-				ctx,
-			)?),
+		RelayInputs {
+			backend_id: ResourceName::new("test".into(), "".into()),
+			backend,
 			policies,
 			mcp_guardrails: None,
-			policy_client: client,
-		})
-	}
-	pub fn with_policies(&self, policies: McpAuthorizationSet) -> Self {
-		Self {
-			upstreams: self.upstreams.clone(),
-			policies,
-			mcp_guardrails: self.mcp_guardrails.clone(),
-			policy_client: self.policy_client.clone(),
+			client,
 		}
+		.build(ctx, None)
 	}
 
 	fn rewrite_outbound_server_messages(
@@ -391,9 +428,29 @@ impl Relay {
 		let target = target.to_string();
 		let default_target_name = self.upstreams.default_target_name.clone();
 		let policies = self.policies.clone();
+		let list_cache = self.upstreams.list_cache(&target).cloned();
 		stream.map_server_messages(move |message| {
+			if let Some(list_cache) = &list_cache {
+				list_cache.observe(&message);
+			}
 			let message = rewrite_resource_messages(default_target_name.as_ref(), &target, message);
-			let message = rewrite_task_messages(default_target_name.as_ref(), &target, message);
+			let mut message = rewrite_task_messages(default_target_name.as_ref(), &target, message);
+			if let ServerJsonRpcMessage::Response(resp) = &mut message
+				&& let ServerResult::GetSkillResult(get) = &mut resp.result
+			{
+				rewrite_skill(
+					default_target_name.as_ref(),
+					&target,
+					&mut get.skill,
+					|uri| {
+						policies.validate(
+							&rbac::ResourceType::Resource(rbac::ResourceId::new(target.clone(), uri.to_string())),
+							&crate::mcp::guardrails::methods::SKILLS_GET,
+							&cel,
+						)
+					},
+				);
+			}
 
 			let mut resource_allowed = |uri: &str| {
 				// rewrite_tool_list_ui_meta extracts app URIs from tool metadata, apply RBAC against
@@ -434,11 +491,16 @@ impl Relay {
 		if let Some(default) = self.upstreams.default_target_name.as_ref() {
 			Ok((default.as_str(), res))
 		} else {
-			res
+			let (target, name) = res
 				.split_once(DELIMITER)
 				.ok_or(UpstreamError::InvalidRequest(
 					"invalid resource name".to_string(),
-				))
+				))?;
+			let target = self
+				.upstreams
+				.get_name(target)
+				.ok_or_else(|| UpstreamError::InvalidRequest(format!("unknown service {target}")))?;
+			Ok((target, name))
 		}
 	}
 
@@ -460,8 +522,6 @@ impl Relay {
 
 	/// Find the single target serving the unprefixed `name` by listing every
 	/// target at call time.
-	/// TODO cache list results so every tool call/prompt get doesn't require making
-	/// tons of extra list calls to every upstream.
 	async fn resolve_unprefixed(
 		&self,
 		kind: ResolveKind,
@@ -473,7 +533,16 @@ impl Relay {
 			.upstreams
 			.iter_named()
 			.map(|(target, con)| async move {
-				let res = Self::serves_name(target.as_str(), &con, kind, name, ctx, meta).await;
+				let res = Self::serves_name(
+					&self.upstreams,
+					target.as_str(),
+					&con,
+					kind,
+					name,
+					ctx,
+					meta,
+				)
+				.await;
 				(target, res)
 			})
 			.collect();
@@ -492,7 +561,9 @@ impl Relay {
 				},
 				Ok(false) => {},
 				Err(e) => {
-					if self.upstreams.failure_mode == FailureMode::FailOpen {
+					if self.upstreams.failure_mode == FailureMode::FailOpen
+						&& !e.is_client_bearer_token_rejection()
+					{
 						warn!(
 							"upstream '{target}' failed while resolving {} '{name}', skipping: {e}",
 							kind.as_str()
@@ -510,6 +581,7 @@ impl Relay {
 	/// Page through one target's `kind` list until `name` is found or the pages
 	/// run out. `Ok(false)` includes targets that don't support the list method.
 	async fn serves_name(
+		upstreams: &upstream::UpstreamGroup,
 		target_name: &str,
 		con: &upstream::Upstream,
 		kind: ResolveKind,
@@ -530,7 +602,7 @@ impl Relay {
 				kind.list_request(cursor, meta),
 			);
 			let Some(result) =
-				Self::first_response(con.generic_stream(target_name, req, ctx).await?).await?
+				Self::first_response(upstreams.stream(target_name, con, req, ctx).await?).await?
 			else {
 				return Ok(false);
 			};
@@ -583,10 +655,21 @@ impl Relay {
 
 	/// Reverse of `resource_uri`: extracts the service name and original URI from a
 	/// multiplexed URI of the form `service+<original-uri>` (hierarchical or opaque),
-	/// or `ui://service+rest` for Apps UI resources.
+	/// `ui://service+rest` for Apps UI resources, or `skill://service/rest` for skill files.
 	pub fn parse_resource_uri<'a>(&'a self, uri: &str) -> Result<(&'a str, String), UpstreamError> {
 		if let Some(default) = self.upstreams.default_target_name.as_ref() {
 			Ok((default.as_str(), uri.to_string()))
+		} else if let Some(path) = uri.strip_prefix("skill://") {
+			let invalid = || UpstreamError::InvalidRequest("invalid resource URI".to_string());
+			let (target, path) = path.split_once('/').ok_or_else(invalid)?;
+			if path.is_empty() {
+				return Err(invalid());
+			}
+			let validated_name = self
+				.upstreams
+				.get_name(target)
+				.ok_or_else(|| UpstreamError::InvalidRequest(format!("unknown service {target}")))?;
+			Ok((validated_name, format!("skill://{path}")))
 		} else if apps::is_ui_uri(uri) {
 			let (service_name, original_uri) = apps::decode_ui_uri(uri)
 				.ok_or_else(|| UpstreamError::InvalidRequest("invalid resource URI".to_string()))?;
@@ -743,12 +826,7 @@ impl Relay {
 		ctx: &mut IncomingRequestContext,
 	) -> Result<(), UpstreamError>
 	where
-		P: serde::Serialize
-			+ serde::de::DeserializeOwned
-			+ std::fmt::Debug
-			+ Send
-			+ Sync
-			+ rmcp::model::RequestParamsMeta,
+		P: mcp::guardrails::GuardrailParams,
 	{
 		let Some(ext) = self.mcp_guardrails.as_ref() else {
 			return Ok(());
@@ -844,7 +922,10 @@ impl Relay {
 	}
 
 	pub fn merge_initialize(&self, pv: ProtocolVersion, multiplexing: bool) -> Box<MergeFn> {
-		let resource_subscribe = self.upstreams.stateful();
+		// Only pre-2026-07-28 clients send `initialize`. They receive change notifications
+		// (list_changed, resources/updated) on the session's GET stream, which only exists when the
+		// backend is stateful. Compare `merge_discover`, where `stateful` does not apply.
+		let stateful = self.upstreams.stateful();
 		let upstreams = self.upstreams.clone();
 		Box::new(move |s, _cel| {
 			if !multiplexing {
@@ -852,10 +933,23 @@ impl Relay {
 				let Some((name, result)) = s.into_iter().next() else {
 					return Err(incompatible_upstream_result("initialize"));
 				};
-				let ServerResult::InitializeResult(ir) = result else {
+				let ServerResult::InitializeResult(mut ir) = result else {
 					return Err(incompatible_upstream_result("initialize"));
 				};
 				upstreams.record_extensions(name.as_str(), ir.capabilities.extensions.as_ref());
+				if !stateful {
+					let caps = &mut ir.capabilities;
+					if let Some(c) = caps.tools.as_mut() {
+						c.list_changed = None;
+					}
+					if let Some(c) = caps.prompts.as_mut() {
+						c.list_changed = None;
+					}
+					if let Some(c) = caps.resources.as_mut() {
+						c.list_changed = None;
+						c.subscribe = None;
+					}
+				}
 				return Ok(ir.into());
 			}
 
@@ -863,12 +957,17 @@ impl Relay {
 			// that all servers support and merge instructions from all upstreams.
 			let mut lowest_version = pv;
 			let mut upstream_instructions: Vec<(String, String)> = Vec::new();
+			let mut notifications = UpstreamNotifications::default();
 
 			for (server_name, v) in s {
 				let ServerResult::InitializeResult(r) = v else {
 					return Err(incompatible_upstream_result("initialize"));
 				};
 				upstreams.record_extensions(server_name.as_str(), r.capabilities.extensions.as_ref());
+				// Stateless: no GET stream to deliver notifications on, so advertise none.
+				if stateful {
+					notifications.add(&r.capabilities);
+				}
 				if r.protocol_version.to_string() < lowest_version.to_string() {
 					lowest_version = r.protocol_version;
 				}
@@ -882,7 +981,7 @@ impl Relay {
 			Ok(
 				Self::get_info(
 					lowest_version,
-					resource_subscribe,
+					notifications,
 					upstream_instructions,
 					upstreams.merged_extensions(&HashMap::new()),
 					upstreams.server_overrides(),
@@ -893,7 +992,6 @@ impl Relay {
 	}
 
 	pub fn merge_discover(&self, multiplexing: bool) -> Box<MergeFn> {
-		let resource_subscribe = self.upstreams.stateful();
 		let upstreams = self.upstreams.clone();
 		Box::new(move |s, _cel| {
 			// Single server: forward the upstream's advertised versions untouched. The gateway
@@ -918,10 +1016,15 @@ impl Relay {
 			let mut upstream_instructions: Vec<(String, String)> = Vec::new();
 			let mut supported_versions = ProtocolVersion::KNOWN_VERSIONS.to_vec();
 			let mut upstream_extensions: HashMap<Strng, ExtensionCapabilities> = HashMap::new();
+			let mut notifications = UpstreamNotifications::default();
 			for (server_name, v) in s {
 				let ServerResult::DiscoverResult(mut r) = v else {
 					return Err(incompatible_upstream_result("server/discover"));
 				};
+				// Only 2026-07-28+ clients send `server/discover`. They receive change notifications on
+				// a `subscriptions/listen` stream, which needs no session, so unlike `merge_initialize`
+				// this ignores the backend's `stateful` setting.
+				notifications.add(&r.capabilities);
 				if let Some(ext) = r.capabilities.extensions.take()
 					&& !ext.is_empty()
 				{
@@ -936,7 +1039,7 @@ impl Relay {
 			}
 
 			let mut discover = Self::get_discovery(
-				resource_subscribe,
+				notifications,
 				upstream_instructions,
 				upstreams.merged_extensions(&upstream_extensions),
 				upstreams.server_overrides(),
@@ -993,6 +1096,58 @@ impl Relay {
 			)
 		})
 	}
+
+	pub fn merge_skills(&self) -> Box<MergeFn> {
+		let policies = self.policies.clone();
+		let multiplex = self.is_multiplexing();
+		let default_target_name = self.upstreams.default_target_name.clone();
+		Box::new(move |streams, cel| {
+			let mut merged = ListSkillsResult::default();
+			for (server_name, result) in streams {
+				let ServerResult::ListSkillsResult(mut list) = result else {
+					return Err(incompatible_upstream_result(ListSkillsRequestMethod::VALUE));
+				};
+				if !multiplex {
+					merged.meta = list.meta.take();
+					merged.result_type = list.result_type;
+				}
+				// Authorize against the originating target and the upstream's URI.
+				merged
+					.skills
+					.extend(list.skills.into_iter().filter_map(|mut skill| {
+						policies
+							.validate(
+								&rbac::ResourceType::Resource(rbac::ResourceId::new(
+									server_name.to_string(),
+									skill.uri.clone(),
+								)),
+								&crate::mcp::guardrails::methods::SKILLS_LIST,
+								cel,
+							)
+							.then(|| {
+								rewrite_skill(
+									default_target_name.as_ref(),
+									server_name.as_str(),
+									&mut skill,
+									|uri| {
+										policies.validate(
+											&rbac::ResourceType::Resource(rbac::ResourceId::new(
+												server_name.to_string(),
+												uri.to_string(),
+											)),
+											&crate::mcp::guardrails::methods::SKILLS_LIST,
+											cel,
+										)
+									},
+								);
+								skill
+							})
+					}));
+			}
+			Ok(merged.into())
+		})
+	}
+
 	pub fn merge_resources(&self) -> Box<MergeFn> {
 		let policies = self.policies.clone();
 		let default_target_name = self.upstreams.default_target_name.clone();
@@ -1115,7 +1270,13 @@ impl Relay {
 	) -> Result<(Vec<(Strng, Messages)>, Option<Vec<String>>), UpstreamError> {
 		// A discovery rejection means "legacy protocol", not "upstream unavailable".
 		// Surface it even in FailOpen so probe clients can fall back to initialize.
-		let fail_on_discovery_rejection = matches!(&r.request, ClientRequest::DiscoverRequest(_));
+		// A listen rejection means the upstream offers no notifications; listen setup skips it.
+		let fail_on_method_rejection = matches!(
+			&r.request,
+			ClientRequest::DiscoverRequest(_) | ClientRequest::SubscriptionsListenRequest(_)
+		);
+		let skip_unsupported_skills =
+			self.is_multiplexing() && matches!(&r.request, ClientRequest::ListSkillsRequest(_));
 		let selected_upstreams = self
 			.upstreams
 			.iter_named()
@@ -1152,7 +1313,7 @@ impl Relay {
 					ctx,
 					&self.policy_client,
 				)
-				.assert_size::<{ 4 * 1024 }>(),
+				.assert_size::<{ GUARDRAILS_CALL_REQUEST_FUTURE_SIZE }>(),
 			)
 			.await;
 			if let crate::mcp::guardrails::Outcome::Reject(rej) = outcome {
@@ -1170,7 +1331,41 @@ impl Relay {
 				let r = request_for_target(name.as_str(), r);
 				let ctx = &*ctx;
 				async move {
-					let result = con.generic_stream(name.as_str(), r, ctx).await;
+					let id = r.id.clone();
+					let mut result = self.upstreams.stream(name.as_str(), &con, r, ctx).await;
+					if skip_unsupported_skills {
+						// A non-skills target contributes an empty page. Preserve unrelated
+						// HTTP 404s, including a legacy upstream losing its session.
+						result = match result {
+							Err(UpstreamError::InvalidMethod(_)) => {
+								Ok(Messages::from_result(id, ListSkillsResult::default()))
+							},
+							Err(UpstreamError::Http(ClientError::Status(mut response)))
+								if response.status() == StatusCode::NOT_FOUND =>
+							{
+								if let Ok(agent_http::BodyInspection::Complete(body)) =
+									Box::pin(crate::http::inspect_response_body(&mut response)).await
+									&& let Ok(ServerJsonRpcMessage::Error(error)) = serde_json::from_slice(&body)
+									&& error.id.as_ref() == Some(&id)
+									&& error.error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND
+								{
+									Ok(Messages::from_result(id, ListSkillsResult::default()))
+								} else {
+									Err(UpstreamError::Http(ClientError::Status(response)))
+								}
+							},
+							Ok(stream) => Ok(stream.map_server_messages(move |message| match message {
+								ServerJsonRpcMessage::Error(error)
+									if error.id.as_ref() == Some(&id)
+										&& error.error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
+								{
+									ServerJsonRpcMessage::response(ListSkillsResult::default().into(), id.clone())
+								},
+								other => other,
+							})),
+							other => other,
+						};
+					}
 					(name, result)
 				}
 			})
@@ -1183,7 +1378,7 @@ impl Relay {
 			match result {
 				Ok(s) => streams.push((name, s)),
 				Err(e) => {
-					let discovery_rejection = fail_on_discovery_rejection
+					let method_rejection = fail_on_method_rejection
 						&& match &e {
 							UpstreamError::InvalidMethod(_) => true,
 							UpstreamError::Http(ClientError::Status(response)) => matches!(
@@ -1192,7 +1387,7 @@ impl Relay {
 							),
 							_ => false,
 						};
-					if discovery_rejection {
+					if method_rejection {
 						streams.push((
 							name,
 							Messages::from(ServerJsonRpcMessage::error(
@@ -1206,8 +1401,10 @@ impl Relay {
 						));
 						continue;
 					}
-					// FailOpen skips pre-stream failures. FailClosed fails before any frame streams.
-					if self.upstreams.failure_mode == FailureMode::FailOpen {
+					// Credential rejections must reach the client even when unavailable targets are skipped.
+					if self.upstreams.failure_mode == FailureMode::FailOpen
+						&& !e.is_client_bearer_token_rejection()
+					{
 						warn!("upstream '{}' failed during fanout, skipping: {}", name, e);
 						last_error = Some(e);
 					} else {
@@ -1272,6 +1469,13 @@ impl Relay {
 			.into_iter()
 			.map(|(name, stream)| {
 				let filter = listen_filter_for_target(&client_filter, &resource_subs, name.as_str());
+				let stream = match self.upstreams.list_cache(name.as_str()).cloned() {
+					Some(list_cache) => stream.map_server_messages(move |message| {
+						list_cache.observe(&message);
+						message
+					}),
+					None => stream,
+				};
 				(name, stream, filter)
 			})
 			.collect();
@@ -1347,15 +1551,40 @@ impl Relay {
 		let guardrails = self.build_guardrails_ctx(&r, &ctx, vec![service_name.to_string()]);
 		let mcp_log = mcp_log.or_else(|| ctx.extensions().get::<AsyncLog<MCPInfo>>().cloned());
 		let cel = CelExecWrapper::from(ctx.clone());
-		let stream = self.rewrite_outbound_server_messages(
+		let is_directory = matches!(&r.request, ClientRequest::ReadResourceDirectoryRequest(_));
+		let mut stream = self.rewrite_outbound_server_messages(
 			service_name,
 			Box::pin(
 				us.generic_stream(service_name, r, &ctx)
-					.assert_size::<{ 3 * 1024 }>(),
+					.assert_size::<{ GENERIC_STREAM_FUTURE_SIZE }>(),
 			)
 			.await?,
-			cel,
+			cel.clone(),
 		);
+		if is_directory {
+			// Authorize each entry against the upstream's URI.
+			let policies = self.policies.clone();
+			let default_target_name = self.upstreams.default_target_name.clone();
+			let target = service_name.to_string();
+			stream = stream.map_server_messages(move |mut message| {
+				if let ServerJsonRpcMessage::Response(resp) = &mut message
+					&& let ServerResult::ListResourcesResult(dir) = &mut resp.result
+				{
+					dir.resources.retain_mut(|r| {
+						if !policies.validate(
+							&rbac::ResourceType::Resource(rbac::ResourceId::new(target.clone(), r.uri.clone())),
+							&crate::mcp::guardrails::methods::RESOURCES_DIRECTORY_READ,
+							&cel,
+						) {
+							return false;
+						}
+						r.uri = resource_uri(default_target_name.as_ref(), &target, &r.uri);
+						true
+					});
+				}
+				message
+			});
+		}
 		let stream = track_outbound_server_requests_for_downstream(
 			service_name.into(),
 			stream,
@@ -1389,6 +1618,20 @@ impl Relay {
 		for (name, result) in fut_results {
 			match result {
 				Ok(_) => {},
+				// per spec, a 405 means the server does not allow clients to terminate sessions, and a
+				// 404 means the session is already gone. Either way there is nothing left to close.
+				Err(UpstreamError::Http(ClientError::Status(ref r)))
+					if matches!(
+						r.status(),
+						StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+					) =>
+				{
+					debug!(
+						"upstream '{}' returned {} for session deletion, skipping",
+						name,
+						r.status()
+					);
+				},
 				Err(e) => {
 					if self.upstreams.failure_mode == FailureMode::FailOpen {
 						warn!(
@@ -1446,7 +1689,9 @@ impl Relay {
 						unsupported_get_streams += 1;
 						continue;
 					}
-					if self.upstreams.failure_mode == FailureMode::FailOpen {
+					if self.upstreams.failure_mode == FailureMode::FailOpen
+						&& !e.is_client_bearer_token_rejection()
+					{
 						if !is_405 {
 							// per spec, a 405 is a valid response to say a GET stream is not supported so avoid log spam.
 							warn!("upstream '{}' failed for GET stream, skipping: {}", name, e);
@@ -1693,7 +1938,9 @@ impl Relay {
 			match result {
 				Ok(_) => {},
 				Err(e) => {
-					if self.upstreams.failure_mode == FailureMode::FailOpen {
+					if self.upstreams.failure_mode == FailureMode::FailOpen
+						&& !e.is_client_bearer_token_rejection()
+					{
 						warn!(
 							"upstream '{}' failed during notification, skipping: {}",
 							name, e
@@ -1727,7 +1974,7 @@ impl Relay {
 
 	fn get_info(
 		pv: ProtocolVersion,
-		resource_subscribe: bool,
+		notifications: UpstreamNotifications,
 		upstream_instructions: Vec<(String, String)>,
 		extensions: Option<ExtensionCapabilities>,
 		server_overrides: Option<McpServerOverrides>,
@@ -1735,14 +1982,21 @@ impl Relay {
 		let capabilities = {
 			// Prompts are supported with multiplexing using proxy-prefixed names.
 			// Resources are supported with multiplexing using service+<uri> prefixing.
+			// Change notifications come only from upstreams, so advertise those at least one offers.
 			let mut builder = ServerCapabilities::builder()
 				.enable_tools()
-				.enable_tool_list_changed()
 				.enable_prompts()
-				.enable_prompts_list_changed()
-				.enable_resources()
-				.enable_resources_list_changed();
-			if resource_subscribe {
+				.enable_resources();
+			if notifications.tools_list_changed {
+				builder = builder.enable_tool_list_changed();
+			}
+			if notifications.prompts_list_changed {
+				builder = builder.enable_prompts_list_changed();
+			}
+			if notifications.resources_list_changed {
+				builder = builder.enable_resources_list_changed();
+			}
+			if notifications.resources_subscribe {
 				builder = builder.enable_resources_subscribe();
 			}
 			let mut capabilities = builder.build();
@@ -1784,14 +2038,14 @@ impl Relay {
 	}
 
 	fn get_discovery(
-		resource_subscribe: bool,
+		notifications: UpstreamNotifications,
 		upstream_instructions: Vec<(String, String)>,
 		extensions: Option<ExtensionCapabilities>,
 		server_overrides: Option<McpServerOverrides>,
 	) -> DiscoverResult {
 		let info = Self::get_info(
 			ProtocolVersion::default(),
-			resource_subscribe,
+			notifications,
 			upstream_instructions,
 			extensions,
 			server_overrides,
@@ -1867,6 +2121,27 @@ pub(crate) fn ctx_downstream_modern(ctx: &IncomingRequestContext) -> bool {
 		.is_some_and(RequestProtocol::is_modern)
 }
 
+/// Change notifications offered by at least one upstream.
+#[derive(Default)]
+struct UpstreamNotifications {
+	tools_list_changed: bool,
+	prompts_list_changed: bool,
+	resources_list_changed: bool,
+	resources_subscribe: bool,
+}
+
+impl UpstreamNotifications {
+	fn add(&mut self, caps: &ServerCapabilities) {
+		let tools = caps.tools.as_ref();
+		let prompts = caps.prompts.as_ref();
+		let resources = caps.resources.as_ref();
+		self.tools_list_changed |= tools.and_then(|c| c.list_changed) == Some(true);
+		self.prompts_list_changed |= prompts.and_then(|c| c.list_changed) == Some(true);
+		self.resources_list_changed |= resources.and_then(|c| c.list_changed) == Some(true);
+		self.resources_subscribe |= resources.and_then(|c| c.subscribe) == Some(true);
+	}
+}
+
 fn listen_filter_for_target(
 	client_filter: &SubscriptionFilter,
 	resource_subs: &[ResourceSubscription],
@@ -1928,6 +2203,7 @@ fn into_sse_stream(
 						Some(rpc)
 					},
 					Err(e) => {
+						warn!(error = %e, "upstream MCP stream failed");
 						*errored = true;
 						if *terminal_seen {
 							None
@@ -1937,7 +2213,10 @@ fn into_sse_stream(
 								Some(request_id.clone()),
 							);
 							*terminal_seen = capture_terminal_mcp_payload(mcp_log.as_ref(), &request_id, &msg);
-							Some(msg)
+							Some(ServerJsonRpcMessage::error(
+								ErrorData::internal_error("upstream stream failed", None),
+								Some(request_id.clone()),
+							))
 						}
 					},
 				};
@@ -2018,6 +2297,14 @@ fn normalize_outbound_for_protocol(
 			normalize_result_type(&mut r.result_type, downstream_modern);
 			normalize_cache_fields(&mut r.ttl_ms, &mut r.cache_scope, downstream_modern);
 		},
+		ServerResult::ListSkillsResult(r) => {
+			normalize_result_type(&mut r.result_type, downstream_modern);
+			normalize_cache_fields(&mut r.ttl_ms, &mut r.cache_scope, downstream_modern);
+		},
+		ServerResult::GetSkillResult(r) => {
+			normalize_result_type(&mut r.result_type, downstream_modern);
+			normalize_cache_fields(&mut r.ttl_ms, &mut r.cache_scope, downstream_modern);
+		},
 		ServerResult::CompleteResult(r) => normalize_result_type(&mut r.result_type, downstream_modern),
 		ServerResult::GetPromptResult(r) => {
 			normalize_result_type(&mut r.result_type, downstream_modern)
@@ -2078,6 +2365,14 @@ fn with_gateway_cache_policy(mut msg: ServerJsonRpcMessage) -> ServerJsonRpcMess
 			r.cache_scope = Some(CacheScope::Private);
 		},
 		ServerResult::ListPromptsResult(r) => {
+			r.ttl_ms = Some(0);
+			r.cache_scope = Some(CacheScope::Private);
+		},
+		ServerResult::ListSkillsResult(r) => {
+			r.ttl_ms = Some(0);
+			r.cache_scope = Some(CacheScope::Private);
+		},
+		ServerResult::GetSkillResult(r) => {
 			r.ttl_ms = Some(0);
 			r.cache_scope = Some(CacheScope::Private);
 		},
@@ -2454,7 +2749,9 @@ mod tests {
 		assert_eq!(messages.len(), 1, "the transport error must end the stream");
 		assert!(matches!(
 			messages[0].message.as_ref(),
-			ServerJsonRpcMessage::Error(error) if error.id == Some(RequestId::Number(7))
+			ServerJsonRpcMessage::Error(error)
+				if error.id == Some(RequestId::Number(7))
+					&& error.error.message == "upstream stream failed"
 		));
 
 		let info = log.take().unwrap();

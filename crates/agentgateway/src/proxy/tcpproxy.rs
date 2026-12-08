@@ -58,7 +58,11 @@ impl TCPProxy {
 		});
 		let ret = self.proxy_internal(connection, log.as_mut().unwrap()).await;
 		if let Err(e) = ret {
-			log.with(|l| l.error = Some(e.to_string()));
+			log.with(|l| {
+				// Once the backend connection is established, a later failure may come from either side.
+				l.backend_connect_failed = !matches!(e, ProxyError::UpstreamTCPProxy(_));
+				l.error = Some(e.to_string());
+			});
 		}
 	}
 
@@ -250,7 +254,9 @@ impl TCPProxy {
 					transport,
 					tcp: backend_call.backend_policies.tcp.clone(),
 					max_connection_duration: None,
+					backend: Some(selected_backend.backend.backend.name()),
 				},
+				dynamic_backend: matches!(selected_backend.backend.backend, Backend::Dynamic(_, _)),
 			})
 			.await?;
 		Ok(())
@@ -629,6 +635,7 @@ mod tests {
 			},
 			hostname: Default::default(),
 			protocol: ListenerProtocol::HBONE,
+			..Default::default()
 		})
 	}
 
@@ -872,6 +879,7 @@ mod tests {
 			},
 			hostname: Default::default(),
 			protocol: ListenerProtocol::TLS(None), // Not HBONE
+			..Default::default()
 		});
 
 		let route = super::select_best_route(None, listener, &stores, &network, dst, None);
@@ -1036,6 +1044,7 @@ mod tests {
 			&client::Config {
 				resolver_cfg: ResolverConfig::default(),
 				resolver_opts: ResolverOpts::default(),
+				max_ttl: None,
 			},
 			None,
 			BackendConfig::default(),
@@ -1051,6 +1060,7 @@ mod tests {
 			)),
 			model_catalog: ModelCatalog::empty(),
 			admin: None,
+			stats: None,
 			upstream: client,
 			ca: None,
 			spiffe: None,

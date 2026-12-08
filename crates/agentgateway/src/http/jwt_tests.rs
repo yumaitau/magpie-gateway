@@ -323,26 +323,46 @@ pub fn test_rsa_1024_signature_rejected() {
 }
 
 #[test]
-pub fn test_okp_non_ed25519_curve_rejected() {
-	let jwks = json!({
-		"keys": [
-			{
-				"use": "sig",
-				"kty": "OKP",
-				"kid": "okp-p256-kid",
-				"crv": "P-256",
-				"x": "2-Jj2UvNCvQiUPNYRgSi0cJSPiJI6Rs6D0UTeEpQVj8"
-			}
-		]
+pub fn test_unusable_jwks_skipped() {
+	let unusable = json!([
+		{
+			"use": "sig",
+			"kty": "OKP",
+			"kid": "okp-p256-kid",
+			"crv": "P-256",
+			"x": "2-Jj2UvNCvQiUPNYRgSi0cJSPiJI6Rs6D0UTeEpQVj8"
+		},
+		{
+			"kty": "AKP",
+			"kid": "pq-kid",
+			"alg": "ML-DSA-65",
+			"pub": "AAAA"
+		}
+	]);
+	let rsa = json!({
+		"use": "sig",
+		"kty": "RSA",
+		"kid": "rsa1024",
+		"alg": "RS256",
+		"e": "AQAB",
+		"n": "wehkfEkAGfXNrM6yzcCdToPi6ocUKxSOidNJtZrqy6heBI_Euf3XtN_6r0zvJMHW-YN8wxS68c8jTF1r3BwZf258uOpzI2YFElSUPrYiImi1lErxh42hrw_bkzyqByyRgvNwZHz5qtGlk4lq-sqEWFJ80xZsk0yLsbNYUrBpNk8"
 	});
-	let jwks = serde_json::from_value(jwks).unwrap();
-	let result = Provider::from_jwks(
-		jwks,
-		"https://example.com".to_string(),
-		Some(vec!["test-aud".to_string()]),
-		JWTValidationOptions::default(),
-	);
-	assert!(matches!(result, Err(JwkError::UnsupportedCurve { .. })));
+	let build = |keys: Vec<serde_json::Value>| {
+		Provider::from_jwks(
+			serde_json::from_value(json!({ "keys": keys })).unwrap(),
+			"https://example.com".to_string(),
+			None,
+			JWTValidationOptions::default(),
+		)
+	};
+	let mut mixed = unusable.as_array().unwrap().clone();
+	mixed.push(rsa);
+	let p = build(mixed).unwrap();
+	assert_eq!(p.keys.keys().collect_vec(), vec!["rsa1024"]);
+	assert!(matches!(
+		build(unusable.as_array().unwrap().clone()),
+		Err(JwkError::NoUsableKeys)
+	));
 }
 
 fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
@@ -396,7 +416,7 @@ fn build_signed_token(kid: &str, iss: &str, aud: &str, exp: u64) -> String {
 	build_signed_token_with_payload(kid, json!({ "iss": iss, "aud": aud, "exp": exp }))
 }
 
-fn build_signed_token_with_payload(kid: &str, payload: serde_json::Value) -> String {
+pub(crate) fn build_signed_token_with_payload(kid: &str, payload: serde_json::Value) -> String {
 	// Test key matching the P-256 public coordinates in the JWKS fixtures.
 	const TEST_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltxBTVDLg7C6vE1T
@@ -564,6 +584,63 @@ pub async fn test_apply_strict_missing_token() {
 
 	let res = jwt.apply(Some(&mut req_log), &mut req).await;
 	assert!(matches!(res, Err(super::TokenError::Missing)));
+}
+
+// RFC 6750 §3: a request with no credentials is challenged, but without an error code.
+#[tokio::test]
+pub async fn test_missing_token_response_has_bare_bearer_challenge() {
+	let jwt = super::Jwt {
+		mode: super::Mode::Strict,
+		providers: vec![],
+		location: bearer_location(),
+		preserve_token: false,
+	};
+
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	let mut req_log = make_min_req_log();
+
+	let err = jwt
+		.apply(Some(&mut req_log), &mut req)
+		.await
+		.expect_err("strict mode should reject a request without a token");
+	let resp = crate::proxy::ProxyError::JwtAuthenticationFailure(err).into_response_with_grpc(false);
+
+	assert_eq!(resp.status(), ::http::StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		resp
+			.headers()
+			.get(::http::header::WWW_AUTHENTICATE)
+			.unwrap(),
+		"Bearer"
+	);
+}
+
+// RFC 6750 §3.1: a rejected token is reported as `invalid_token` so clients know to refresh.
+#[test]
+pub fn test_expired_token_response_reports_invalid_token() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	let (jwt, kid, issuer, allowed_aud) = setup_test_jwt();
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let expired = build_signed_token(kid, issuer, allowed_aud, now - 100_000);
+
+	let err = jwt
+		.validate_claims(&expired)
+		.expect_err("an expired token should be rejected");
+	assert!(matches!(err, TokenError::Invalid(_)));
+	let resp = crate::proxy::ProxyError::JwtAuthenticationFailure(err).into_response_with_grpc(false);
+
+	assert_eq!(resp.status(), ::http::StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		resp
+			.headers()
+			.get(::http::header::WWW_AUTHENTICATE)
+			.unwrap(),
+		r#"Bearer error="invalid_token", error_description="The bearer token has expired""#
+	);
 }
 
 // Permissive mode: allow requests without a token and do not attach claims
@@ -761,7 +838,7 @@ fn make_min_req_log() -> crate::telemetry::log::RequestLog {
 	let log_cfg = log::Config {
 		filter: None,
 		fields: LoggingFields::default(),
-		database_fields: Default::default(),
+		standard_attributes: Default::default(),
 		session: Default::default(),
 		level: "info".to_string(),
 		format: crate::LoggingFormat::Text,

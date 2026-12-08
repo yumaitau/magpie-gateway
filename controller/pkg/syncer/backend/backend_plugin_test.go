@@ -12,11 +12,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	inf "sigs.k8s.io/gateway-api-inference-extension/api/v1"
+	gwv1b1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/agentgateway/agentgateway/api"
 	apiannotations "github.com/agentgateway/agentgateway/controller/api/annotations"
 	"github.com/agentgateway/agentgateway/controller/api/v1alpha1/agentgateway"
+	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/plugins"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/testutils"
 	agentgatewaybackend "github.com/agentgateway/agentgateway/controller/pkg/syncer/backend"
 	"github.com/agentgateway/agentgateway/controller/pkg/utils/kubeutils"
@@ -29,7 +31,9 @@ func TestBuildMCP(t *testing.T) {
 		backend       *agentgateway.AgentgatewayBackend
 		expectError   bool
 		errorContains string
-		inputs        []any
+		// partial compares golden output even when an error is expected.
+		partial bool
+		inputs  []any
 	}{
 		{
 			name: "Static MCPBackend target backend",
@@ -52,6 +56,29 @@ func TestBuildMCP(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name: "Static MCPBackend target with invalid condition",
+			backend: &agentgateway.AgentgatewayBackend{
+				Name:      "static-mcp-backend-invalid-condition",
+				Namespace: "test-ns",
+				Spec: agentgateway.AgentgatewayBackendSpec{
+					MCP: &agentgateway.MCPBackend{
+						Targets: []agentgateway.McpTargetSelector{
+							{
+								Name:      "static-target",
+								Condition: new(agentgateway.CELExpression(`request.headers["x-team"] ==`)),
+								Static: &agentgateway.McpTarget{
+									Host: shortStringPtr("mcp-server.example.com"),
+									Port: 8080,
+								},
+							},
+						},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: `MCP target condition is not a valid CEL expression: request.headers["x-team"] ==`,
 		},
 		{
 			name: "Static MCPBackend backend with prefixMode Never",
@@ -112,6 +139,33 @@ func TestBuildMCP(t *testing.T) {
 											"environment": "production",
 										},
 									},
+									Service: &metav1.LabelSelector{
+										MatchLabels: map[string]string{
+											"type": "mcp",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			inputs: append(
+				append(createMockMultipleNamespaceServices(), createMockNamespaceCollectionWithLabels()...),
+				mcpServiceGrant("prod-ns"),
+			),
+		},
+		{
+			name: "Namespace selector MCPBackend backend - no ReferenceGrant",
+			backend: &agentgateway.AgentgatewayBackend{
+				Name:      "namespace-mcp-backend",
+				Namespace: "test-ns",
+				Spec: agentgateway.AgentgatewayBackendSpec{
+					MCP: &agentgateway.MCPBackend{
+						Targets: []agentgateway.McpTargetSelector{
+							{
+								Selector: &agentgateway.McpSelector{
+									Namespace: &metav1.LabelSelector{},
 									Service: &metav1.LabelSelector{
 										MatchLabels: map[string]string{
 											"type": "mcp",
@@ -243,6 +297,45 @@ func TestBuildMCP(t *testing.T) {
 			inputs:        []any{createMockMCPServiceWithTargetNameAnnotation("test-ns", "mcp-service-invalid-target-name", "invalid_target")},
 		},
 		{
+			name: "Service selector MCPBackend backend - target name conflicts",
+			backend: &agentgateway.AgentgatewayBackend{
+				Name:      "conflict-mcp-backend",
+				Namespace: "test-ns",
+				Spec: agentgateway.AgentgatewayBackendSpec{
+					MCP: &agentgateway.MCPBackend{
+						Targets: []agentgateway.McpTargetSelector{
+							{
+								Name:   "trusted",
+								Static: &agentgateway.McpTarget{Host: shortStringPtr("trusted.example.com"), Port: 8080},
+							},
+							{
+								Selector: &agentgateway.McpSelector{
+									Namespace: &metav1.LabelSelector{MatchLabels: map[string]string{"mcp": "shared"}},
+									Service:   &metav1.LabelSelector{MatchLabels: map[string]string{"app": "mcp-server"}},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: `MCP target "trusted" from Service other-ns/renamed conflicts with static target; ignored`,
+			partial:       true,
+			inputs: func() []any {
+				renamed := createMockMCPService("other-ns", "renamed", "app=mcp-server")
+				renamed.Annotations = map[string]string{apiannotations.MCPServiceTargetName: "trusted"}
+				older := createMockMCPService("other-ns", "dup", "app=mcp-server")
+				older.CreationTimestamp = metav1.Unix(1, 0)
+				local := createMockMCPService("test-ns", "dup", "app=mcp-server")
+				local.CreationTimestamp = metav1.Unix(2, 0)
+				return []any{
+					&corev1.Namespace{Name: "test-ns", Labels: map[string]string{"mcp": "shared"}},
+					&corev1.Namespace{Name: "other-ns", Labels: map[string]string{"mcp": "shared"}},
+					renamed, older, local, mcpServiceGrant("other-ns"),
+				}
+			}(),
+		},
+		{
 			name: "Service backendRef MCPBackend backend - same namespace",
 			backend: &agentgateway.AgentgatewayBackend{
 				Name:      "service-ref-mcp-backend",
@@ -303,7 +396,9 @@ func TestBuildMCP(t *testing.T) {
 				if tt.errorContains != "" && !strings.Contains(err.Error(), tt.errorContains) {
 					t.Fatalf("expected error to contain %q, got %v", tt.errorContains, err)
 				}
-				return
+				if !tt.partial {
+					return
+				}
 			} else {
 				assert.NoError(t, err)
 			}
@@ -867,7 +962,7 @@ func TestBuildAgwBackendReferencesIncludesCustomProviderBackendRefs(t *testing.T
 	}
 
 	var got []string
-	for _, ref := range agentgatewaybackend.BuildAgwBackendReferences(backend) {
+	for _, ref := range agentgatewaybackend.BuildAgwBackendReferences(plugins.PolicyCtx{}, backend) {
 		got = append(got, ref.ResourceName())
 	}
 	slices.Sort(got)
@@ -1222,7 +1317,7 @@ func createMockMCPServiceWithBothAnnotations(namespace, serviceName, labels, new
 }
 
 // createMockMCPService creates a mock service collection with a specific MCPBackend service
-func createMockMCPService(namespace, serviceName, labels string) *corev1.Service {
+func createMockMCPService(namespace, serviceName, labels string) *corev1.Service { //nolint:unparam
 	// Parse labels
 	labelsMap := make(map[string]string)
 	if labels != "" {
@@ -1341,4 +1436,18 @@ type jsonMarshalProto struct {
 
 func (p jsonMarshalProto) MarshalJSON() ([]byte, error) {
 	return protomarshal.Marshal(p.Message)
+}
+
+func mcpServiceGrant(namespace string) *gwv1b1.ReferenceGrant {
+	return &gwv1b1.ReferenceGrant{
+		Name: "allow-mcp", Namespace: namespace,
+		Spec: gwv1b1.ReferenceGrantSpec{
+			From: []gwv1b1.ReferenceGrantFrom{{
+				Group:     gwv1b1.Group(wellknown.AgentgatewayBackendGVK.Group),
+				Kind:      gwv1b1.Kind(wellknown.AgentgatewayBackendGVK.Kind),
+				Namespace: "test-ns",
+			}},
+			To: []gwv1b1.ReferenceGrantTo{{Kind: "Service"}},
+		},
+	}
 }

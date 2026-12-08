@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"strings"
 
+	"google.golang.org/protobuf/types/known/durationpb"
 	"istio.io/istio/pilot/pkg/model/kstatus"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/kube/controllers"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/ptr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,9 +37,15 @@ var logger = logging.New("agentgateway/backend")
 func NewBackendPlugin(agw *plugins.AgwCollections, resolver remotehttp.Resolver, jwksLookup jwks.Lookup, credentialResolver kubeutils.CredentialResolver) plugins.AgwPlugin {
 	backends := map[schema.GroupKind]plugins.BackendPlugin{
 		wellknown.AgentgatewayBackendGVK.GroupKind(): {
-			BuildReferences: func() krt.Collection[*plugins.PolicyAttachment] {
+			BuildReferences: func(input plugins.PolicyPluginInput) krt.Collection[*plugins.PolicyAttachment] {
 				return krt.NewManyCollection(agw.Backends, func(ctx krt.HandlerContext, backend *agentgateway.AgentgatewayBackend) []*plugins.PolicyAttachment {
-					return BuildAgwBackendReferences(backend)
+					pc := plugins.PolicyCtx{
+						Krt:         ctx,
+						Collections: agw,
+						Grants:      input.Grants,
+						SourceGVK:   wellknown.AgentgatewayBackendGVK,
+					}
+					return BuildAgwBackendReferences(pc, backend)
 				}, agw.KrtOpts.ToOptions("references/AgentgatewayBackendPolicyAttachments")...)
 			},
 			Build: func(input plugins.PolicyPluginInput) (krt.StatusCollection[controllers.Object, any], krt.Collection[agwir.AgwResource]) {
@@ -78,6 +86,7 @@ func NewBackendPlugin(agw *plugins.AgwCollections, resolver remotehttp.Resolver,
 }
 
 func BuildAgwBackendReferences(
+	pc plugins.PolicyCtx,
 	backend *agentgateway.AgentgatewayBackend,
 ) []*plugins.PolicyAttachment {
 	var attachments []*plugins.PolicyAttachment
@@ -86,6 +95,10 @@ func BuildAgwBackendReferences(
 		Kind: wellknown.AgentgatewayBackendGVK.Kind,
 	}
 	app := func(ref gwv1.BackendObjectReference) {
+		gk := schema.GroupKind{Group: string(ptr.OrDefault(ref.Group, "")), Kind: string(ptr.OrDefault(ref.Kind, wellknown.ServiceKind))}
+		if plugins.CheckBackendRefGrant(pc, ref, backend.Namespace, gk) != nil {
+			return
+		}
 		attachments = append(attachments, &plugins.PolicyAttachment{
 			Target: self,
 			Backend: utils.TypedNamespacedName{
@@ -279,13 +292,25 @@ func TranslateAgwBackend(
 	}, results
 }
 
-func applyMCPTargetCondition(targets []*api.MCPTarget, condition *agentgateway.CELExpression) {
-	if condition == nil {
-		return
-	}
+func applyMCPTargetSettings(targets []*api.MCPTarget, target agentgateway.McpTargetSelector) error {
 	for _, t := range targets {
-		t.Condition = new(string(*condition))
+		if target.Condition != nil {
+			t.Condition = new(string(*target.Condition))
+		}
+		if lc := target.ListCache; lc != nil {
+			t.ListCache = &api.MCPListCache{
+				Ttl: durationpb.New(lc.TTL.Duration),
+				Key: string(lc.Key),
+			}
+		}
 	}
+	if target.Condition != nil && !plugins.IsValidCELExpression(*target.Condition) {
+		return fmt.Errorf("MCP target condition is not a valid CEL expression: %s", *target.Condition)
+	}
+	if lc := target.ListCache; lc != nil && !plugins.IsValidCELExpression(lc.Key) {
+		return fmt.Errorf("MCP target listCache key is not a valid CEL expression: %s", lc.Key)
+	}
+	return nil
 }
 
 func TranslateMCPBackends(ctx plugins.PolicyCtx, be *agentgateway.AgentgatewayBackend, inlinePolicies []*api.BackendPolicySpec) ([]*api.Backend, error) {
@@ -293,6 +318,7 @@ func TranslateMCPBackends(ctx plugins.PolicyCtx, be *agentgateway.AgentgatewayBa
 	var mcpTargets []*api.MCPTarget
 	var backends []*api.Backend
 	var errs []error
+	serviceTargets := map[*api.MCPTarget]*corev1.Service{}
 	for _, target := range mcp.Targets {
 		start := len(mcpTargets)
 		if s := target.Static; s != nil {
@@ -323,7 +349,9 @@ func TranslateMCPBackends(ctx plugins.PolicyCtx, be *agentgateway.AgentgatewayBa
 				}
 
 				mcpTargets = append(mcpTargets, mcpTarget)
-				applyMCPTargetCondition(mcpTargets[start:], target.Condition)
+				if err := applyMCPTargetSettings(mcpTargets[start:], target); err != nil {
+					errs = append(errs, err)
+				}
 				continue
 			}
 
@@ -375,10 +403,17 @@ func TranslateMCPBackends(ctx plugins.PolicyCtx, be *agentgateway.AgentgatewayBa
 			if err != nil {
 				return nil, err
 			}
-			mcpTargets = append(mcpTargets, targets...)
+			for _, t := range targets {
+				serviceTargets[t.target] = t.service
+				mcpTargets = append(mcpTargets, t.target)
+			}
 		}
-		applyMCPTargetCondition(mcpTargets[start:], target.Condition)
+		if err := applyMCPTargetSettings(mcpTargets[start:], target); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	mcpTargets, dedupeErrs := dedupeMCPTargets(be.Namespace, mcpTargets, serviceTargets)
+	errs = append(errs, dedupeErrs...)
 	// defaults to stateful session routing
 	sessionRouting := api.MCPBackend_STATEFUL
 	if mcp.SessionRouting == agentgateway.Stateless {
@@ -521,6 +556,10 @@ func translateLLMProvider(ctx plugins.PolicyCtx, namespace string, llm *agentgat
 				Model:      llm.OpenAI.Model,
 				Moderation: moderation,
 			},
+		}
+	} else if llm.Copilot != nil {
+		provider.Provider = &api.AIBackend_Provider_Copilot{
+			Copilot: &api.AIBackend_Copilot{Model: llm.Copilot.Model},
 		}
 	} else if llm.AzureOpenAI != nil {
 		resourceName, resourceType := parseAzureEndpoint(llm.AzureOpenAI.Endpoint)

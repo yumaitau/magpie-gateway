@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"istio.io/istio/pkg/ptr"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/agentgateway/agentgateway/api"
 	"github.com/agentgateway/agentgateway/controller/api/v1alpha1/agentgateway"
@@ -93,6 +93,11 @@ func translateFrontendTracing(ctx PolicyCtx, policy *agentgateway.AgentgatewayPo
 	provider, inlinePolicies, parsedURL, err := buildPolicyBackendEndpoint(ctx, tracing.PolicyBackendEndpoint, policy.Namespace)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to translate tracing backend: %v", err))
+	}
+	if retry, err := translateBackendRetry(tracing.Retry); err != nil {
+		errs = append(errs, fmt.Errorf("failed to translate tracing retry: %v", err))
+	} else if retry != nil {
+		inlinePolicies = append(inlinePolicies, retry)
 	}
 
 	var addAttributes []*api.FrontendPolicySpec_TracingAttribute
@@ -192,6 +197,7 @@ func translateFrontendTracing(ctx PolicyCtx, policy *agentgateway.AgentgatewayPo
 					ClientSampling:   clientSampling,
 					ParentNotSampled: parentNotSampled,
 					Filter:           filter,
+					Export:           translateOtlpExport(tracing.Export),
 				}},
 			},
 		},
@@ -240,6 +246,11 @@ func translateFrontendAccessLog(ctx PolicyCtx, policy *agentgateway.Agentgateway
 		provider, inlinePolicies, parsedURL, err := buildPolicyBackendEndpoint(ctx, otlp.PolicyBackendEndpoint, policy.Namespace)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to translate access log OTLP backend: %v", err))
+		}
+		if retry, err := translateBackendRetry(otlp.Retry); err != nil {
+			errs = append(errs, fmt.Errorf("failed to translate access log OTLP retry: %v", err))
+		} else if retry != nil {
+			inlinePolicies = append(inlinePolicies, retry)
 		}
 
 		var protocol api.FrontendPolicySpec_Logging_OtlpAccessLog_Protocol
@@ -295,6 +306,7 @@ func translateFrontendAccessLog(ctx PolicyCtx, policy *agentgateway.Agentgateway
 			Path:            path,
 			Filter:          filter,
 			Fields:          fields,
+			Export:          translateOtlpExport(otlp.Export),
 		}
 	}
 
@@ -463,6 +475,44 @@ func translateFrontendNetworkAuthorization(policy *agentgateway.AgentgatewayPoli
 	return pol
 }
 
+func translateOtlpExport(e *agentgateway.OtlpExport) *api.FrontendPolicySpec_OtlpExport {
+	if e == nil {
+		return nil
+	}
+	out := &api.FrontendPolicySpec_OtlpExport{}
+	if e.Concurrency != nil {
+		out.Concurrency = castUint32(e.Concurrency)
+	}
+	if b := e.Batch; b != nil {
+		out.Batch = &api.FrontendPolicySpec_OtlpExport_Batch{
+			MaxBytes: quantityUint64(b.MaxBytes),
+		}
+		if b.MaxRecords != nil {
+			out.Batch.MaxRecords = castUint32(b.MaxRecords)
+		}
+		if b.Interval != nil {
+			out.Batch.Interval = durationpb.New(b.Interval.Duration)
+		}
+	}
+	if q := e.Queue; q != nil {
+		out.Queue = &api.FrontendPolicySpec_OtlpExport_Queue{
+			MaxBytes: quantityUint64(q.MaxBytes),
+		}
+		if q.MaxRecords != nil {
+			out.Queue.MaxRecords = castUint32(q.MaxRecords)
+		}
+	}
+	return out
+}
+
+func quantityUint64(ka *agentgateway.ByteSize) *uint64 {
+	v := ka.ClampedValue()
+	if v == nil {
+		return nil
+	}
+	return new(uint64(*v))
+}
+
 func castUint32[T ~int32](ka *T) *uint32 {
 	return new((uint32)(*ka))
 }
@@ -484,9 +534,9 @@ func translateFrontendTLS(policy *agentgateway.AgentgatewayPolicy, name string) 
 	if tls.MaxTLSVersion != nil {
 		switch *tls.MaxTLSVersion {
 		case agentgateway.TLSVersion1_2:
-			spec.MaxVersion = ptr.Of(api.TLSConfig_TLS_V1_2)
+			spec.MaxVersion = new(api.TLSConfig_TLS_V1_2)
 		case agentgateway.TLSVersion1_3:
-			spec.MaxVersion = ptr.Of(api.TLSConfig_TLS_V1_3)
+			spec.MaxVersion = new(api.TLSConfig_TLS_V1_3)
 		default:
 			logger.Warn("unknown tls version for max", "version", tls.MaxTLSVersion)
 			spec.MaxVersion = nil
@@ -496,9 +546,9 @@ func translateFrontendTLS(policy *agentgateway.AgentgatewayPolicy, name string) 
 	if tls.MinTLSVersion != nil {
 		switch *tls.MinTLSVersion {
 		case agentgateway.TLSVersion1_2:
-			spec.MinVersion = ptr.Of(api.TLSConfig_TLS_V1_2)
+			spec.MinVersion = new(api.TLSConfig_TLS_V1_2)
 		case agentgateway.TLSVersion1_3:
-			spec.MinVersion = ptr.Of(api.TLSConfig_TLS_V1_3)
+			spec.MinVersion = new(api.TLSConfig_TLS_V1_3)
 		default:
 			logger.Warn("unknown tls version for min", "version", tls.MinTLSVersion)
 			spec.MinVersion = nil
@@ -567,6 +617,8 @@ func convertTLSKeyExchangeGroups(groups []agentgateway.KeyExchangeGroup) []api.T
 			out = append(out, api.TLSConfig_P384)
 		case agentgateway.KeyExchangeGroupX25519MLKEM768:
 			out = append(out, api.TLSConfig_X25519_MLKEM768)
+		case agentgateway.KeyExchangeGroupMLKEM1024:
+			out = append(out, api.TLSConfig_MLKEM1024)
 		default:
 			logger.Warn("unknown tls key exchange group", "key_exchange_group", group)
 			continue
@@ -610,6 +662,22 @@ func translateFrontendHTTP(policy *agentgateway.AgentgatewayPolicy, name string)
 	spec.MaxConnectionDuration = durationToProto(http.MaxConnectionDuration)
 	if v := http.MaxConcurrentRequests; v != nil {
 		spec.MaxConcurrentRequests = castUint32(v) //nolint:gosec // G115: kubebuilder validation ensures safe for uint32
+	}
+	for _, normalize := range http.Normalize {
+		switch normalize {
+		case agentgateway.FrontendHTTPNormalizeMergeSlash:
+			spec.Normalize = append(spec.Normalize, api.FrontendPolicySpec_HTTP_MERGE_SLASH)
+		case agentgateway.FrontendHTTPNormalizeDotSegment:
+			spec.Normalize = append(spec.Normalize, api.FrontendPolicySpec_HTTP_DOT_SEGMENT)
+		case agentgateway.FrontendHTTPNormalizeDecodeUnreserved:
+			spec.Normalize = append(spec.Normalize, api.FrontendPolicySpec_HTTP_DECODE_UNRESERVED)
+		case agentgateway.FrontendHTTPNormalizeRejectEscapedSlash:
+			spec.Normalize = append(spec.Normalize, api.FrontendPolicySpec_HTTP_REJECT_ESCAPED_SLASH)
+		case agentgateway.FrontendHTTPNormalizeUnescapeSlash:
+			spec.Normalize = append(spec.Normalize, api.FrontendPolicySpec_HTTP_UNESCAPE_SLASH)
+		default:
+			logger.Warn("unknown http normalization rule", "normalize", normalize)
+		}
 	}
 
 	httpPolicy := &api.Policy{

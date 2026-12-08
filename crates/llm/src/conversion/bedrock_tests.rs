@@ -112,12 +112,10 @@ fn test_extract_beta_headers_variants() {
 		.map(|v| v.as_str().unwrap().to_string())
 		.collect::<Vec<_>>();
 	beta_features.sort();
+	// Converse rejects tool search, so it is dropped even though Bedrock otherwise accepts it.
 	assert_eq!(
 		beta_features,
-		vec![
-			"interleaved-thinking-2025-05-14".to_string(),
-			"tool-search-tool-2025-10-19".to_string(),
-		]
+		vec!["interleaved-thinking-2025-05-14".to_string()]
 	);
 
 	let mut headers = HeaderMap::new();
@@ -126,6 +124,63 @@ fn test_extract_beta_headers_variants() {
 		"prompt-caching-2024-07-31".parse().unwrap(),
 	);
 	assert!(helpers::extract_beta_headers(&headers).unwrap().is_none());
+}
+
+// The betas Claude Code sends to a first-party gateway. Bedrock rejects the last three: the gateway
+// maps advanced-tool-use to Bedrock's betas and drops the other two.
+const CLAUDE_CODE_BETAS: &str = "claude-code-20250219,context-1m-2025-08-07,\
+	interleaved-thinking-2025-05-14,advanced-tool-use-2025-11-20,extended-cache-ttl-2025-04-11,\
+	prompt-caching-scope-2026-01-05";
+
+fn native_beta_header(value: &str) -> Option<String> {
+	let mut headers = HeaderMap::new();
+	headers.insert("anthropic-beta", value.parse().unwrap());
+	helpers::filter_native_beta_header(&mut headers).unwrap();
+	assert!(headers.get_all("anthropic-beta").iter().count() <= 1);
+	headers
+		.get("anthropic-beta")
+		.map(|v| v.to_str().unwrap().to_string())
+}
+
+#[test]
+fn test_native_beta_header_allowlist() {
+	assert_eq!(
+		native_beta_header(CLAUDE_CODE_BETAS).as_deref(),
+		Some(
+			"claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,\
+			 tool-search-tool-2025-10-19,tool-examples-2025-10-29"
+		)
+	);
+	// The mapped betas collapse into the Bedrock ones the client also sent.
+	assert_eq!(
+		native_beta_header("tool-search-tool-2025-10-19,advanced-tool-use-2025-11-20").as_deref(),
+		Some("tool-search-tool-2025-10-19,tool-examples-2025-10-29")
+	);
+	assert_eq!(
+		native_beta_header("oauth-2025-04-20,prompt-caching-scope-2026-01-05"),
+		None
+	);
+}
+
+#[test]
+fn test_converse_drops_betas_it_rejects() {
+	let mut headers = HeaderMap::new();
+	headers.insert(
+		"anthropic-beta",
+		format!("{CLAUDE_CODE_BETAS},compact-2026-09-04,thinking-display-updates-2026-08-18")
+			.parse()
+			.unwrap(),
+	);
+	assert_eq!(
+		helpers::extract_beta_headers(&headers).unwrap().unwrap(),
+		vec![
+			json!("claude-code-20250219"),
+			json!("context-1m-2025-08-07"),
+			json!("interleaved-thinking-2025-05-14"),
+			json!("tool-examples-2025-10-29"),
+			json!("thinking-display-updates-2026-08-18"),
+		]
+	);
 }
 
 #[test]
@@ -171,6 +226,7 @@ fn test_metadata_from_header() {
 		tool_choice: None,
 		thinking: None,
 		output_config: None,
+		cache_control: None,
 	};
 
 	let (out, _) =
@@ -223,6 +279,7 @@ fn test_output_config_effort_without_thinking_is_passed_through() {
 			effort: Some(messages::typed::ThinkingEffort::High),
 			format: None,
 		}),
+		cache_control: None,
 	};
 
 	let (out, _) = super::from_messages::translate_internal(req, &provider, None, None).unwrap();
@@ -272,11 +329,12 @@ fn test_explicit_empty_output_config_is_preserved() {
 		top_p: Some(0.8),
 		tools: None,
 		tool_choice: None,
-		thinking: Some(messages::typed::ThinkingInput::Adaptive {}),
+		thinking: Some(messages::typed::ThinkingInput::Adaptive { display: None }),
 		output_config: Some(messages::typed::OutputConfig {
 			effort: None,
 			format: None,
 		}),
+		cache_control: None,
 	};
 
 	let (out, _) = super::from_messages::translate_internal(req, &provider, None, None).unwrap();
@@ -306,8 +364,82 @@ fn test_thinking_and_output_config_are_both_passed_through() {
 		endpoint_preference: Default::default(),
 	};
 
+	let catalog = crate::model_catalog::TestCatalog::new([(
+		"anthropic.claude-3-sonnet",
+		&[crate::model_catalog::tags::ADAPTIVE_THINKING][..],
+	)]);
+	for adaptive in [false, true] {
+		let req = messages::typed::Request {
+			model: "anthropic.claude-3-sonnet".to_string(),
+			messages: vec![messages::typed::Message {
+				role: messages::typed::Role::User,
+				content: vec![messages::typed::ContentBlock::Text(
+					messages::typed::ContentTextBlock {
+						text: "Hello".to_string(),
+						citations: None,
+						cache_control: None,
+					},
+				)],
+			}],
+			max_tokens: 100,
+			metadata: None,
+			system: None,
+			stop_sequences: vec![],
+			stream: false,
+			temperature: None,
+			top_k: None,
+			top_p: None,
+			tools: None,
+			tool_choice: None,
+			thinking: Some(messages::typed::ThinkingInput::Enabled {
+				budget_tokens: 1024,
+				display: Some("omitted".into()),
+			}),
+			output_config: Some(messages::typed::OutputConfig {
+				effort: Some(messages::typed::ThinkingEffort::High),
+				format: None,
+			}),
+			cache_control: None,
+		};
+
+		let (out, _) = super::from_messages::translate_internal(
+			req,
+			&provider,
+			None,
+			if adaptive { Some(&catalog) } else { None },
+		)
+		.unwrap();
+		let thinking = if adaptive {
+			json!({"type": "adaptive", "display": "omitted"})
+		} else {
+			json!({"type": "enabled", "budget_tokens": 1024, "display": "omitted"})
+		};
+		assert_eq!(
+			out.additional_model_request_fields,
+			Some(json!({
+				"thinking": thinking,
+				"output_config": {
+					"effort": "high"
+				}
+			}))
+		);
+	}
+}
+
+fn thinking_fields(
+	model: &str,
+	tags: &[(&str, &[&str])],
+	thinking: messages::typed::ThinkingInput,
+) -> Option<serde_json::Value> {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
 	let req = messages::typed::Request {
-		model: "anthropic.claude-3-sonnet".to_string(),
+		model: model.to_string(),
 		messages: vec![messages::typed::Message {
 			role: messages::typed::Role::User,
 			content: vec![messages::typed::ContentBlock::Text(
@@ -318,7 +450,7 @@ fn test_thinking_and_output_config_are_both_passed_through() {
 				},
 			)],
 		}],
-		max_tokens: 100,
+		max_tokens: 64,
 		metadata: None,
 		system: None,
 		stop_sequences: vec![],
@@ -328,28 +460,81 @@ fn test_thinking_and_output_config_are_both_passed_through() {
 		top_p: None,
 		tools: None,
 		tool_choice: None,
-		thinking: Some(messages::typed::ThinkingInput::Enabled {
-			budget_tokens: 1024,
-		}),
-		output_config: Some(messages::typed::OutputConfig {
-			effort: Some(messages::typed::ThinkingEffort::High),
-			format: None,
-		}),
+		thinking: Some(thinking),
+		output_config: None,
+		cache_control: None,
 	};
+	let catalog = crate::model_catalog::TestCatalog::new(tags.iter().copied());
+	let (out, _) =
+		super::from_messages::translate_internal(req, &provider, None, Some(&catalog)).unwrap();
+	out.additional_model_request_fields
+}
 
-	let (out, _) = super::from_messages::translate_internal(req, &provider, None, None).unwrap();
-	assert_eq!(
-		out.additional_model_request_fields,
-		Some(json!({
-			"thinking": {
-				"type": "enabled",
-				"budget_tokens": 1024
-			},
-			"output_config": {
-				"effort": "high"
-			}
-		}))
+fn disabled_thinking_fields(model: &str, tags: &[(&str, &[&str])]) -> Option<serde_json::Value> {
+	thinking_fields(model, tags, messages::typed::ThinkingInput::Disabled {})
+}
+
+#[test]
+fn test_disabled_thinking_dropped_for_always_on_model() {
+	use crate::model_catalog::tags;
+	let model = "global.anthropic.claude-opus-5-5";
+	let fields = disabled_thinking_fields(
+		model,
+		&[(
+			model,
+			&[tags::ADAPTIVE_THINKING, tags::ALWAYS_ON_THINKING][..],
+		)],
 	);
+	assert_eq!(fields, None);
+}
+
+#[test]
+fn test_disabled_thinking_becomes_between_tools_for_tagged_model() {
+	use crate::model_catalog::tags;
+	let model = "global.anthropic.claude-sonnet-5-5";
+	let fields = disabled_thinking_fields(
+		model,
+		&[(
+			model,
+			&[tags::ADAPTIVE_THINKING, tags::BETWEEN_TOOLS_THINKING][..],
+		)],
+	);
+	assert_eq!(fields, Some(json!({"thinking": {"type": "between_tools"}})));
+}
+
+#[test]
+fn test_disabled_thinking_kept_for_adaptive_model_without_always_on_tag() {
+	use crate::model_catalog::tags;
+	let model = "global.anthropic.claude-opus-4-7";
+	let fields = disabled_thinking_fields(model, &[(model, &[tags::ADAPTIVE_THINKING][..])]);
+	assert_eq!(fields, Some(json!({"thinking": {"type": "disabled"}})));
+}
+
+#[test]
+fn test_disabled_thinking_kept_for_unknown_model() {
+	let fields = disabled_thinking_fields("anthropic.claude-unknown", &[]);
+	assert_eq!(fields, Some(json!({"thinking": {"type": "disabled"}})));
+}
+
+#[test]
+fn test_between_tools_thinking_is_parsed_and_forwarded() {
+	let body = json!({
+		"model": "anthropic.claude-unknown",
+		"max_tokens": 64,
+		"messages": [{"role": "user", "content": "hi"}],
+		"thinking": {"type": "between_tools"}
+	});
+	let req: messages::typed::Request = serde_json::from_value(body).unwrap();
+	assert_eq!(
+		req.thinking,
+		Some(messages::typed::ThinkingInput::BetweenTools {})
+	);
+	let fields = thinking_fields(
+		"anthropic.claude-unknown",
+		&[],
+		messages::typed::ThinkingInput::BetweenTools {},
+	);
+	assert_eq!(fields, Some(json!({"thinking": {"type": "between_tools"}})));
 }
 
 #[test]
@@ -401,8 +586,9 @@ fn test_adaptive_thinking_preserves_sampling_and_tool_choice() {
 			name: "lookup".to_string(),
 			disable_parallel_tool_use: None,
 		}),
-		thinking: Some(messages::typed::ThinkingInput::Adaptive {}),
+		thinking: Some(messages::typed::ThinkingInput::Adaptive { display: None }),
 		output_config: None,
+		cache_control: None,
 	};
 
 	let (out, _) = super::from_messages::translate_internal(req, &provider, None, None).unwrap();
@@ -522,8 +708,10 @@ fn enabled_thinking_request_with_tool_choice(
 		tool_choice,
 		thinking: Some(messages::typed::ThinkingInput::Enabled {
 			budget_tokens: 1024,
+			display: None,
 		}),
 		output_config: None,
+		cache_control: None,
 	}
 }
 
@@ -563,6 +751,7 @@ fn test_messages_image_url_to_bedrock_returns_error() {
 		tool_choice: None,
 		thinking: None,
 		output_config: None,
+		cache_control: None,
 	};
 
 	let err = super::from_messages::translate_internal(req, &provider, None, None).unwrap_err();
@@ -1475,6 +1664,53 @@ fn test_embeddings_response_translation_nova() {
 }
 
 #[test]
+fn test_messages_cache_creation_has_both_ttl_counts() {
+	for (details, expected) in [
+		(json!([]), serde_json::Value::Null),
+		(
+			json!([{"ttl": "5m", "inputTokens": 12}]),
+			json!({"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 0}),
+		),
+		(
+			json!([{"ttl": "1h", "inputTokens": 7}]),
+			json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 7}),
+		),
+		(
+			json!([{"ttl": "5m", "inputTokens": 12}, {"ttl": "1h", "inputTokens": 7}]),
+			json!({"ephemeral_5m_input_tokens": 12, "ephemeral_1h_input_tokens": 7}),
+		),
+		(
+			json!([{"ttl": "5m", "inputTokens": 0}]),
+			json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}),
+		),
+	] {
+		let usage = serde_json::from_value(json!({
+			"inputTokens": 3, "outputTokens": 1, "totalTokens": 4,
+			"cacheDetails": details,
+		}))
+		.unwrap();
+		assert_eq!(
+			serde_json::to_value(helpers::cache_creation(&usage)).unwrap(),
+			expected
+		);
+	}
+}
+
+#[test]
+fn test_messages_error_translation_has_error_discriminator() {
+	let translated =
+		from_messages::translate_error(&Bytes::from_static(br#"{"message":"Model not found"}"#))
+			.unwrap();
+	assert_eq!(
+		serde_json::from_slice::<serde_json::Value>(&translated).unwrap(),
+		json!({
+			"type": "error",
+			"error": {"type": "invalid_request_error", "message": "Model not found"},
+		})
+	);
+}
+
+#[test]
 fn test_embeddings_error_translation() {
 	let error_body =
 		bytes::Bytes::from(serde_json::to_vec(&json!({"message": "Model not found"})).unwrap());
@@ -1504,78 +1740,48 @@ fn test_completions_error_translation_wraps_non_json_body() {
 	);
 }
 
-fn make_message(role: types::bedrock::Role, text: &str) -> types::bedrock::Message {
-	types::bedrock::Message {
-		role,
-		content: vec![types::bedrock::ContentBlock::Text(text.to_string())],
+#[test]
+fn test_prompt_caching_message_offset() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-west-2"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let roles = ["user", "assistant", "user", "assistant", "user"];
+	// (message count, offset, expected cached message index)
+	for (count, offset, expected) in [
+		(3, 0, Some(1)),
+		(5, 2, Some(1)),
+		(3, 100, Some(0)),
+		(1, 0, None),
+	] {
+		let messages: Vec<_> = roles[..count]
+			.iter()
+			.map(|role| json!({"role": role, "content": "hi"}))
+			.collect();
+		let req: types::messages::Request = serde_json::from_value(json!({
+			"model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+			"max_tokens": 100,
+			"messages": messages
+		}))
+		.unwrap();
+		let caching = crate::PromptCachingConfig {
+			cache_message_offset: offset,
+			..Default::default()
+		};
+		let out = from_messages::translate(&req, &provider, None, Some(&caching), None).unwrap();
+		let out: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+		let cached = out["messages"].as_array().unwrap().iter().position(|m| {
+			m["content"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|b| b.get("cachePoint").is_some())
+		});
+		assert_eq!(cached, expected, "count={count} offset={offset}");
 	}
-}
-
-fn has_cache_point(msg: &types::bedrock::Message) -> bool {
-	msg
-		.content
-		.iter()
-		.any(|b| matches!(b, types::bedrock::ContentBlock::CachePoint(_)))
-}
-
-#[test]
-fn test_insert_cache_point_default_offset() {
-	let mut msgs = vec![
-		make_message(types::bedrock::Role::User, "Hello"),
-		make_message(types::bedrock::Role::Assistant, "Hi"),
-		make_message(types::bedrock::Role::User, "How are you?"),
-	];
-	helpers::insert_message_cache_point(&mut msgs, 0);
-	assert!(has_cache_point(&msgs[1]));
-	assert!(!has_cache_point(&msgs[0]));
-	assert!(!has_cache_point(&msgs[2]));
-}
-
-#[test]
-fn test_insert_cache_point_offset_shifts_back() {
-	let mut msgs = vec![
-		make_message(types::bedrock::Role::User, "a"),
-		make_message(types::bedrock::Role::Assistant, "b"),
-		make_message(types::bedrock::Role::User, "c"),
-		make_message(types::bedrock::Role::Assistant, "d"),
-		make_message(types::bedrock::Role::User, "e"),
-	];
-	helpers::insert_message_cache_point(&mut msgs, 2);
-	// default position is index 3 (len-2), offset 2 → index 1
-	assert!(has_cache_point(&msgs[1]));
-	for (i, msg) in msgs.iter().enumerate() {
-		if i != 1 {
-			assert!(!has_cache_point(msg));
-		}
-	}
-}
-
-#[test]
-fn test_insert_cache_point_offset_clamps_to_zero() {
-	let mut msgs = vec![
-		make_message(types::bedrock::Role::User, "a"),
-		make_message(types::bedrock::Role::Assistant, "b"),
-		make_message(types::bedrock::Role::User, "c"),
-	];
-	// offset 100 should clamp to index 0
-	helpers::insert_message_cache_point(&mut msgs, 100);
-	assert!(has_cache_point(&msgs[0]));
-	assert!(!has_cache_point(&msgs[1]));
-	assert!(!has_cache_point(&msgs[2]));
-}
-
-#[test]
-fn test_insert_cache_point_single_message_noop() {
-	let mut msgs = vec![make_message(types::bedrock::Role::User, "only")];
-	helpers::insert_message_cache_point(&mut msgs, 0);
-	assert!(!has_cache_point(&msgs[0]));
-}
-
-#[test]
-fn test_insert_cache_point_empty_messages_noop() {
-	let mut msgs: Vec<types::bedrock::Message> = vec![];
-	helpers::insert_message_cache_point(&mut msgs, 0);
-	assert!(msgs.is_empty());
 }
 
 #[test]
@@ -1652,6 +1858,7 @@ fn test_messages_long_tool_names_fit_bedrock_tool_config() {
 		top_k: None,
 		thinking: None,
 		output_config: None,
+		cache_control: None,
 	};
 
 	let (out, tool_map) =
@@ -1711,6 +1918,7 @@ fn test_messages_long_tool_name_round_trip_response() {
 		top_k: None,
 		thinking: None,
 		output_config: None,
+		cache_control: None,
 	};
 
 	let (bedrock_req, tool_map) =
@@ -2088,4 +2296,133 @@ fn test_responses_input_file_unknown_format_is_rejected() {
 			.contains("document format could not be determined"),
 		"unexpected error: {err}"
 	);
+}
+
+#[rstest::rstest]
+#[case::auto(json!("auto"), json!({ "auto": {} }))]
+#[case::required(json!("required"), json!({ "any": {} }))]
+#[case::none(json!("none"), serde_json::Value::Null)]
+#[case::function(
+	json!({ "type": "function", "function": { "name": "lookup" } }),
+	json!({ "tool": { "name": "lookup" } })
+)]
+fn test_completions_tool_choice_maps_to_converse(
+	#[case] tool_choice: serde_json::Value,
+	#[case] expected: serde_json::Value,
+) {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let req: types::completions::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-3-sonnet",
+		"messages": [{ "role": "user", "content": "hi" }],
+		"tools": [{ "type": "function", "function": { "name": "lookup" } }],
+		"tool_choice": tool_choice
+	}))
+	.expect("valid completions request");
+
+	let body = super::from_completions::translate(&req, &provider, None, None, None)
+		.unwrap()
+		.body;
+	let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(body["toolConfig"]["toolChoice"], expected);
+}
+
+#[rstest::rstest]
+#[case::auto(json!("auto"), json!({ "auto": {} }))]
+#[case::required(json!("required"), json!({ "any": {} }))]
+#[case::none(json!("none"), serde_json::Value::Null)]
+#[case::hosted_tool(json!({ "type": "file_search" }), serde_json::Value::Null)]
+#[case::shell(json!({ "type": "shell" }), serde_json::Value::Null)]
+fn test_responses_tool_choice_maps_to_converse(
+	#[case] tool_choice: serde_json::Value,
+	#[case] expected: serde_json::Value,
+) {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-3-sonnet",
+		"input": "hi",
+		"tools": [{ "type": "function", "name": "lookup", "parameters": { "type": "object" } }],
+		"tool_choice": tool_choice
+	}))
+	.expect("valid responses request");
+
+	let body = super::from_responses::translate(&req, &provider, None, None, None)
+		.unwrap()
+		.body;
+	let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+	assert_eq!(body["toolConfig"]["toolChoice"], expected);
+}
+
+#[test]
+fn test_completions_file_id_to_bedrock_returns_error() {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let req: types::completions::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-3-sonnet",
+		"messages": [{
+			"role": "user",
+			"content": [{ "type": "file", "file": { "file_id": "file-123" } }]
+		}]
+	}))
+	.expect("valid completions request");
+
+	let err = super::from_completions::translate(&req, &provider, None, None, None).unwrap_err();
+	assert!(
+		err
+			.to_string()
+			.contains("cannot resolve OpenAI file_id (file-123)"),
+		"{err}"
+	);
+}
+
+#[rstest::rstest]
+#[case::file_outside_user_message(
+	json!({
+		"role": "assistant",
+		"content": [{ "type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBE" }]
+	}),
+	"bedrock document inputs are only supported on user messages"
+)]
+#[case::data_url_not_base64(
+	json!({
+		"role": "user",
+		"content": [{ "type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf,JVBE" }]
+	}),
+	"bedrock file data URLs must be base64-encoded"
+)]
+fn test_responses_file_input_to_bedrock_returns_error(
+	#[case] message: serde_json::Value,
+	#[case] expected: &str,
+) {
+	let provider = Provider {
+		model_override: None,
+		region: strng::new("us-east-1"),
+		guardrail_identifier: None,
+		guardrail_version: None,
+		endpoint_preference: Default::default(),
+	};
+	let req: types::responses::Request = serde_json::from_value(json!({
+		"model": "anthropic.claude-3-sonnet",
+		"input": [message]
+	}))
+	.expect("valid responses request");
+
+	let err = super::from_responses::translate(&req, &provider, None, None, None).unwrap_err();
+	assert!(err.to_string().contains(expected), "{err}");
 }

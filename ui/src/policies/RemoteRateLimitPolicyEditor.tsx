@@ -1,20 +1,20 @@
+import { Button, Input } from 'antd';
 import { Gauge, Plus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
-import { UnsupportedYamlFallback } from '@/components/EditorContracts';
+import {
+	LostFieldsWarning,
+	UnsupportedInForm,
+	useMergedEdits,
+	useRowKeys
+} from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { Field, FieldGroup } from '@/components/Primitives';
 import type { DescriptorEntry, RemoteRateLimit } from '@/gateway-config';
-import {
-	hasUnsupportedTarget,
-	TargetEditor,
-	targetFrom,
-	unsupportedTargetLabel
-} from '@/policies/PolicyFormControls';
+import { hasUnsupportedTarget, TargetEditor, targetFrom } from '@/policies/PolicyFormControls';
 import { PolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty, isRecord } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import type { RemoteRateLimitDraft, TargetDraft } from '@/policies/types';
 import type { SchemaHelp } from '@/schemaHelp';
 
@@ -57,37 +57,20 @@ export function RemoteRateLimitPolicyEditor(props: {
 		descriptorDrafts(props.remoteRateLimit)
 	);
 	const [attemptedSave, setAttemptedSave] = useState(false);
-	const errors = useMemo(
-		() => validate({ domain, target, descriptors }),
-		[domain, target, descriptors]
+	const errors = useMemo(() => validate(descriptors), [descriptors]);
+	const rows = useRowKeys(descriptors.length);
+
+	const merged = useMergedEdits(
+		props.remoteRateLimit,
+		unsupported ? props.remoteRateLimit : build()
 	);
 
 	if (unsupported) {
-		return (
-			<UnsupportedYamlFallback
-				title="Unsupported remote rate limit shape"
-				value={props.remoteRateLimit}
-				schema={props.help.node(['$defs', 'RemoteRateLimit'])}
-				help={props.help}
-			>
-				{isConditional(props.remoteRateLimit)
-					? 'This policy uses conditional remote rate limit entries. The visual editor currently supports one explicit remote rate limit.'
-					: `This policy uses a ${unsupportedTargetLabel(props.remoteRateLimit)} target. The visual editor currently supports host targets only.`}
-			</UnsupportedYamlFallback>
-		);
+		return <UnsupportedInForm supports="a single remote rate limit with a host target" />;
 	}
 
-	function save() {
-		setAttemptedSave(true);
-		if (errors.length) return;
-		const preserved: Record<string, unknown> =
-			isRecord(props.remoteRateLimit) && !isConditional(props.remoteRateLimit)
-				? { ...props.remoteRateLimit }
-				: {};
-		delete preserved.service;
-		delete preserved.backend;
-		const next = cleanEmpty({
-			...preserved,
+	function build() {
+		return cleanEmpty({
 			...target,
 			domain,
 			descriptors: descriptors.map(descriptor =>
@@ -100,7 +83,12 @@ export function RemoteRateLimitPolicyEditor(props: {
 			),
 			failureMode: failureMode === 'failClosed' ? undefined : failureMode
 		}) as RemoteRateLimitDraft;
-		props.onSave(next);
+	}
+
+	function save() {
+		setAttemptedSave(true);
+		if (errors.length) return;
+		props.onSave(merged.value as RemoteRateLimitDraft);
 	}
 
 	return (
@@ -112,6 +100,7 @@ export function RemoteRateLimitPolicyEditor(props: {
 				save();
 			}}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			{attemptedSave && errors.length ? (
 				<div className="field-error remote-rate-errors">{errors.join(' ')}</div>
 			) : null}
@@ -124,10 +113,10 @@ export function RemoteRateLimitPolicyEditor(props: {
 				<div className="form-grid">
 					<Field
 						label="Domain"
+						path="domain"
 						tooltip={props.help.field<RemoteRateLimit>('RemoteRateLimit', 'domain')}
-						className={attemptedSave && !domain.trim() ? 'invalid' : undefined}
 					>
-						<input
+						<Input
 							value={domain}
 							onChange={event => setDomain(event.target.value)}
 							placeholder="agentgateway"
@@ -135,29 +124,24 @@ export function RemoteRateLimitPolicyEditor(props: {
 					</Field>
 					<FieldGroup
 						label="Failure mode"
+						path="failureMode"
 						tooltip={props.help.field<RemoteRateLimit>('RemoteRateLimit', 'failureMode')}
 					>
 						<EnumSelector<FailureMode>
 							ariaLabel="Failure mode"
 							value={failureMode}
 							options={[
-								{
-									value: 'failClosed',
-									label: 'Fail closed',
-									description: 'Deny requests when the rate limit service is unavailable.'
-								},
-								{
-									value: 'failOpen',
-									label: 'Fail open',
-									description: 'Allow requests when the rate limit service is unavailable.'
-								}
+								{ value: 'failClosed', label: 'Fail closed' },
+								{ value: 'failOpen', label: 'Fail open' }
 							]}
+							schema={props.help.fieldNode<RemoteRateLimit>('RemoteRateLimit', 'failureMode')}
 							onChange={setFailureMode}
 						/>
 					</FieldGroup>
 				</div>
 				<TargetEditor
 					value={target}
+					help={props.help}
 					tooltip={props.help.field<RemoteRateLimit>('RemoteRateLimit', 'host')}
 					onChange={setTarget}
 				/>
@@ -171,8 +155,7 @@ export function RemoteRateLimitPolicyEditor(props: {
 				<div className="remote-descriptor-list">
 					{descriptors.map((descriptor, index) => (
 						<DescriptorEditor
-							// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-							key={index}
+							key={rows.keys[index]}
 							descriptor={descriptor}
 							help={props.help}
 							index={index}
@@ -185,37 +168,20 @@ export function RemoteRateLimitPolicyEditor(props: {
 									descriptors.map((item, itemIndex) => (itemIndex === index ? next : item))
 								)
 							}
-							onRemove={() =>
-								setDescriptors(descriptors.filter((_, itemIndex) => itemIndex !== index))
-							}
+							onRemove={() => {
+								rows.remove(index);
+								setDescriptors(descriptors.filter((_, itemIndex) => itemIndex !== index));
+							}}
 						/>
 					))}
 				</div>
-				<button
-					className="button"
-					type="button"
+				<Button
+					icon={<Plus size={16} />}
 					onClick={() => setDescriptors([...descriptors, emptyDescriptor()])}
 				>
-					<Plus size={16} />
 					Add descriptor
-				</button>
+				</Button>
 			</PolicySection>
-
-			<ResultingYaml
-				value={cleanEmpty({
-					...target,
-					domain,
-					descriptors: descriptors.map(descriptor =>
-						cleanEmpty({
-							entries: descriptor.entries,
-							type: descriptor.type === 'requests' ? undefined : descriptor.type,
-							cost: descriptor.cost.trim() || undefined,
-							limitOverride: descriptor.limitOverride.trim() || undefined
-						})
-					),
-					failureMode: failureMode === 'failClosed' ? undefined : failureMode
-				})}
-			/>
 		</form>
 	);
 }
@@ -228,6 +194,8 @@ function DescriptorEditor(props: {
 	onChange: (descriptor: DescriptorDraft) => void;
 	onRemove: () => void;
 }) {
+	const rows = useRowKeys(props.descriptor.entries.length);
+
 	function updateEntry(entryIndex: number, patch: Partial<{ key: string; value: string }>) {
 		props.onChange({
 			...props.descriptor,
@@ -247,46 +215,35 @@ function DescriptorEditor(props: {
 						{props.descriptor.entries.length === 1 ? 'entry' : 'entries'}
 					</small>
 				</div>
-				<button
-					className="icon-button danger"
-					type="button"
+				<Button
+					danger
 					aria-label="Remove descriptor"
+					icon={<Trash2 size={16} />}
 					onClick={props.onRemove}
-				>
-					<Trash2 size={16} />
-				</button>
+				/>
 			</div>
 			<FieldGroup
 				label="Type"
+				path={`descriptors.${props.index}.type`}
 				tooltip={props.help.field<DescriptorEntry>('DescriptorEntry', 'type')}
 			>
 				<EnumSelector<DescriptorType>
 					ariaLabel={`Descriptor ${props.index + 1} type`}
 					value={props.descriptor.type}
-					options={[
-						{
-							value: 'requests',
-							label: 'Requests',
-							description: 'Evaluate request-count descriptors while processing the request.'
-						},
-						{
-							value: 'tokens',
-							label: 'Tokens',
-							description: 'Evaluate token descriptors after the LLM response completes.'
-						}
-					]}
+					schema={props.help.fieldNode<DescriptorEntry>('DescriptorEntry', 'type')}
+					labels={{ requests: 'Requests', tokens: 'Tokens' }}
 					onChange={type => props.onChange({ ...props.descriptor, type })}
 				/>
 			</FieldGroup>
 			<FieldGroup
 				label="Entries"
+				path={`descriptors.${props.index}.entries`}
 				tooltip={props.help.field<DescriptorEntry>('DescriptorEntry', 'entries')}
 			>
 				<div className="remote-entry-list">
 					{props.descriptor.entries.map((entry, index) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-						<div className="remote-entry-row" key={index}>
-							<input
+						<div className="remote-entry-row" key={rows.keys[index]}>
+							<Input
 								className="mono-input compact"
 								value={entry.key}
 								onChange={event => updateEntry(index, { key: event.target.value })}
@@ -299,11 +256,12 @@ function DescriptorEditor(props: {
 								onChange={value => updateEntry(index, { value })}
 								placeholder='request.headers["x-user"]'
 							/>
-							<button
-								className="icon-button danger"
-								type="button"
+							<Button
+								danger
 								aria-label="Remove descriptor entry"
+								icon={<Trash2 size={16} />}
 								onClick={() => {
+									rows.remove(index);
 									const next = props.descriptor.entries.filter(
 										(_, entryIndex) => entryIndex !== index
 									);
@@ -312,15 +270,12 @@ function DescriptorEditor(props: {
 										entries: next.length ? next : [{ key: '', value: '' }]
 									});
 								}}
-							>
-								<Trash2 size={16} />
-							</button>
+							/>
 						</div>
 					))}
 				</div>
-				<button
-					className="button"
-					type="button"
+				<Button
+					icon={<Plus size={16} />}
 					onClick={() =>
 						props.onChange({
 							...props.descriptor,
@@ -328,13 +283,13 @@ function DescriptorEditor(props: {
 						})
 					}
 				>
-					<Plus size={16} />
 					Add entry
-				</button>
+				</Button>
 			</FieldGroup>
 			<div className="form-grid">
 				<FieldGroup
 					label="Cost expression"
+					path={`descriptors.${props.index}.cost`}
 					tooltip={props.help.field<DescriptorEntry>('DescriptorEntry', 'cost')}
 				>
 					<MiniMonacoEditor
@@ -347,6 +302,7 @@ function DescriptorEditor(props: {
 				</FieldGroup>
 				<FieldGroup
 					label="Limit override"
+					path={`descriptors.${props.index}.limitOverride`}
 					tooltip={props.help.field<DescriptorEntry>('DescriptorEntry', 'limitOverride')}
 				>
 					<MiniMonacoEditor
@@ -397,13 +353,11 @@ function isConditional(value: unknown) {
 	return isRecord(value) && Array.isArray(value.conditional);
 }
 
-function validate(args: { domain: string; target: TargetDraft; descriptors: DescriptorDraft[] }) {
+function validate(descriptors: DescriptorDraft[]) {
 	const errors: string[] = [];
-	if (!args.domain.trim()) errors.push('Domain is required.');
-	if (!('host' in args.target) || !args.target.host.trim()) errors.push('Host is required.');
 	if (
-		!args.descriptors.length ||
-		args.descriptors.every(descriptor =>
+		!descriptors.length ||
+		descriptors.every(descriptor =>
 			descriptor.entries.every(entry => !entry.key.trim() || !entry.value.trim())
 		)
 	) {

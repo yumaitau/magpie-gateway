@@ -19,6 +19,10 @@ use crate::mcp::{REMOVED_METHODS_2026_07_28, is_modern_version};
 use crate::proxy::ProxyError;
 use crate::*;
 
+// Every streamable HTTP POST boxes this future and holds it until the response is ready.
+// A larger future usually means some value is now held across an await.
+const HANDLE_POST_FUTURE_SIZE: usize = 4 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct StreamableHttpServerConfig {
 	/// If true, the server will create a session for each request and keep it alive.
@@ -89,13 +93,13 @@ impl StreamableHttpService {
 				Box::pin(
 					self
 						.handle_post(request, inputs)
-						.assert_size::<{ 4 * 1024 }>(),
+						.assert_size::<{ HANDLE_POST_FUTURE_SIZE }>(),
 				)
 				.await
 			},
 			// if we're not in stateful mode, we don't support GET or DELETE because there is no session
 			(http::Method::GET, true) => self.handle_get(request, inputs).await,
-			(http::Method::DELETE, true) => self.handle_delete(request, inputs).await,
+			(http::Method::DELETE, true) => Box::pin(self.handle_delete(request, inputs)).await,
 			_ => Err(ProxyError::MCP(mcp::Error::MethodNotAllowed)),
 		}
 	}
@@ -151,6 +155,7 @@ impl StreamableHttpService {
 				};
 			},
 		};
+		mcp::validate_client_message(&message)?;
 		let request_id = request_id(&message);
 		let protocol = validate_request_protocol(&part.headers, &message, request_id.clone())?;
 		validate_standard_headers(&part.headers, &message, &protocol)?;
@@ -200,7 +205,7 @@ impl StreamableHttpService {
 		}
 		let idle_ttl = inputs.backend.session_idle_ttl;
 		let backend_id = inputs.backend_id.clone();
-		let relay = inputs.build_new_connections(&ctx)?;
+		let relay = inputs.build(&ctx, None)?;
 		let mut session = self.session_manager.create_session(relay);
 		let mut resp = Box::pin(session.send(ctx, message)).await?;
 
@@ -208,9 +213,13 @@ impl StreamableHttpService {
 			return mcp::Error::InvalidSessionIdHeader.into();
 		};
 		resp.headers_mut().insert(HEADER_SESSION_ID, sid);
-		self
-			.session_manager
-			.insert_session(backend_id, session, idle_ttl);
+		// Only sessions whose upstreams hold connection state are kept; every other session is
+		// rebuilt from its session ID on each request, with that request's policies.
+		if session.has_connection_teardown() {
+			self
+				.session_manager
+				.insert_session(backend_id, session, idle_ttl);
+		}
 		Ok(resp)
 	}
 
@@ -221,7 +230,7 @@ impl StreamableHttpService {
 		message: ClientJsonRpcMessage,
 		protocol: RequestProtocol,
 	) -> Result<Response, ProxyError> {
-		let relay = inputs.build_new_connections(&part)?;
+		let relay = inputs.build(&part, None)?;
 		// Use stateless session - not registered in session manager
 		let mut session = self.session_manager.create_stateless_session(relay);
 		let initialize_upstream = protocol.uses_sessions();
@@ -265,19 +274,23 @@ impl StreamableHttpService {
 			return mcp::Error::InvalidAcceptGet.into();
 		}
 
-		let Some(session_id) = request
-			.headers()
+		let (parts, _) = request.into_parts();
+		let Some(session_id) = parts
+			.headers
 			.get(HEADER_SESSION_ID)
 			.and_then(|v| v.to_str().ok())
 		else {
 			return mcp::Error::SessionIdRequired.into();
 		};
 
-		let Some(session) = self.session_manager.get_session(session_id, inputs) else {
+		let ctx = crate::mcp::upstream::IncomingRequestContext::new(&parts);
+		let Some(session) = self
+			.session_manager
+			.get_or_resume_session(session_id, inputs, &ctx)?
+		else {
 			return mcp::Error::UnknownSession.into();
 		};
 
-		let (parts, _) = request.into_parts();
 		session.get_stream(parts).await
 	}
 
@@ -301,8 +314,8 @@ impl StreamableHttpService {
 		Ok(
 			self
 				.session_manager
-				.delete_session(&inputs.backend_id, &session_id, parts)
-				.await
+				.delete_session(&session_id, inputs, parts)
+				.await?
 				.unwrap_or_else(accepted_response),
 		)
 	}

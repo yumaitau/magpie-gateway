@@ -3,6 +3,7 @@ pub(crate) mod auth;
 pub(crate) mod dns_rebinding;
 pub(crate) mod guardrails;
 mod handler;
+mod listcache;
 mod mergestream;
 mod rbac;
 mod router;
@@ -12,6 +13,7 @@ mod streamablehttp;
 mod subscriptions;
 mod upstream;
 
+use std::borrow::Cow;
 use std::fmt::{Display, Write};
 use std::io;
 use std::sync::Arc;
@@ -19,21 +21,25 @@ use std::time::Duration;
 
 use agent_core::strng::Strng;
 use axum_core::BoxError;
+pub use listcache::{ListCache, ListResponses};
 use prometheus_client::encoding::{EncodeLabelValue, LabelValueEncoder};
 pub use rbac::{McpAuthorization, McpAuthorizationSet, ResourceId, ResourceType};
 use rmcp::model::{
-	CallToolRequestMethod, CallToolResult, CancelTaskMethod, CompleteRequestMethod, ConstString,
-	ContentBlock, DiscoverRequestMethod, ErrorCode, ErrorData, GetPromptRequestMethod, GetTaskMethod,
-	InitializeResultMethod, JsonRpcError, ListPromptsRequestMethod,
-	ListResourceTemplatesRequestMethod, ListResourcesRequestMethod, ListToolsRequestMethod,
-	PingRequestMethod, ProtocolVersion, ReadResourceRequestMethod, RequestId, SetLevelRequestMethod,
-	SubscribeRequestMethod, SubscriptionsListenRequestMethod, UnsubscribeRequestMethod,
-	UpdateTaskMethod,
+	CallToolRequestMethod, CallToolResult, CancelTaskMethod, CancelledNotificationMethod,
+	CompleteRequestMethod, ConstString, ContentBlock, DiscoverRequestMethod, ErrorCode, ErrorData,
+	GetPromptRequestMethod, GetSkillRequestMethod, GetTaskMethod, InitializeResultMethod,
+	InitializedNotificationMethod, JsonRpcError, ListPromptsRequestMethod,
+	ListResourceTemplatesRequestMethod, ListResourcesRequestMethod, ListSkillsRequestMethod,
+	ListToolsRequestMethod, PingRequestMethod, ProgressNotificationMethod, ProtocolVersion,
+	ReadResourceDirectoryRequestMethod, ReadResourceRequestMethod, RequestId,
+	RootsListChangedNotificationMethod, SetLevelRequestMethod, SubscribeRequestMethod,
+	SubscriptionsListenRequestMethod, UnsubscribeRequestMethod, UpdateTaskMethod,
 };
 pub use router::App;
 use thiserror::Error;
+pub(crate) use upstream::{OpenAPITools, openapi_server_prefix, parse_openapi_schema};
 
-use crate::http::SendDirectResponse;
+use crate::http::SyncResponse;
 use crate::proxy::ProxyError;
 use crate::{apply, schema};
 
@@ -67,7 +73,10 @@ pub(crate) const RESOURCE_EXHAUSTED: ErrorCode = ErrorCode(-32003);
 pub(crate) fn is_known_client_request_method(method: &str) -> bool {
 	matches!(
 		method,
-		DiscoverRequestMethod::VALUE
+		ListSkillsRequestMethod::VALUE
+			| GetSkillRequestMethod::VALUE
+			| ReadResourceDirectoryRequestMethod::VALUE
+			| DiscoverRequestMethod::VALUE
 			| PingRequestMethod::VALUE
 			| InitializeResultMethod::VALUE
 			| CompleteRequestMethod::VALUE
@@ -86,6 +95,36 @@ pub(crate) fn is_known_client_request_method(method: &str) -> bool {
 			| UpdateTaskMethod::VALUE
 			| CancelTaskMethod::VALUE
 	)
+}
+
+/// Whether a client request or notification method is one MCP defines.
+pub(crate) fn is_known_client_method(method: &str) -> bool {
+	is_known_client_request_method(method)
+		|| matches!(
+			method,
+			CancelledNotificationMethod::VALUE
+				| InitializedNotificationMethod::VALUE
+				| ProgressNotificationMethod::VALUE
+				| RootsListChangedNotificationMethod::VALUE
+		)
+}
+
+/// JSON-RPC classifies any message without a usable id as a notification, so a `tools/call` sent
+/// without an id (or with an unrepresentable one) would be forwarded with no request authorization.
+/// Only accept notifications in the MCP `notifications/` namespace.
+pub(crate) fn validate_client_message(
+	message: &rmcp::model::ClientJsonRpcMessage,
+) -> Result<(), Error> {
+	if matches!(message, rmcp::model::ClientJsonRpcMessage::Notification(_)) {
+		let method = streamablehttp::message_method(message).unwrap_or("unknown");
+		if !method.starts_with("notifications/") {
+			return Err(Error::InvalidParams(
+				None,
+				format!("{method} is not a notification"),
+			));
+		}
+	}
+	Ok(())
 }
 
 /// True for protocol versions in the modern (2026-07-28+) era, which negotiate via
@@ -157,16 +196,16 @@ pub enum Error {
 	#[error("failed to start stdio server: {0}")]
 	Stdio(io::Error),
 	#[error("upstream error: {}", .0.status())]
-	UpstreamError(Box<SendDirectResponse>),
+	UpstreamError(Box<SyncResponse>),
+	/// The `bool` is whether the underlying upstream failure is retryable.
 	#[error("failed to send message: {1}")]
-	SendError(Option<RequestId>, String),
+	SendError(Option<RequestId>, String, bool),
 	/// Server-side availability/capability condition (no upstreams reachable, method unsupported by
 	/// the selected transport). Maps to a JSON-RPC internal error, not invalid-params: the client's
 	/// request was well-formed.
 	#[error("{1}")]
 	Unavailable(Option<RequestId>, String),
-	// Intentionally do NOT say its not authorized; we hide the existence of the tool
-	#[error("Unknown {1}: {2}")]
+	#[error("authorization denied for {1}: {2}")]
 	Authorization(RequestId, String, String),
 	#[error("mcpGuardrails rejected: {}", .rej.message)]
 	McpGuardrails {
@@ -216,6 +255,50 @@ fn tool_error_body(
 }
 
 impl Error {
+	/// A client-safe message; Display retains the internal diagnostic details.
+	pub fn external_message(&self) -> Cow<'static, str> {
+		let msg = match self {
+			// A denial is deliberately reported as "unknown resource", indistinguishable from a
+			// nonexistent one, so clients cannot probe which tools/prompts/resources exist. Display
+			// says "authorization denied" for logs, so this must stay ahead of EXPOSE_ERROR_DETAILS.
+			Error::Authorization(_, _, _) => "unknown resource",
+			_ if *crate::proxy::EXPOSE_ERROR_DETAILS => return self.to_string().into(),
+			// Client request errors only describe the client's own request, so keep their detail.
+			Error::MethodNotAllowed
+			| Error::GetStreamNotSupported
+			| Error::InvalidAccept
+			| Error::InvalidAcceptGet
+			| Error::InvalidContentType
+			| Error::Deserialize(_)
+			| Error::UnknownSession
+			| Error::MissingSessionHeader
+			| Error::SessionIdRequired
+			| Error::InvalidSessionIdHeader
+			| Error::InvalidSessionIdQuery
+			| Error::InvalidProtocolVersion
+			| Error::UnsupportedVersion { .. }
+			| Error::VersionMismatch(_)
+			| Error::HeaderBodyMismatch(_, _)
+			| Error::InvalidRoutingHeader(_, _)
+			| Error::MethodNotFound(_, _)
+			| Error::InvalidParams(_, _) => return self.to_string().into(),
+			Error::PayloadTooLarge(_) => "request body too large",
+			Error::Unavailable(_, _) => "service unavailable",
+			Error::McpGuardrails { .. } => "request rejected by guardrail",
+			Error::RateLimited { .. } => "rate limit exceeded",
+			Error::StartSession(_) => "failed to create session",
+			Error::Stdio(_) => "failed to start stdio server",
+			Error::SendError(..) => "failed to send message",
+			Error::EstablishGetStream(_) => "failed to establish stream",
+			Error::ForwardLegacySse(_) => "failed to forward message",
+			Error::CreateSseUrl(_) => "failed to create sse url",
+			Error::OpenAPI(_) => "failed to parse openapi",
+			Error::UpstreamError(_) => "upstream error",
+			Error::NoBackends => "no backends available",
+		};
+		msg.into()
+	}
+
 	pub fn jsonrpc_error_body(&self) -> Option<String> {
 		match self {
 			Error::RateLimited {
@@ -247,18 +330,23 @@ impl Error {
 			_ => {},
 		}
 		let (id, error) = match self {
+			// Policy rejections are explicit client responses; retain their message and data.
 			Error::McpGuardrails {
 				request_id, rej, ..
 			} => (request_id.clone(), rej.clone()),
 			Error::RateLimited {
 				request_id: id,
 				status,
+				message,
 				..
 			} => (
 				id.clone(),
 				ErrorData {
 					code: RESOURCE_EXHAUSTED,
-					message: self.to_string().into(),
+					message: message
+						.clone()
+						.unwrap_or_else(|| self.external_message().into_owned())
+						.into(),
 					data: status.map(|s| {
 						serde_json::json!({
 							"limit": s.limit,
@@ -276,7 +364,7 @@ impl Error {
 				id.clone(),
 				ErrorData {
 					code: ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
-					message: self.to_string().into(),
+					message: self.external_message(),
 					// This gate runs before backend selection, so it reports the gateway set.
 					// With single-server discover passthrough, SEP-2575's supported/discover
 					// correlation holds only when the upstream advertises a superset of this list.
@@ -290,7 +378,7 @@ impl Error {
 			),
 			_ => {
 				let (id, code) = match self {
-					Error::SendError(Some(id), _) | Error::Unavailable(Some(id), _) => {
+					Error::SendError(Some(id), ..) | Error::Unavailable(Some(id), _) => {
 						(id.clone(), ErrorCode::INTERNAL_ERROR)
 					},
 					Error::Authorization(id, _, _) => (id.clone(), ErrorCode::INVALID_PARAMS),
@@ -305,7 +393,7 @@ impl Error {
 					id,
 					ErrorData {
 						code,
-						message: self.to_string().into(),
+						message: self.external_message(),
 						data: None,
 					},
 				)
@@ -323,23 +411,26 @@ impl Error {
 
 // a rate-limited MCP toolcall becomes an isError result others just have the top level json RPC error
 pub(crate) async fn maybe_convert_mcp_error<T>(
-	res: Result<T, crate::proxy::ProxyResponse>,
+	res: Result<T, ProxyError>,
 	request_protocol: crate::proxy::httpproxy::RequestProtocol,
 	req: &mut crate::http::Request,
-) -> Result<T, crate::proxy::ProxyResponse> {
-	use crate::proxy::ProxyResponse;
+) -> Result<T, ProxyError> {
 	let err = match res {
-		Err(ProxyResponse::Error(err)) => err,
-		other => return other,
+		Err(err) => err,
+		ok => return ok,
 	};
 	if !matches!(
 		err,
-		ProxyError::RateLimitExceeded { .. } | ProxyError::RemoteRateLimitExceeded { .. }
+		ProxyError::RateLimitExceeded { .. }
+			| ProxyError::ConcurrencyLimitExceeded { .. }
+			| ProxyError::RemoteRateLimitExceeded { .. }
 	) {
-		return Err(ProxyResponse::Error(err));
+		return Err(err);
 	}
-	if request_protocol != crate::proxy::httpproxy::RequestProtocol::Mcp {
-		return Err(ProxyResponse::Error(err));
+	// Legacy SSE delivers JSON-RPC replies on the GET stream and reports POST failures via HTTP.
+	if request_protocol != crate::proxy::httpproxy::RequestProtocol::Mcp || req.uri().path() == "/sse"
+	{
+		return Err(err);
 	}
 	let limit = crate::http::buffer_limit(req);
 	let parsed = match req.body_mut().inspect(limit).await {
@@ -349,7 +440,7 @@ pub(crate) async fn maybe_convert_mcp_error<T>(
 		Ok(crate::http::BodyInspection::Partial(_)) | Err(_) => None,
 	};
 	let Some(request_id) = parsed.as_ref().and_then(streamablehttp::request_id) else {
-		return Err(ProxyResponse::Error(err));
+		return Err(err);
 	};
 	let was_tool_call =
 		parsed.as_ref().and_then(streamablehttp::message_method) == Some(CallToolRequestMethod::VALUE);
@@ -393,9 +484,20 @@ pub(crate) async fn maybe_convert_mcp_error<T>(
 			downstream_modern,
 		}
 		.into(),
+		ProxyError::ConcurrencyLimitExceeded { limit, in_flight } => Error::RateLimited {
+			request_id,
+			status: None,
+			message: Some(format!(
+				"concurrency limit exceeded: {in_flight} of {limit} requests in flight"
+			)),
+			headers: Box::new(crate::http::HeaderMap::new()),
+			was_tool_call,
+			downstream_modern,
+		}
+		.into(),
 		e => e,
 	};
-	Err(ProxyResponse::Error(converted))
+	Err(converted)
 }
 
 impl From<Error> for ProxyError {
@@ -697,15 +799,14 @@ impl MCPInfo {
 			.or_else(|| self.task.as_ref().map(MCPTask::name))
 	}
 
-	/// Like [`Self::resource_name`], but omits task IDs, which are unique per request and would
-	/// grow the metric label set without bound.
+	/// The tool or prompt name. Resource URIs and task IDs are omitted, as they would grow the
+	/// metric label set without bound.
 	pub fn metric_resource_name(&self) -> Option<&str> {
 		self
 			.tool
 			.as_ref()
 			.map(|tool| tool.name.as_str())
 			.or_else(|| self.prompt.as_ref().map(ResourceId::name))
-			.or_else(|| self.resource.as_ref().map(ResourceId::name))
 	}
 
 	pub fn set_tool(&mut self, target: String, name: String) {

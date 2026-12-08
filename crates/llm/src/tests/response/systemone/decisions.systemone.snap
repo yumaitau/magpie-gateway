@@ -7,9 +7,6 @@ info:
     refund:
       type: noul
       noul: 0.93
-    1_:
-      type: noul
-      noul: 0.81
     category:
       type: choice
       choice: damage
@@ -29,7 +26,9 @@ info:
       type: score
       score: 2
       legend:
-        "0": Low
+        "0":
+          label: Low
+          description: Can wait
         "1": Medium
         "2": High
       probabilities:
@@ -66,8 +65,8 @@ info:
         "probability": 0.93
       },
       {
-        "type": "predicate",
-        "probability": 0.81
+        "type": "refusal",
+        "name": null
       },
       {
         "type": "choice",

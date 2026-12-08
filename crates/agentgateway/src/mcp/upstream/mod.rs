@@ -11,6 +11,9 @@ use agent_core::prelude::AssertSize;
 pub(crate) use client::McpHttpClient;
 use itertools::Itertools;
 pub use openapi::ParseError as OpenAPIParseError;
+pub(crate) use openapi::{
+	OpenAPITools, get_server_prefix as openapi_server_prefix, parse_openapi_schema,
+};
 use opentelemetry::KeyValue;
 use rmcp::model::{
 	ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, ExtensionCapabilities,
@@ -31,6 +34,13 @@ use crate::telemetry::log::{SpanWriteOnDrop, SpanWriter};
 use crate::telemetry::metrics::{OutboundCallKind, OutboundCallLabels, OutboundCallSubtype};
 use crate::types::agent::{McpPrefixMode, McpServerOverrides, McpTargetSpec};
 use crate::*;
+
+// Fanout boxes one of these per target; separate limits keep one transport from masking
+// another. A larger future usually means some value is now held across an await.
+const STDIO_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
+const SSE_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
+const STREAMABLE_SEND_REQUEST_FUTURE_SIZE: usize = 6 * 1024;
+const OPENAPI_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct IncomingRequestContext {
@@ -202,6 +212,17 @@ pub enum UpstreamError {
 	Recv,
 }
 
+impl UpstreamError {
+	pub(super) fn is_client_bearer_token_rejection(&self) -> bool {
+		match self {
+			Self::Proxy(err) | Self::Http(mcp::ClientError::Proxy(err)) => {
+				err.is_client_bearer_token_rejection()
+			},
+			_ => false,
+		}
+	}
+}
+
 // UpstreamTarget defines a source for MCP information.
 #[derive(Debug)]
 pub(crate) enum Upstream {
@@ -212,6 +233,16 @@ pub(crate) enum Upstream {
 }
 
 impl Upstream {
+	/// Takes over `prev`'s connection state: upstream session, pinned endpoint, and open stream.
+	fn adopt(&mut self, prev: &Upstream) {
+		match (self, prev) {
+			(Upstream::McpStreamable(c), Upstream::McpStreamable(p)) => c.adopt(p),
+			(Upstream::McpSSE(c), Upstream::McpSSE(p)) => c.adopt(p),
+			(Upstream::OpenAPI(c), Upstream::OpenAPI(p)) => c.adopt(p),
+			_ => {},
+		}
+	}
+
 	pub fn get_session_state(&self) -> Option<http::sessionpersistence::MCPSession> {
 		match self {
 			Upstream::McpStreamable(c) => Some(c.get_session_state()),
@@ -346,15 +377,35 @@ impl Upstream {
 			}
 			ctx.stamp_trace_context(&mut request.request.get_meta_mut().0);
 			match &self {
-				Upstream::McpStdio(c) => Ok(mergestream::Messages::from(
-					Box::pin(c.send_message(request, &ctx).assert_size::<{ 6 * 1024 }>()).await?,
-				)),
+				Upstream::McpStdio(c) => {
+					// Match the HTTP upstreams: honor the backend request timeout, defaulting to 10s.
+					let timeout = ctx
+						.extensions()
+						.get::<http::filters::BackendRequestTimeout>()
+						.map_or(Duration::from_secs(10), |t| t.0);
+					let call = Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ STDIO_SEND_MESSAGE_FUTURE_SIZE }>(),
+					);
+					let response = tokio::time::timeout(timeout, call)
+						.await
+						.map_err(|_| ProxyError::UpstreamCallTimeout)??;
+					Ok(mergestream::Messages::from(response))
+				},
 				Upstream::McpSSE(c) => Ok(mergestream::Messages::from(
-					Box::pin(c.send_message(request, &ctx).assert_size::<{ 6 * 1024 }>()).await?,
+					Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ SSE_SEND_MESSAGE_FUTURE_SIZE }>(),
+					)
+					.await?,
 				)),
 				Upstream::McpStreamable(c) => {
 					let is_init = matches!(&request.request, &ClientRequest::InitializeRequest(_));
-					let res = Box::pin(c.send_request(request, &ctx).assert_size::<{ 6 * 1024 }>()).await?;
+					let res = Box::pin(
+						c.send_request(request, &ctx)
+							.assert_size::<{ STREAMABLE_SEND_REQUEST_FUTURE_SIZE }>(),
+					)
+					.await?;
 					if is_init {
 						let sid = match &res {
 							StreamableHttpPostResponse::Accepted => None,
@@ -365,9 +416,13 @@ impl Upstream {
 					}
 					res.try_into().map_err(Into::into)
 				},
-				Upstream::OpenAPI(c) => {
-					Ok(Box::pin(c.send_message(request, &ctx).assert_size::<{ 6 * 1024 }>()).await?)
-				},
+				Upstream::OpenAPI(c) => Ok(
+					Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ OPENAPI_SEND_MESSAGE_FUTURE_SIZE }>(),
+					)
+					.await?,
+				),
 			}
 		}
 		.await;
@@ -455,6 +510,16 @@ impl Upstream {
 	}
 }
 
+fn target_condition_passes(target: &McpTarget, ctx: &IncomingRequestContext) -> bool {
+	target.condition.as_ref().is_none_or(|condition| {
+		ctx
+			.clone()
+			.with_mcp_target(&target.name)
+			.executor()
+			.eval_bool(condition)
+	})
+}
+
 #[derive(Debug)]
 pub(crate) struct UpstreamGroup {
 	backend: McpBackendGroup,
@@ -463,7 +528,7 @@ pub(crate) struct UpstreamGroup {
 
 	// per-target set of capabilities; we record the capabilities from a legacy
 	// target's initialize response so a modern client can see them in discover.
-	extensions: RwLock<HashMap<Strng, ExtensionCapabilities>>,
+	extensions: Arc<RwLock<HashMap<Strng, ExtensionCapabilities>>>,
 
 	// If we have one target and prefixMode is not Always, names and URIs pass
 	// through unchanged and all calls route to this target.
@@ -484,10 +549,13 @@ impl UpstreamGroup {
 		self.all_targets_conditioned_out
 	}
 
+	/// Builds the group from the request's backend and policies. With `prev`, the session's
+	/// existing group, each target continues that group's upstream connection.
 	pub(crate) fn new_for_request(
 		client: PolicyClient,
 		mut backend: McpBackendGroup,
 		ctx: &IncomingRequestContext,
+		prev: Option<&UpstreamGroup>,
 	) -> Result<Self, mcp::Error> {
 		let client = PolicyClient::new(client.inputs.clone());
 		let is_multiplexing = backend.targets.len() != 1;
@@ -495,15 +563,9 @@ impl UpstreamGroup {
 			.then(|| backend.targets[0].name.to_string());
 		let configured_targets = backend.targets.len();
 		let all_targets_conditioned_out = configured_targets > 0 && {
-			backend.targets.retain(|target| {
-				target.condition.as_ref().is_none_or(|condition| {
-					ctx
-						.clone()
-						.with_mcp_target(&target.name)
-						.executor()
-						.eval_bool(condition)
-				})
-			});
+			backend
+				.targets
+				.retain(|target| target_condition_passes(target, ctx));
 			backend.targets.is_empty()
 		};
 		let mut s = Self {
@@ -513,12 +575,12 @@ impl UpstreamGroup {
 			backend,
 			client,
 			by_name: IndexMap::new(),
-			extensions: RwLock::new(HashMap::new()),
+			extensions: prev.map(|p| p.extensions.clone()).unwrap_or_default(),
 			default_target_name,
 			is_multiplexing,
 			all_targets_conditioned_out,
 		};
-		s.setup_connections()?;
+		s.setup_connections(prev)?;
 		if s.by_name.is_empty() {
 			if all_targets_conditioned_out {
 				return Ok(s);
@@ -534,12 +596,46 @@ impl UpstreamGroup {
 		Ok(s)
 	}
 
-	pub(crate) fn setup_connections(&mut self) -> Result<(), mcp::Error> {
+	/// Whether the session's target set still matches the target conditions evaluated against
+	/// this request. Only conditioned targets are compared, so unrelated config changes do not
+	/// invalidate existing sessions.
+	pub(crate) fn conditions_match(
+		&self,
+		backend: &McpBackendGroup,
+		ctx: &IncomingRequestContext,
+	) -> bool {
+		backend
+			.targets
+			.iter()
+			.filter(|target| target.condition.is_some())
+			.all(|target| {
+				let in_session = self.backend.targets.iter().any(|t| t.name == target.name);
+				in_session == target_condition_passes(target, ctx)
+			})
+	}
+
+	fn setup_connections(&mut self, prev: Option<&UpstreamGroup>) -> Result<(), mcp::Error> {
 		for tgt in &self.backend.targets {
 			debug!("initializing target: {}", tgt.name);
-			match self.setup_upstream(tgt.as_ref()) {
+			let prev = prev.and_then(|p| p.by_name.get(&tgt.name));
+			let transport = match prev {
+				// A stdio process is the connection itself.
+				Some(p)
+					if matches!(p.as_ref(), Upstream::McpStdio(_))
+						&& matches!(tgt.spec, McpTargetSpec::Stdio { .. }) =>
+				{
+					Ok(p.clone())
+				},
+				_ => self.setup_upstream(tgt.as_ref()).map(|mut transport| {
+					if let Some(p) = prev {
+						transport.adopt(p);
+					}
+					Arc::new(transport)
+				}),
+			};
+			match transport {
 				Ok(transport) => {
-					self.by_name.insert(tgt.name.clone(), Arc::new(transport));
+					self.by_name.insert(tgt.name.clone(), transport);
 				},
 				Err(e) => {
 					if self.failure_mode == FailureMode::FailOpen {
@@ -554,6 +650,29 @@ impl UpstreamGroup {
 			}
 		}
 		Ok(())
+	}
+
+	pub(crate) fn list_cache(&self, target_name: &str) -> Option<&crate::mcp::ListCache> {
+		self
+			.backend
+			.targets
+			.iter()
+			.find(|t| t.name.as_str() == target_name)
+			.and_then(|t| t.list_cache.as_ref())
+	}
+
+	/// Sends `request` to `target_name`, serving list requests from the target's list cache.
+	pub(crate) async fn stream(
+		&self,
+		target_name: &str,
+		con: &upstream::Upstream,
+		request: JsonRpcRequest<ClientRequest>,
+		ctx: &IncomingRequestContext,
+	) -> Result<mergestream::Messages, UpstreamError> {
+		match self.list_cache(target_name) {
+			Some(cache) => cache.stream(target_name, con, request, ctx).await,
+			None => con.generic_stream(target_name, request, ctx).await,
+		}
 	}
 
 	pub(crate) fn iter_named(&self) -> impl Iterator<Item = (Strng, Arc<upstream::Upstream>)> {
@@ -635,7 +754,9 @@ impl UpstreamGroup {
 					self.backend.stateful,
 					target.name.to_string(),
 				);
-				let client = sse::Client::new(upstream_client, path.into());
+				let client = sse::Client::new(upstream_client, path.into()).map_err(|e| {
+					mcp::Error::Unavailable(None, format!("invalid URI for target {}: {e}", target.name))
+				})?;
 
 				upstream::Upstream::McpSSE(client)
 			},
@@ -695,9 +816,6 @@ impl UpstreamGroup {
 				// Renamed for clarity
 				debug!("starting OpenAPI transport for target: {}", target.name);
 
-				let tools = openapi::parse_openapi_schema(&open.schema).map_err(mcp::Error::OpenAPI)?;
-				let prefix = openapi::get_server_prefix(&open.schema).map_err(mcp::Error::OpenAPI)?;
-
 				let http_client = McpHttpClient::new(
 					self.client.clone(),
 					target
@@ -710,8 +828,8 @@ impl UpstreamGroup {
 				);
 				upstream::Upstream::OpenAPI(Box::new(openapi::Handler::new(
 					http_client,
-					tools,  // From parse_openapi_schema
-					prefix, // From get_server_prefix
+					open.tools.clone(),
+					open.prefix.clone(),
 				)))
 			},
 		};
@@ -733,6 +851,16 @@ fn merge_extension_capabilities<'a>(
 		.map(|(k, advertisers)| {
 			let settings = if advertisers.iter().map(|(_, v)| v).all_equal() {
 				advertisers[0].1.clone()
+			} else if k == rmcp::model::SKILLS_EXTENSION_ID {
+				// Directory requests route by URI, so one target can provide this feature.
+				let mut settings = JsonObject::default();
+				if advertisers
+					.iter()
+					.any(|(_, v)| v.get("directoryRead").and_then(serde_json::Value::as_bool) == Some(true))
+				{
+					settings.insert("directoryRead".to_string(), true.into());
+				}
+				settings
 			} else {
 				warn!(
 					extension = %k,

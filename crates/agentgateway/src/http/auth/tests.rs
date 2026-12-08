@@ -390,6 +390,7 @@ async fn test_backend_auth_passthrough_happy_path() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -422,6 +423,7 @@ async fn test_backend_auth_key() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -457,6 +459,7 @@ async fn test_backend_auth_key_query_parameter() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -488,6 +491,7 @@ async fn test_backend_auth_key_default_sets_non_explicit_extension() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -523,6 +527,7 @@ async fn test_backend_auth_key_explicit_location_sets_explicit_extension() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -906,7 +911,7 @@ fn credential(name: &'static str, value: &str, prefix: Option<&str>) -> BackendA
 			name: ::http::HeaderName::from_static(name),
 			prefix: prefix.map(Into::into),
 		},
-		key: SecretString::new(value.to_string().into()).into(),
+		source: BackendAuthCredentialSource::Key(SecretString::new(value.to_string().into()).into()),
 	}
 }
 
@@ -921,6 +926,7 @@ async fn test_backend_auth_credentials_only_injects_all() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -964,6 +970,7 @@ async fn test_backend_auth_credential_with_prefix() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -998,13 +1005,14 @@ async fn test_backend_auth_credential_query_parameter() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
 
 	let credentials = vec![BackendAuthCredential {
 		location: AuthorizationLocation::QueryParameter { name: "key".into() },
-		key: SecretString::new("my-secret-key".into()).into(),
+		source: BackendAuthCredentialSource::Key(SecretString::new("my-secret-key".into()).into()),
 	}];
 
 	let auth = BackendAuth {
@@ -1022,6 +1030,136 @@ async fn test_backend_auth_credential_query_parameter() {
 }
 
 #[tokio::test]
+async fn test_backend_auth_gcp_credential_failure_rejects_request() {
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		::http::header::AUTHORIZATION,
+		::http::HeaderValue::from_static("Bearer caller-token"),
+	);
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let backend_info = BackendInfo {
+		call_target: Target::Address("0.0.0.0:80".parse().unwrap()),
+		target: BackendTarget::Backend {
+			name: Default::default(),
+			namespace: Default::default(),
+			section: None,
+			kind: None,
+		},
+		inputs: t.inputs(),
+	};
+	let auth = BackendAuth {
+		kind: None,
+		credentials: vec![BackendAuthCredential {
+			location: AuthorizationLocation::Header {
+				name: ::http::header::PROXY_AUTHORIZATION,
+				prefix: Some("Bearer ".into()),
+			},
+			source: BackendAuthCredentialSource::Gcp(GcpAuth::IdToken {
+				r#type: gcp::IdToken,
+				audience: Some("iap-client-id".to_string()),
+				credential: Some(gcp::GcpCredential::new_invalid(
+					"invalid credential".to_string(),
+				)),
+			}),
+		}],
+	};
+
+	let err = apply_backend_auth(&backend_info, &auth, &mut req)
+		.await
+		.expect_err("a failed gcp credential must reject the request");
+	assert!(matches!(
+		err,
+		ProxyError::BackendAuthenticationFailed(BackendAuthError::Local(_))
+	));
+	assert!(
+		req
+			.headers()
+			.get(::http::header::PROXY_AUTHORIZATION)
+			.is_none()
+	);
+	assert_eq!(
+		req.headers().get(::http::header::AUTHORIZATION).unwrap(),
+		"Bearer caller-token"
+	);
+}
+
+#[tokio::test]
+async fn test_backend_auth_gcp_credential_alongside_passthrough() {
+	use wiremock::matchers::{method, path};
+	use wiremock::{Mock, MockServer, ResponseTemplate};
+
+	let id_token = "gcp.id.token";
+	let server = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/token"))
+		.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+			"access_token": "gcp-access-token",
+			"id_token": id_token,
+			"expires_in": 3600,
+			"token_type": "Bearer",
+		})))
+		.expect(1..)
+		.mount(&server)
+		.await;
+	let credential = serde_json::json!({
+		"type": "authorized_user",
+		"client_id": "client-id",
+		"client_secret": "client-secret",
+		"refresh_token": "refresh-token",
+		"token_uri": format!("{}/token", server.uri()),
+	});
+
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.extensions_mut().insert(Claims {
+		inner: Map::new(),
+		jwt: SecretString::new("header.payload.signature".into()),
+	});
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let backend_info = BackendInfo {
+		call_target: Target::Address("0.0.0.0:80".parse().unwrap()),
+		target: BackendTarget::Backend {
+			name: Default::default(),
+			namespace: Default::default(),
+			section: None,
+			kind: None,
+		},
+		inputs: t.inputs(),
+	};
+	let auth = BackendAuth {
+		kind: Some(BackendAuthKind::Passthrough { location: None }),
+		credentials: vec![BackendAuthCredential {
+			location: AuthorizationLocation::Header {
+				name: ::http::header::PROXY_AUTHORIZATION,
+				prefix: Some("Bearer ".into()),
+			},
+			source: BackendAuthCredentialSource::Gcp(GcpAuth::IdToken {
+				r#type: gcp::IdToken,
+				audience: Some("iap-client-id".to_string()),
+				credential: Some(
+					gcp::GcpCredential::new(SecretString::from(credential.to_string()))
+						.expect("valid credential"),
+				),
+			}),
+		}],
+	};
+
+	apply_backend_auth(&backend_info, &auth, &mut req)
+		.await
+		.expect("apply backend auth");
+
+	let proxy_auth = req
+		.headers()
+		.get(::http::header::PROXY_AUTHORIZATION)
+		.expect("Proxy-Authorization must be set");
+	assert_eq!(proxy_auth.to_str().unwrap(), format!("Bearer {id_token}"));
+	assert!(proxy_auth.is_sensitive());
+	assert_eq!(
+		req.headers().get(::http::header::AUTHORIZATION).unwrap(),
+		"Bearer header.payload.signature"
+	);
+}
+
+#[tokio::test]
 async fn test_backend_auth_combined_key_and_credentials() {
 	let mut req = crate::http::Request::new(crate::http::Body::empty());
 	let t = setup_proxy_test("{}").expect("setup proxy inputs");
@@ -1032,6 +1170,7 @@ async fn test_backend_auth_combined_key_and_credentials() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1070,6 +1209,7 @@ async fn test_backend_auth_credentials_invalid_value_is_local() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1105,6 +1245,7 @@ async fn test_invalid_backend_auth_rejects_without_changing_request() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs: t.inputs(),
 	};
@@ -1199,6 +1340,7 @@ async fn test_backend_auth_credential_authorization_marks_explicit() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1231,6 +1373,7 @@ async fn test_backend_auth_credential_other_header_keeps_primary_marker() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1343,6 +1486,7 @@ async fn test_backend_auth_jwt_sign() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1407,6 +1551,7 @@ async fn test_backend_auth_jwt_sign_explicit_location() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1546,6 +1691,7 @@ async fn test_backend_auth_jwt_sign_rounds_up_sub_second_ttl() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1614,6 +1760,7 @@ async fn test_invalid_jwt_sign_rejects_before_request_mutation() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs: t.inputs(),
 	};
@@ -1680,6 +1827,7 @@ async fn test_backend_auth_jwt_sign_rsa() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};
@@ -1732,6 +1880,7 @@ async fn test_backend_auth_jwt_sign_rejects_ttl_that_overflows_exp() {
 			name: Default::default(),
 			namespace: Default::default(),
 			section: None,
+			kind: None,
 		},
 		inputs,
 	};

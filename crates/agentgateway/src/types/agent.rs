@@ -7,11 +7,11 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ::spiffe::TrustDomain;
 use anyhow::anyhow;
 use hashbrown::Equivalent;
 use heck::ToSnakeCase;
 use once_cell::sync::Lazy;
-use openapiv3::OpenAPI;
 use prometheus_client::encoding::EncodeLabelValue;
 use regex::Regex;
 use rustls::ServerConfig;
@@ -24,7 +24,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::control::caclient::CaClient;
-use crate::control::spiffe::SpiffeClient;
+use crate::control::spiffe::{SpiffeClient, normalize_trust_domains};
 use crate::http::auth::{BackendAuth, BackendAuthCredential, BackendAuthKind};
 use crate::http::authorization::RuleSet;
 use crate::http::backendtls::ResolvedBackendTLS;
@@ -34,6 +34,7 @@ use crate::http::{
 	timeout,
 };
 use crate::mcp::{FailureMode, McpAuthorization};
+use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
 use crate::store::RequestPolicy;
 use crate::telemetry::log::OrderedStringMap;
@@ -64,7 +65,7 @@ impl Bind {
 	}
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BindSnapshot {
 	#[cfg_attr(feature = "schema", schemars(flatten))]
@@ -114,7 +115,7 @@ impl std::ops::DerefMut for BindSnapshot {
 pub type BindKey = Strng;
 
 #[apply(schema_ser_schema!)]
-#[derive(Eq, PartialEq)]
+#[derive(Default)]
 pub struct Listener {
 	pub key: ListenerKey,
 	// User facing name
@@ -124,14 +125,37 @@ pub struct Listener {
 	/// Can be a wildcard
 	pub hostname: Strng,
 	pub protocol: ListenerProtocol,
+	/// Gateway phase traffic policies applied to all requests on the listener.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[cfg_attr(feature = "schema", schemars(with = "Vec<serde_json::Value>"))]
+	pub inline_policies: Vec<TrafficPolicy>,
+	/// If set, the listener's configuration is invalid, and every request on it fails.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub error: Option<Strng>,
 }
 
 impl Listener {
-	pub fn matches(&self, hostname: &str) -> bool {
-		self.hostname == hostname
-			|| self.hostname.is_empty()
-			|| (self.hostname.starts_with("*") && hostname.ends_with(&self.hostname[1..]))
+	/// Reports whether the parts of the listener that affect how it is served are equal.
+	/// Inline policies and the error are excluded: they are resolved per request, so changing them
+	/// must not restart the serving listener.
+	pub fn serving_eq(&self, other: &Self) -> bool {
+		self.key == other.key
+			&& self.name == other.name
+			&& self.hostname == other.hostname
+			&& self.protocol == other.protocol
 	}
+
+	pub fn matches(&self, hostname: &str) -> bool {
+		self.hostname.eq_ignore_ascii_case(hostname)
+			|| self.hostname.is_empty()
+			|| (self.hostname.starts_with("*")
+				&& ends_with_ignore_ascii_case(hostname, &self.hostname[1..]))
+	}
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+	s.len() >= suffix.len()
+		&& s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 type Alpns = Vec<Vec<u8>>;
@@ -226,8 +250,16 @@ pub struct ServerTLSConfig {
 enum ServerTlsCertificateSource {
 	Static,
 	DynamicCa,
-	IstioWorkload { mtls: bool, default_alpns: Alpns },
-	Spiffe { default_alpns: Alpns },
+	IstioWorkload {
+		mtls: bool,
+		default_alpns: Alpns,
+	},
+	Spiffe {
+		default_alpns: Alpns,
+		/// Federated trust domains (beyond the gateway's own) whose client SVIDs this listener
+		/// accepts; the local trust domain is always implicit.
+		additional_trust_domains: Vec<TrustDomain>,
+	},
 }
 
 impl Eq for ServerTLSConfig {}
@@ -385,9 +417,12 @@ impl ServerTLSConfig {
 	}
 
 	/// Serving identity sourced from the SPIFFE Workload API
-	pub fn spiffe(default_alpns: Alpns) -> Self {
+	pub fn spiffe(default_alpns: Alpns, additional_trust_domains: Vec<String>) -> Self {
 		Self {
-			source: ServerTlsCertificateSource::Spiffe { default_alpns },
+			source: ServerTlsCertificateSource::Spiffe {
+				default_alpns,
+				additional_trust_domains: normalize_trust_domains(&additional_trust_domains),
+			},
 			base_config: None,
 			inputs: None,
 			insecure_fallback_verifier: None,
@@ -416,12 +451,16 @@ impl ServerTLSConfig {
 			return Ok(Arc::new(cert.server_config(alpns, *mtls)?));
 		}
 
-		if let ServerTlsCertificateSource::Spiffe { default_alpns } = &self.source {
+		if let ServerTlsCertificateSource::Spiffe {
+			default_alpns,
+			additional_trust_domains,
+		} = &self.source
+		{
 			let spiffe = spiffe.ok_or_else(|| anyhow!("SPIFFE source is required for spiffe TLS"))?;
 			let alpns = tls
 				.and_then(|t| t.alpn.clone())
 				.unwrap_or_else(|| default_alpns.clone());
-			return Ok(spiffe.server_config(alpns)?);
+			return Ok(spiffe.server_config(alpns, additional_trust_domains.clone())?);
 		}
 
 		let inputs = match self.inputs.as_ref() {
@@ -697,10 +736,11 @@ pub fn parse_key(key: &[u8]) -> Result<PrivateKeyDer<'static>, anyhow::Error> {
 	}
 	parsed.ok_or_else(|| anyhow!("no key"))
 }
-#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, Eq, PartialEq, serde::Serialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub enum ListenerProtocol {
 	/// HTTP
+	#[default]
 	HTTP,
 	/// HTTPS, terminating TLS then treating as HTTP
 	HTTPS(ServerTLSConfig),
@@ -712,6 +752,10 @@ pub enum ListenerProtocol {
 }
 
 impl ListenerProtocol {
+	pub fn is_https(&self) -> bool {
+		matches!(self, ListenerProtocol::HTTPS(_))
+	}
+
 	pub async fn tls(
 		&self,
 		tls: Option<&frontend::TLS>,
@@ -860,9 +904,6 @@ pub struct RouteName {
 }
 
 impl RouteName {
-	pub fn as_route_name(&self) -> Strng {
-		strng::format!("{}/{}", self.namespace, self.name)
-	}
 	pub fn as_route_target_ref(&self) -> PolicyTargetRef {
 		PolicyTargetRef::Route {
 			name: self.name.as_ref(),
@@ -987,11 +1028,18 @@ pub struct ResourceName {
 	pub name: Strng,
 	/// Namespace scoping this resource, used in fully qualified `namespace/name` references.
 	pub namespace: Strng,
+	/// Resource kind, set when the same namespace/name can exist under multiple resource types.
+	#[serde(skip)]
+	pub kind: Option<Strng>,
 }
 
 impl ResourceName {
 	pub fn new(name: Strng, namespace: Strng) -> Self {
-		Self { name, namespace }
+		Self {
+			name,
+			namespace,
+			kind: None,
+		}
 	}
 }
 
@@ -1023,6 +1071,8 @@ pub enum BackendTarget {
 		namespace: Strng,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		section: Option<Strng>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		kind: Option<Strng>,
 	},
 	Service {
 		hostname: Strng,
@@ -1039,6 +1089,7 @@ pub enum BackendTargetRef<'a> {
 		name: &'a str,
 		namespace: &'a str,
 		section: Option<&'a str>,
+		kind: Option<&'a str>,
 	},
 	Service {
 		hostname: &'a str,
@@ -1055,10 +1106,12 @@ impl<'a> From<&'a BackendTarget> for BackendTargetRef<'a> {
 				name,
 				namespace,
 				section,
+				kind,
 			} => BackendTargetRef::Backend {
 				name,
 				namespace,
 				section: section.as_deref(),
+				kind: kind.as_deref(),
 			},
 			BackendTarget::Service {
 				hostname,
@@ -1078,11 +1131,15 @@ impl BackendTargetRef<'_> {
 	pub fn strip_section(&self) -> BackendTargetRef {
 		match self {
 			BackendTargetRef::Backend {
-				name, namespace, ..
+				name,
+				namespace,
+				kind,
+				..
 			} => BackendTargetRef::Backend {
 				name,
 				namespace,
 				section: None,
+				kind: *kind,
 			},
 			BackendTargetRef::Service {
 				namespace,
@@ -1280,9 +1337,17 @@ mod serde_path_regex {
 #[derive(Eq, PartialEq)]
 pub enum HostRedirect {
 	/// Replace the full authority, including host and optional port.
-	Full(Strng),
+	Full(
+		#[serde(serialize_with = "ser_display", deserialize_with = "de_parse")]
+		#[cfg_attr(feature = "schema", schemars(with = "String"))]
+		::http::uri::Authority,
+	),
 	/// Replace only the host and preserve the effective port.
-	Host(Strng),
+	Host(
+		#[serde(serialize_with = "ser_display", deserialize_with = "de_parse")]
+		#[cfg_attr(feature = "schema", schemars(with = "String"))]
+		::http::uri::Authority,
+	),
 	/// Replace only the port.
 	Port(NonZeroU16),
 	/// Use the selected backend host when possible.
@@ -1304,9 +1369,20 @@ pub enum HostRedirectOverride {
 #[derive(Eq, PartialEq)]
 pub enum PathRedirect {
 	/// Replace the full request path.
-	Full(Strng),
+	Full(#[serde(deserialize_with = "de_redirect_path")] Strng),
 	/// Replace only the matched path prefix.
-	Prefix(Strng),
+	Prefix(#[serde(deserialize_with = "de_redirect_path")] Strng),
+}
+
+fn de_redirect_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Strng, D::Error> {
+	let path = <std::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(d)?;
+	if !path.is_empty() && !path.starts_with('/') {
+		return Err(serde::de::Error::custom(format!(
+			"path {path:?} must start with '/'"
+		)));
+	}
+	::http::uri::PathAndQuery::try_from(path.as_ref()).map_err(serde::de::Error::custom)?;
+	Ok(strng::new(path))
 }
 
 #[apply(schema_ser_schema!)]
@@ -1566,14 +1642,26 @@ impl<'de> serde::Deserialize<'de> for SimpleBackendReferenceWithPolicies {
 	where
 		D: serde::Deserializer<'de>,
 	{
-		let (target, path) = deserialize_backend_reference(deserializer)?;
+		let ParsedBackendReference {
+			target,
+			path,
+			retry,
+		} = deserialize_backend_reference(deserializer)?;
 		if path.is_some() {
 			return Err(serde::de::Error::custom(
 				"backend URL paths are not supported",
 			));
 		}
+		reject_retry(retry)?;
 		Ok(target)
 	}
+}
+
+fn reject_retry<E: serde::de::Error>(retry: Option<Arc<retry::Policy>>) -> Result<(), E> {
+	if retry.is_some() {
+		return Err(E::custom("retry is not supported for this backend"));
+	}
+	Ok(())
 }
 
 /// A backend reference whose `host` URL may include a request path, such as `https://example.com/v1/route`.
@@ -1597,20 +1685,25 @@ impl<'de> serde::Deserialize<'de> for SimpleBackendReferenceWithPoliciesAndPath 
 	where
 		D: serde::Deserializer<'de>,
 	{
-		let (target, path) = deserialize_backend_reference(deserializer)?;
+		let ParsedBackendReference {
+			target,
+			path,
+			retry,
+		} = deserialize_backend_reference(deserializer)?;
+		reject_retry(retry)?;
 		Ok(Self { target, path })
 	}
 }
 
+struct ParsedBackendReference {
+	target: SimpleBackendReferenceWithPolicies,
+	path: Option<::http::uri::PathAndQuery>,
+	retry: Option<Arc<retry::Policy>>,
+}
+
 fn deserialize_backend_reference<'de, D>(
 	deserializer: D,
-) -> Result<
-	(
-		SimpleBackendReferenceWithPolicies,
-		Option<::http::uri::PathAndQuery>,
-	),
-	D::Error,
->
+) -> Result<ParsedBackendReference, D::Error>
 where
 	D: serde::Deserializer<'de>,
 {
@@ -1631,10 +1724,9 @@ where
 		#[serde(default)]
 		pub backend: Option<BackendKey>,
 
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		#[serde(deserialize_with = "crate::types::local::de_from_local_backend_policy")]
+		#[serde(default)]
 		/// Backend policies used when connecting to the service.
-		pub policies: Vec<BackendTrafficPolicy>,
+		pub policies: RetryableBackendPolicies,
 	}
 
 	let Input {
@@ -1642,7 +1734,10 @@ where
 		port,
 		host,
 		backend,
-		mut policies,
+		policies: RetryableBackendPolicies {
+			mut policies,
+			retry,
+		},
 	} = Input::deserialize(deserializer)?;
 
 	let service = match (name, port) {
@@ -1713,13 +1808,14 @@ where
 		));
 	}
 
-	Ok((
-		SimpleBackendReferenceWithPolicies {
+	Ok(ParsedBackendReference {
+		target: SimpleBackendReferenceWithPolicies {
 			target: Arc::new(target),
 			policies,
 		},
 		path,
-	))
+		retry,
+	})
 }
 
 impl SimpleBackendReferenceWithPolicies {
@@ -1728,6 +1824,155 @@ impl SimpleBackendReferenceWithPolicies {
 			target: self.target.clone(),
 			client,
 			policies: Arc::new(self.policies.clone()),
+		}
+	}
+}
+
+/// Boxed so the retry loop's state stays off the caller's future.
+pub type CalloutFuture<'a> = std::pin::Pin<
+	Box<dyn std::future::Future<Output = Result<crate::http::Response, ProxyError>> + Send + 'a>,
+>;
+
+/// Backend policies for an HTTP callout that supports `retry`. Retries replay the request, so
+/// `call` takes a buffered request body.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RetryableBackendPolicies {
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	policies: Vec<BackendTrafficPolicy>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	retry: Option<Arc<retry::Policy>>,
+}
+
+impl RetryableBackendPolicies {
+	pub fn new(policies: Vec<BackendTrafficPolicy>, retry: Option<Arc<retry::Policy>>) -> Self {
+		Self { policies, retry }
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.policies.is_empty() && self.retry.is_none()
+	}
+
+	pub fn has_retry(&self) -> bool {
+		self.retry.is_some()
+	}
+
+	/// Returns these policies rewritten by `f`, keeping the retry policy.
+	pub fn map_policies(
+		&self,
+		f: impl FnOnce(Vec<BackendTrafficPolicy>) -> Vec<BackendTrafficPolicy>,
+	) -> Self {
+		Self {
+			policies: f(self.policies.clone()),
+			retry: self.retry.clone(),
+		}
+	}
+
+	/// Calls `backend` with these policies, retrying under the retry policy.
+	pub fn call<'a>(
+		&'a self,
+		client: &'a PolicyClient,
+		backend: Backend,
+		req: ::http::Request<bytes::Bytes>,
+	) -> CalloutFuture<'a> {
+		let policies = &self.policies;
+		Box::pin(crate::http::retry::retry_callout(
+			req,
+			self.retry.as_deref(),
+			move |req| client.call_with_explicit_policies_list(req, backend.clone(), policies.clone()),
+		))
+	}
+
+	pub fn policies(&self) -> &[BackendTrafficPolicy] {
+		&self.policies
+	}
+
+	pub fn retry(&self) -> Option<&Arc<retry::Policy>> {
+		self.retry.as_ref()
+	}
+}
+
+impl From<Vec<BackendTrafficPolicy>> for RetryableBackendPolicies {
+	fn from(policies: Vec<BackendTrafficPolicy>) -> Self {
+		Self::new(policies, None)
+	}
+}
+
+/// A backend reference for an HTTP callout that supports `retry`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RetryableBackend {
+	#[serde(flatten)]
+	#[cfg_attr(
+		feature = "schema",
+		schemars(with = "crate::types::local::SimpleLocalBackend")
+	)]
+	pub target: Arc<SimpleBackendReference>,
+	#[serde(skip_serializing_if = "RetryableBackendPolicies::is_empty")]
+	#[cfg_attr(
+		feature = "schema",
+		schemars(with = "Option<crate::types::local::CalloutLocalBackendPolicies>")
+	)]
+	/// Backend policies used when connecting to the service.
+	pub policies: RetryableBackendPolicies,
+}
+
+impl<'de> serde::Deserialize<'de> for RetryableBackend {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let ParsedBackendReference {
+			target: SimpleBackendReferenceWithPolicies { target, policies },
+			path,
+			retry,
+		} = deserialize_backend_reference(deserializer)?;
+		if path.is_some() {
+			return Err(serde::de::Error::custom(
+				"backend URL paths are not supported",
+			));
+		}
+		Ok(Self {
+			target,
+			policies: RetryableBackendPolicies::new(policies, retry),
+		})
+	}
+}
+
+impl RetryableBackend {
+	/// Calls the target with its policies, retrying under the retry policy.
+	pub fn call<'a>(
+		&'a self,
+		client: &'a PolicyClient,
+		req: ::http::Request<bytes::Bytes>,
+	) -> CalloutFuture<'a> {
+		let target = &*self.target;
+		let policies = &self.policies.policies;
+		Box::pin(crate::http::retry::retry_callout(
+			req,
+			self.policies.retry.as_deref(),
+			move |req| client.call_reference_with_policies(req, target, policies),
+		))
+	}
+
+	/// A gRPC channel to the target. gRPC calls are not retried, so callers must reject a
+	/// configured retry when loading the config.
+	pub fn grpc_channel(&self, client: PolicyClient) -> GrpcReferenceChannel {
+		GrpcReferenceChannel {
+			target: self.target.clone(),
+			client,
+			policies: Arc::new(self.policies.policies.clone()),
+		}
+	}
+}
+
+impl From<SimpleBackendReferenceWithPolicies> for RetryableBackend {
+	fn from(
+		SimpleBackendReferenceWithPolicies { target, policies }: SimpleBackendReferenceWithPolicies,
+	) -> Self {
+		Self {
+			target,
+			policies: policies.into(),
 		}
 	}
 }
@@ -1751,15 +1996,11 @@ impl SimpleBackend {
 				namespace: svc.namespace.as_ref(),
 				port: Some(*port),
 			},
-			SimpleBackend::Opaque(name, _) => BackendTargetRef::Backend {
+			SimpleBackend::Opaque(name, _) | SimpleBackend::Aws(name, _) => BackendTargetRef::Backend {
 				name: name.name.as_ref(),
 				namespace: name.namespace.as_ref(),
 				section: None,
-			},
-			SimpleBackend::Aws(name, _) => BackendTargetRef::Backend {
-				name: name.name.as_ref(),
-				namespace: name.namespace.as_ref(),
-				section: None,
+				kind: name.kind.as_deref(),
 			},
 			SimpleBackend::Invalid => BackendTargetRef::Invalid,
 		}
@@ -1800,6 +2041,7 @@ impl Backend {
 				name: name.name.clone(),
 				namespace: name.namespace.clone(),
 				section: None,
+				kind: name.kind.clone(),
 			},
 			Backend::Invalid => BackendTarget::Invalid,
 		}
@@ -1822,6 +2064,7 @@ impl Backend {
 				name: name.name.as_ref(),
 				namespace: name.namespace.as_ref(),
 				section: None,
+				kind: name.kind.as_deref(),
 			},
 			Backend::Invalid => BackendTargetRef::Invalid,
 		}
@@ -1982,6 +2225,28 @@ pub struct McpTarget {
 	pub condition: Option<Arc<crate::cel::Expression>>,
 	#[serde(flatten)]
 	pub spec: McpTargetSpec,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub list_cache: Option<McpListCache>,
+	#[serde(skip)]
+	pub list_responses: crate::mcp::ListResponses,
+}
+
+/// Caching for list pages (`tools/list`, `prompts/list`, ...) that the server does not mark as
+/// cacheable for everyone: responses with `private` cache scope, `ttlMs: 0`, or no `ttlMs`.
+/// `ttlMs: 0` is what most SDKs send by default, so it is treated like a missing hint.
+/// Pages the server marks `public` with a positive `ttlMs` are always cached for that TTL.
+#[apply(schema!)]
+pub struct McpListCache {
+	/// How long to cache a response. Capped by the server's `ttlMs` when it is positive.
+	#[serde(with = "serde_dur")]
+	#[cfg_attr(feature = "schema", schemars(with = "String"))]
+	pub ttl: Duration,
+	/// CEL expression identifying who may share a cached response. Requests that evaluate to the
+	/// same string share entries; responses are not cached for requests where it does not
+	/// evaluate to a string. Use verified identity such as `jwt.sub`: a client-controlled value
+	/// such as a request header lets any client read another user's cached list. To share entries
+	/// across all requests, use a constant string such as `"'all'"`.
+	pub key: Arc<crate::cel::Expression>,
 }
 
 pub type McpTargetName = Strng;
@@ -2059,10 +2324,12 @@ pub struct OpenAPITarget {
 	pub backend: SimpleBackendReference,
 	#[serde(skip_serializing)]
 	#[cfg_attr(feature = "schema", schemars(with = "serde_json::value::RawValue"))]
-	pub schema: Arc<OpenAPI>,
+	pub(crate) tools: crate::mcp::OpenAPITools,
+	/// Path prepended to each operation path.
+	pub prefix: String,
 }
 
-#[derive(Debug, Clone, Default, Eq, PartialEq)]
+#[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[cfg_attr(
 	feature = "schema",
@@ -2115,7 +2382,7 @@ impl ListenerSet {
 			.inner
 			.values()
 			.filter(|l| filter(&l.protocol))
-			.find(|l| l.hostname == host)
+			.find(|l| l.hostname.eq_ignore_ascii_case(host))
 		{
 			trace!("found best match for {host} (exact)");
 			return Some(best.clone());
@@ -2126,7 +2393,7 @@ impl ListenerSet {
 			.filter(|l| {
 				filter(&l.protocol)
 					&& l.hostname.starts_with("*")
-					&& host.ends_with(&l.hostname.as_str()[1..])
+					&& ends_with_ignore_ascii_case(host, &l.hostname.as_str()[1..])
 			})
 			.max_by_key(|l| l.hostname.len())
 		{
@@ -2208,10 +2475,12 @@ impl<'a> From<&'a HostnameMatch> for HostnameMatchRef<'a> {
 
 impl From<Strng> for HostnameMatch {
 	fn from(s: Strng) -> Self {
+		// Hostnames are case-insensitive; requests are looked up lowercased.
+		let s = s.to_ascii_lowercase();
 		if let Some(s) = s.strip_prefix("*.") {
 			HostnameMatch::Wildcard(strng::new(s))
 		} else {
-			HostnameMatch::Exact(s.clone())
+			HostnameMatch::Exact(strng::new(s))
 		}
 	}
 }
@@ -2249,9 +2518,9 @@ impl HostnameMatch {
 	}
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone)]
 pub struct SingleRouteMatch {
-	key: RouteKey,
+	route: Arc<Route>,
 	index: usize,
 }
 
@@ -2289,12 +2558,12 @@ impl RouteSet {
 	pub fn get_hostname(
 		&self,
 		hnm: &HostnameMatchRef,
-	) -> impl Iterator<Item = (Arc<Route>, &RouteMatch)> {
-		self.inner.get(hnm).into_iter().flatten().flat_map(|rl| {
-			self
-				.all
-				.get(&rl.key)
-				.map(|r| (r.clone(), r.matches.get(rl.index).expect("corrupted state")))
+	) -> impl Iterator<Item = (&Arc<Route>, &RouteMatch)> {
+		self.inner.get(hnm).into_iter().flatten().map(|rl| {
+			(
+				&rl.route,
+				rl.route.matches.get(rl.index).expect("corrupted state"),
+			)
 		})
 	}
 
@@ -2307,26 +2576,28 @@ impl RouteSet {
 			self.remove(&r.key);
 		}
 		let r = Arc::new(r);
-		// Insert the route into all HashMap first so it's available during binary search
 		self.all.insert(r.key.clone(), r.clone());
 
 		for hostname_match in Self::hostname_matchers(&r) {
 			let v = self.inner.entry(hostname_match).or_default();
 			for (idx, m) in r.matches.iter().enumerate() {
 				let to_insert = v.binary_search_by(|existing| {
-					let have = self.all.get(&existing.key).expect("corrupted state");
-					let have_match = have.matches.get(existing.index).expect("corrupted state");
+					let have_match = existing
+						.route
+						.matches
+						.get(existing.index)
+						.expect("corrupted state");
 
 					cmp::Ordering::reverse(Self::compare_route(
 						(m, &r.key),
-						(have_match, &existing.key),
+						(have_match, &existing.route.key),
 					))
 				});
 				let insert_idx = to_insert.unwrap_or_else(|pos| pos);
 				v.insert(
 					insert_idx,
 					SingleRouteMatch {
-						key: r.key.clone(),
+						route: r.clone(),
 						index: idx,
 					},
 				);
@@ -2385,7 +2656,7 @@ impl RouteSet {
 			let entry = self
 				.inner
 				.entry(hostname_match)
-				.and_modify(|v| v.retain(|r| &r.key != key));
+				.and_modify(|v| v.retain(|r| &r.route.key != key));
 			match entry {
 				hashbrown::hash_map::Entry::Occupied(v) => {
 					if v.get().is_empty() {
@@ -2585,7 +2856,7 @@ impl PolicyInheritance {
 pub struct TracingConfig {
 	/// Backend that receives exported traces and policies used when connecting to it.
 	#[serde(flatten)]
-	pub target: SimpleBackendReferenceWithPolicies,
+	pub target: RetryableBackend,
 	/// Span attributes to add, keyed by attribute name.
 	#[serde(default)]
 	pub attributes: OrderedStringMap<Arc<cel::Expression>>,
@@ -2634,6 +2905,9 @@ pub struct TracingConfig {
 	/// OTLP protocol used to export traces. Defaults to HTTP.
 	#[serde(default)]
 	pub protocol: TracingProtocol,
+	/// Batching and queueing of exported spans.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub export: Option<crate::telemetry::otlp::OtlpExport>,
 }
 
 fn default_otlp_path() -> String {
@@ -2657,8 +2931,10 @@ where
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(crate::JsonSchema))]
 pub enum TracingProtocol {
+	/// Export over OTLP/gRPC.
 	#[default]
 	Grpc,
+	/// Export over OTLP/HTTP.
 	Http,
 }
 
@@ -2708,13 +2984,12 @@ impl AccessLogPolicy {
 		policy_client: crate::proxy::httpproxy::PolicyClient,
 	) -> anyhow::Result<&Arc<crate::telemetry::log::OtelAccessLogger>> {
 		self.logger.get_or_try_init(|| {
-			let target = &self.config.target;
 			let logger = crate::telemetry::log::OtelAccessLogger::new(
 				policy_client,
-				target.target.as_ref().clone(),
-				target.policies.clone(),
+				&self.config.target,
 				self.config.protocol,
-				self.config.path.clone(),
+				&self.config.path,
+				self.config.export.as_ref(),
 			)?;
 			Ok(Arc::new(logger))
 		})
@@ -2919,6 +3194,7 @@ pub enum TrafficPolicy {
 	AI(Arc<llm::Policy>),
 	Authorization(Authorization),
 	LocalRateLimit(RequestPolicy<crate::http::localratelimit::RateLimits>),
+	ConcurrencyLimit(RequestPolicy<crate::http::concurrencylimit::ConcurrencyLimits>),
 	RemoteRateLimit(RequestPolicy<remoteratelimit::RemoteRateLimit>),
 	ExtAuthz(RequestPolicy<ext_authz::ExtAuthz>),
 	SubstrateEgress(RequestPolicy<crate::http::substrate::SubstrateEgress>),
@@ -2927,6 +3203,7 @@ pub enum TrafficPolicy {
 	JwtAuth(RequestPolicy<JwtAuthentication>),
 	Oidc(RequestPolicy<crate::http::oidc::OidcPolicy>),
 	BasicAuth(RequestPolicy<crate::http::basicauth::BasicAuthentication>),
+	#[serde(rename = "apiKey")]
 	APIKey(RequestPolicy<crate::http::apikey::APIKeyAuthentication>),
 	Budget(RequestPolicy<crate::http::budget::BudgetPolicy>),
 	Transformation(RequestPolicy<crate::http::transformation_cel::Transformation>),
@@ -2940,6 +3217,7 @@ pub enum TrafficPolicy {
 	RequestMirror(Vec<filters::RequestMirror>),
 	DirectResponse(RequestPolicy<filters::DirectResponse>),
 	Buffer(RequestPolicy<http::buffer::Buffer>),
+	Compression(RequestPolicy<http::compression::Compression>),
 	#[serde(rename = "cors")]
 	CORS(RequestPolicy<http::cors::Cors>),
 }
@@ -3049,20 +3327,20 @@ impl store::RequestPolicyTrait for JwtAuthentication {
 		client: &crate::proxy::httpproxy::PolicyClient,
 		log: &mut crate::telemetry::log::RequestLog,
 		req: &mut crate::http::Request,
-	) -> Result<crate::http::PolicyResponse, crate::proxy::ProxyResponse> {
+	) -> Result<crate::http::PolicyResponse, ProxyError> {
 		if let Some(auth) = &self.mcp {
 			if !crate::mcp::auth::is_well_known_endpoint(req.uri().path()) {
 				self.jwt.apply(Some(log), req).await.map_err(|e| {
-					crate::proxy::ProxyResponse::from(crate::mcp::auth::create_auth_required_response(
+					crate::mcp::auth::create_auth_required_response(
 						crate::proxy::ProxyError::JwtAuthenticationFailure(e),
 						req,
 						auth,
-					))
+					)
 				})?;
 			}
 
 			if let Some(resp) = crate::mcp::auth::handle_mcp_request(req, auth, client).await? {
-				return Err(crate::proxy::ProxyResponse::DirectResponse(Box::new(resp)));
+				return Err(ProxyError::direct_response(resp));
 			}
 			return Ok(crate::http::PolicyResponse::default());
 		}
@@ -3071,8 +3349,7 @@ impl store::RequestPolicyTrait for JwtAuthentication {
 			.jwt
 			.apply(Some(log), req)
 			.await
-			.map_err(crate::proxy::ProxyError::JwtAuthenticationFailure)
-			.map_err(crate::proxy::ProxyResponse::from)?;
+			.map_err(crate::proxy::ProxyError::JwtAuthenticationFailure)?;
 		Ok(crate::http::PolicyResponse::default())
 	}
 
@@ -3305,6 +3582,10 @@ impl TryFrom<&str> for Target {
 		if let Some(path) = hostport.strip_prefix("unix:") {
 			return Ok(Target::UnixSocket(PathBuf::from(path)));
 		}
+		// Handles bracketed IPv6 (e.g. [::1]:80), which a plain split on ':' cannot.
+		if let Ok(addr) = hostport.parse::<SocketAddr>() {
+			return Ok(Target::Address(addr));
+		}
 		let Some((host, port)) = hostport.split_once(":") else {
 			anyhow::bail!("invalid host:port: {hostport}");
 		};
@@ -3315,12 +3596,11 @@ impl TryFrom<&str> for Target {
 
 impl Display for Target {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let str = match self {
-			Target::Address(addr) => addr.to_string(),
-			Target::Hostname(hostname, port) => format!("{hostname}:{port}"),
-			Target::UnixSocket(path) => format!("unix:{}", path.display()),
-		};
-		write!(f, "{str}")
+		match self {
+			Target::Address(addr) => write!(f, "{addr}"),
+			Target::Hostname(hostname, port) => write!(f, "{hostname}:{port}"),
+			Target::UnixSocket(path) => write!(f, "unix:{}", path.display()),
+		}
 	}
 }
 
@@ -3390,6 +3670,30 @@ pub mod defaults {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn spiffe_listener_normalizes_trust_domains_at_config_load() {
+		let config = ServerTLSConfig::spiffe(
+			vec![],
+			["Z.example", "bad domain", "", "a_example", "z.EXAMPLE"]
+				.map(String::from)
+				.to_vec(),
+		);
+		let ServerTlsCertificateSource::Spiffe {
+			additional_trust_domains,
+			..
+		} = config.source
+		else {
+			panic!("expected SPIFFE listener TLS");
+		};
+		assert_eq!(
+			additional_trust_domains,
+			[
+				TrustDomain::new("a_example").unwrap(),
+				TrustDomain::new("z.example").unwrap(),
+			]
+		);
+	}
 
 	#[cfg(feature = "fips")]
 	fn fips_test_certificate() -> (Vec<u8>, Vec<u8>) {
@@ -3714,6 +4018,15 @@ InvalidKeyData
 		// Ensure hostname:port still works
 		let target = Target::try_from("example.com:443").unwrap();
 		assert!(matches!(target, Target::Hostname(h, 443) if h.as_str() == "example.com"));
+	}
+
+	#[test]
+	fn test_target_ipv6_roundtrip() {
+		let target = Target::try_from("[::1]:8080").unwrap();
+		assert!(matches!(target, Target::Address(addr) if addr.to_string() == "[::1]:8080"));
+		let json = serde_json::to_value(&target).unwrap();
+		let target: Target = serde_json::from_value(json).unwrap();
+		assert_eq!(target.to_string(), "[::1]:8080");
 	}
 
 	#[test]
@@ -4065,6 +4378,7 @@ jwtValidationOptions:
 				name: "test-aws",
 				namespace: "ns",
 				section: None,
+				kind: None,
 			}
 		);
 	}
@@ -4145,6 +4459,7 @@ jwtValidationOptions:
 			name: ListenerName::default(),
 			hostname: strng::new(hostname),
 			protocol,
+			..Default::default()
 		}
 	}
 

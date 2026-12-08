@@ -120,6 +120,8 @@ fn provider_preset_from_proto(
 		ProviderPreset::Meta => Ok(llm::custom::ProviderPreset::Meta),
 		ProviderPreset::Perplexity => Ok(llm::custom::ProviderPreset::Perplexity),
 		ProviderPreset::Typesafe => Ok(llm::custom::ProviderPreset::Typesafe),
+		ProviderPreset::Nebius => Ok(llm::custom::ProviderPreset::Nebius),
+		ProviderPreset::Coreweave => Ok(llm::custom::ProviderPreset::Coreweave),
 		ProviderPreset::Unspecified => Err(ProtoError::Generic(format!(
 			"AI backend provider at index {provider_idx} requires a provider preset"
 		))),
@@ -388,6 +390,7 @@ impl TryFrom<proto::agent::tls_config::KeyExchangeGroup>
 			proto::agent::tls_config::KeyExchangeGroup::P256 => Ok(Kx::P256),
 			proto::agent::tls_config::KeyExchangeGroup::P384 => Ok(Kx::P384),
 			proto::agent::tls_config::KeyExchangeGroup::X25519Mlkem768 => Ok(Kx::X25519_MLKEM768),
+			proto::agent::tls_config::KeyExchangeGroup::Mlkem1024 => Ok(Kx::MLKEM1024),
 		}
 	}
 }
@@ -445,7 +448,7 @@ fn server_tls_config_from_proto(
 					.to_string(),
 			);
 		}
-		return ServerTLSConfig::spiffe(default_alpns);
+		return ServerTLSConfig::spiffe(default_alpns, value.spiffe_additional_trust_domains.clone());
 	}
 
 	if certificate_source == proto::agent::tls_config::CertificateSource::DynamicCa {
@@ -705,6 +708,7 @@ fn convert_route_type(proto_rt: i32, diagnostics: &mut Diagnostics) -> llm::Rout
 		Ok(ProtoRT::Realtime) => llm::RouteType::Realtime,
 		Ok(ProtoRT::Rerank) => llm::RouteType::Rerank,
 		Ok(ProtoRT::Decisions) => llm::RouteType::Decisions,
+		Ok(ProtoRT::SystemOne) => llm::RouteType::SystemOne,
 		Ok(ProtoRT::GenerateContent) => llm::RouteType::GenerateContent,
 		Ok(ProtoRT::GeminiCountTokens) => llm::RouteType::GeminiCountTokens,
 		Err(_) => {
@@ -888,6 +892,13 @@ fn convert_provider_format(
 		Ok(ProtoFormat::Rerank) => Ok(llm::custom::ProviderFormat::Rerank),
 		Ok(ProtoFormat::Decisions) => Ok(llm::custom::ProviderFormat::Decisions),
 		Ok(ProtoFormat::SystemOne) => Ok(llm::custom::ProviderFormat::SystemOne),
+		Ok(ProtoFormat::Transcription) => Ok(llm::custom::ProviderFormat::Transcription),
+		Ok(ProtoFormat::Speech) => Ok(llm::custom::ProviderFormat::Speech),
+		Ok(ProtoFormat::AudioTranslation) => Ok(llm::custom::ProviderFormat::AudioTranslation),
+		Ok(ProtoFormat::ImageGeneration) => Ok(llm::custom::ProviderFormat::ImageGeneration),
+		Ok(ProtoFormat::ImageEdit) => Ok(llm::custom::ProviderFormat::ImageEdit),
+		Ok(ProtoFormat::ImageVariation) => Ok(llm::custom::ProviderFormat::ImageVariation),
+		Ok(ProtoFormat::Ocr) => Ok(llm::custom::ProviderFormat::Ocr),
 		Err(_) => Err(ProtoError::Generic(format!(
 			"AI backend custom provider at index {provider_idx} has unknown supported format value {proto_format}"
 		))),
@@ -930,19 +941,75 @@ fn convert_content_scopes(
 fn header_modifier_from_proto(
 	headers: &proto::agent::HeaderModifier,
 ) -> http::filters::HeaderModifier {
-	http::filters::HeaderModifier {
-		add: headers
-			.add
-			.iter()
-			.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-			.collect(),
-		set: headers
-			.set
-			.iter()
-			.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-			.collect(),
-		remove: headers.remove.iter().map(strng::new).collect(),
+	let mut modifier = http::filters::HeaderModifier::default();
+	let mut convert = || -> Result<(), ProtoError> {
+		for h in &headers.add {
+			modifier
+				.add
+				.push((h.name.as_str().try_into()?, h.value.as_str().try_into()?));
+		}
+		for h in &headers.set {
+			modifier
+				.set
+				.push((h.name.as_str().try_into()?, h.value.as_str().try_into()?));
+		}
+		for h in &headers.remove {
+			modifier.remove.push(h.as_str().try_into()?);
+		}
+		Ok(())
+	};
+	if let Err(e) = convert() {
+		modifier.invalid = Some(strng::new(e.to_string()));
 	}
+	modifier
+}
+
+fn request_redirect_from_proto(
+	rr: &proto::agent::RequestRedirect,
+) -> Result<http::filters::RequestRedirect, ProtoError> {
+	let port = default_as_none(rr.port)
+		.map(|p| {
+			u16::try_from(p)
+				.ok()
+				.and_then(NonZeroU16::new)
+				.ok_or_else(|| ProtoError::Generic(format!("invalid redirect port {p}")))
+		})
+		.transpose()?;
+	Ok(http::filters::RequestRedirect {
+		scheme: default_as_none(rr.scheme.as_str())
+			.map(Scheme::try_from)
+			.transpose()?,
+		authority: match (default_as_none(rr.host.as_str()), port) {
+			(Some(h), Some(p)) => Some(HostRedirect::Full(format!("{h}:{p}").try_into()?)),
+			(_, Some(p)) => Some(HostRedirect::Port(p)),
+			(Some(h), _) => Some(HostRedirect::Host(h.try_into()?)),
+			(None, None) => None,
+		},
+		path: match &rr.path {
+			Some(proto::agent::request_redirect::Path::Full(f)) => {
+				Some(PathRedirect::Full(strng::new(f)))
+			},
+			Some(proto::agent::request_redirect::Path::Prefix(f)) => {
+				Some(PathRedirect::Prefix(strng::new(f)))
+			},
+			None => None,
+		},
+		status: default_as_none(rr.status)
+			.map(|i| StatusCode::from_u16(i as u16))
+			.transpose()?,
+	})
+}
+
+fn request_mirrors_from_proto(
+	m: &proto::agent::RequestMirrors,
+) -> Vec<http::filters::RequestMirror> {
+	m.mirrors
+		.iter()
+		.map(|m| http::filters::RequestMirror {
+			backend: resolve_simple_reference(m.backend.as_ref()),
+			percentage: m.percentage / 100.0,
+		})
+		.collect()
 }
 
 fn convert_backend_ai_policy(
@@ -978,14 +1045,11 @@ fn convert_backend_ai_policy(
 						llm::policy::RequestGuardKind::Regex(convert_regex_rules(rr, diagnostics))
 					},
 					Kind::Webhook(wh) => {
-						llm::policy::RequestGuardKind::Webhook(convert_webhook(wh, diagnostics)?)
+						llm::policy::RequestGuardKind::Webhook(convert_webhook(wh, diagnostics, false)?)
 					},
 					Kind::OpenaiModeration(m) => {
-						let pols = m
-							.inline_policies
-							.iter()
-							.map(|policy| backend_policy_from_proto(policy, diagnostics))
-							.collect::<Result<Vec<_>, _>>()?;
+						let pols =
+							retryable_backend_policies_from_proto(&m.inline_policies, diagnostics, false)?;
 						let md = llm::policy::Moderation {
 							model: m.model.as_deref().map(strng::new),
 							action: convert_reject_audit(m.action),
@@ -995,11 +1059,8 @@ fn convert_backend_ai_policy(
 						llm::policy::RequestGuardKind::OpenAIModeration(md)
 					},
 					Kind::GoogleModelArmor(gma) => {
-						let pols = gma
-							.inline_policies
-							.iter()
-							.map(|policy| backend_policy_from_proto(policy, diagnostics))
-							.collect::<Result<Vec<_>, _>>()?;
+						let pols =
+							retryable_backend_policies_from_proto(&gma.inline_policies, diagnostics, false)?;
 						llm::policy::RequestGuardKind::GoogleModelArmor(llm::policy::GoogleModelArmor {
 							template_id: strng::new(&gma.template_id),
 							project_id: strng::new(&gma.project_id),
@@ -1010,11 +1071,8 @@ fn convert_backend_ai_policy(
 						})
 					},
 					Kind::BedrockGuardrails(bg) => {
-						let pols = bg
-							.inline_policies
-							.iter()
-							.map(|policy| backend_policy_from_proto(policy, diagnostics))
-							.collect::<Result<Vec<_>, _>>()?;
+						let pols =
+							retryable_backend_policies_from_proto(&bg.inline_policies, diagnostics, false)?;
 						llm::policy::RequestGuardKind::BedrockGuardrails(llm::policy::BedrockGuardrails {
 							guardrail_identifier: strng::new(&bg.identifier),
 							guardrail_version: strng::new(&bg.version),
@@ -1025,29 +1083,11 @@ fn convert_backend_ai_policy(
 						})
 					},
 					Kind::AzureContentSafety(acs) => {
-						let pols = acs
-							.inline_policies
-							.iter()
-							.map(|policy| backend_policy_from_proto(policy, diagnostics))
-							.collect::<Result<Vec<_>, _>>()?;
-						llm::policy::RequestGuardKind::AzureContentSafety(llm::policy::AzureContentSafety {
-							endpoint: strng::new(&acs.endpoint),
-							action: convert_reject_audit(acs.action),
-							failure_mode: Default::default(),
-							policies: pols,
-							cached_azure_auth: Default::default(),
-							analyze_text: Some(llm::policy::AnalyzeTextConfig {
-								severity_threshold: acs.severity_threshold,
-								api_version: acs.api_version.as_ref().map(strng::new),
-								blocklist_names: if acs.blocklist_names.is_empty() {
-									None
-								} else {
-									Some(acs.blocklist_names.clone())
-								},
-								halt_on_blocklist_hit: acs.halt_on_blocklist_hit,
-							}),
-							detect_jailbreak: None,
-						})
+						let pols =
+							retryable_backend_policies_from_proto(&acs.inline_policies, diagnostics, false)?;
+						llm::policy::RequestGuardKind::AzureContentSafety(convert_azure_content_safety(
+							acs, pols,
+						))
 					},
 				};
 				Ok(llm::policy::RequestGuard {
@@ -1079,14 +1119,11 @@ fn convert_backend_ai_policy(
 					llm::policy::ResponseGuardKind::Regex(convert_regex_rules(rr, diagnostics))
 				},
 				response_guard::Kind::Webhook(wh) => {
-					llm::policy::ResponseGuardKind::Webhook(convert_webhook(wh, diagnostics).ok()?)
+					llm::policy::ResponseGuardKind::Webhook(convert_webhook(wh, diagnostics, true).ok()?)
 				},
 				response_guard::Kind::GoogleModelArmor(gma) => {
-					let pols = gma
-						.inline_policies
-						.iter()
-						.filter_map(|p| backend_policy_from_proto(p, diagnostics).ok())
-						.collect::<Vec<_>>();
+					let pols =
+						retryable_backend_policies_from_proto(&gma.inline_policies, diagnostics, true).ok()?;
 					llm::policy::ResponseGuardKind::GoogleModelArmor(llm::policy::GoogleModelArmor {
 						template_id: strng::new(&gma.template_id),
 						project_id: strng::new(&gma.project_id),
@@ -1097,11 +1134,8 @@ fn convert_backend_ai_policy(
 					})
 				},
 				response_guard::Kind::BedrockGuardrails(bg) => {
-					let pols = bg
-						.inline_policies
-						.iter()
-						.filter_map(|p| backend_policy_from_proto(p, diagnostics).ok())
-						.collect::<Vec<_>>();
+					let pols =
+						retryable_backend_policies_from_proto(&bg.inline_policies, diagnostics, true).ok()?;
 					llm::policy::ResponseGuardKind::BedrockGuardrails(llm::policy::BedrockGuardrails {
 						guardrail_identifier: strng::new(&bg.identifier),
 						guardrail_version: strng::new(&bg.version),
@@ -1112,29 +1146,12 @@ fn convert_backend_ai_policy(
 					})
 				},
 				response_guard::Kind::AzureContentSafety(acs) => {
-					let pols = acs
-						.inline_policies
-						.iter()
-						.filter_map(|p| backend_policy_from_proto(p, diagnostics).ok())
-						.collect::<Vec<_>>();
-					llm::policy::ResponseGuardKind::AzureContentSafety(llm::policy::AzureContentSafety {
-						endpoint: strng::new(&acs.endpoint),
-						action: convert_reject_audit(acs.action),
-						failure_mode: Default::default(),
-						policies: pols,
-						cached_azure_auth: Default::default(),
-						analyze_text: Some(llm::policy::AnalyzeTextConfig {
-							severity_threshold: acs.severity_threshold,
-							api_version: acs.api_version.as_ref().map(strng::new),
-							blocklist_names: if acs.blocklist_names.is_empty() {
-								None
-							} else {
-								Some(acs.blocklist_names.clone())
-							},
-							halt_on_blocklist_hit: acs.halt_on_blocklist_hit,
-						}),
-						detect_jailbreak: None,
-					})
+					let pols =
+						retryable_backend_policies_from_proto(&acs.inline_policies, diagnostics, true).ok()?;
+					let mut acs = convert_azure_content_safety(acs, pols);
+					// Jailbreak detection only applies to requests.
+					acs.detect_jailbreak = None;
+					llm::policy::ResponseGuardKind::AzureContentSafety(acs)
 				},
 			};
 			let scope = match convert_content_scopes(&reqp.scope, llm::policy::default_response_scope) {
@@ -1240,18 +1257,53 @@ fn convert_backend_ai_policy(
 
 fn backend_auth_credentials_from_proto(
 	credentials: Vec<proto::agent::BackendAuthCredential>,
+	diagnostics: &mut Diagnostics,
 ) -> Result<Vec<crate::http::auth::BackendAuthCredential>, ProtoError> {
+	use proto::agent::backend_auth_credential::Source;
 	credentials
 		.into_iter()
 		.map(|c| {
 			let location = optional_authorization_location(c.location.as_ref())?
 				.ok_or(ProtoError::MissingRequiredField)?;
-			Ok(crate::http::auth::BackendAuthCredential {
-				location,
-				key: secrecy::SecretString::from(c.value).into(),
-			})
+			let source = match c.source.unwrap_or(Source::Value(String::new())) {
+				Source::Value(value) => {
+					auth::BackendAuthCredentialSource::Key(secrecy::SecretString::from(value).into())
+				},
+				Source::Gcp(g) => {
+					auth::BackendAuthCredentialSource::Gcp(gcp_auth_from_proto(g, diagnostics))
+				},
+			};
+			Ok(crate::http::auth::BackendAuthCredential { location, source })
 		})
 		.collect()
+}
+
+fn gcp_auth_from_proto(g: proto::agent::Gcp, diagnostics: &mut Diagnostics) -> GcpAuth {
+	use proto::agent::gcp;
+	let credential =
+		g.credential.map(
+			|credential| match auth::gcp::GcpCredential::new(credential.into()) {
+				Ok(credential) => credential,
+				Err(error) => {
+					let reason = auth::gcp::sanitize_credential_error(&error);
+					diagnostics.add_warning(format!(
+						"GCP credential is invalid; requests using this policy will be rejected: {reason}"
+					));
+					auth::gcp::GcpCredential::new_invalid(reason)
+				},
+			},
+		);
+	match g.token_type {
+		None | Some(gcp::TokenType::AccessToken(gcp::AccessToken {})) => GcpAuth::AccessToken {
+			r#type: Some(auth::gcp::AccessToken),
+			credential,
+		},
+		Some(gcp::TokenType::IdToken(gcp::IdToken { audience })) => GcpAuth::IdToken {
+			r#type: auth::gcp::IdToken,
+			audience,
+			credential,
+		},
+	}
 }
 
 fn jwt_sign_from_proto(
@@ -1294,8 +1346,8 @@ fn backend_auth_kind_from_proto(
 	s: proto::agent::BackendAuthPolicy,
 	diagnostics: &mut Diagnostics,
 ) -> Result<Option<BackendAuthKind>, ProtoError> {
+	use proto::agent::azure_explicit_config;
 	use proto::agent::azure_managed_identity_credential::user_assigned_identity;
-	use proto::agent::{azure_explicit_config, gcp};
 	Ok(Some(match s.kind {
 		Some(proto::agent::backend_auth_policy::Kind::Passthrough(p)) => BackendAuthKind::Passthrough {
 			location: optional_authorization_location(p.authorization_location.as_ref())?,
@@ -1305,30 +1357,7 @@ fn backend_auth_kind_from_proto(
 			location: optional_authorization_location(k.authorization_location.as_ref())?,
 		},
 		Some(proto::agent::backend_auth_policy::Kind::Gcp(g)) => {
-			let credential =
-				g.credential.map(
-					|credential| match auth::gcp::GcpCredential::new(credential.into()) {
-						Ok(credential) => credential,
-						Err(error) => {
-							let reason = auth::gcp::sanitize_credential_error(&error);
-							diagnostics.add_warning(format!(
-								"GCP credential is invalid; requests using this policy will be rejected: {reason}"
-							));
-							auth::gcp::GcpCredential::new_invalid(reason)
-						},
-					},
-				);
-			BackendAuthKind::Gcp(match g.token_type {
-				None | Some(gcp::TokenType::AccessToken(gcp::AccessToken {})) => GcpAuth::AccessToken {
-					r#type: Some(auth::gcp::AccessToken),
-					credential,
-				},
-				Some(gcp::TokenType::IdToken(gcp::IdToken { audience })) => GcpAuth::IdToken {
-					r#type: auth::gcp::IdToken,
-					audience,
-					credential,
-				},
-			})
+			BackendAuthKind::Gcp(gcp_auth_from_proto(g, diagnostics))
 		},
 		Some(proto::agent::backend_auth_policy::Kind::Aws(a)) => {
 			let service_name = if a.service_name.is_empty() {
@@ -1341,9 +1370,8 @@ fn backend_auth_kind_from_proto(
 			} else {
 				Some(a.region.clone())
 			};
-			let assume_role = a
-				.assume_role
-				.map(|assume_role| -> Result<_, ProtoError> {
+			let assume_role = match a.assume_role {
+				Some(assume_role) => {
 					let tags = assume_role
 						.tags
 						.into_iter()
@@ -1407,15 +1435,28 @@ fn backend_auth_kind_from_proto(
 							.map_err(|e| ProtoError::Generic(format!("assumeRole externalId: {e}")))?;
 						Some(assume_role.external_id)
 					};
-					Ok(auth::AwsAssumeRole {
+					let tags = match auth::aws::AwsSessionTags::try_new(tags) {
+						Ok(tags) => tags,
+						Err(error) => {
+							let reason = error.to_string();
+							diagnostics.add_warning(format!(
+								"AWS session tags are invalid; requests using this policy will be rejected: {reason}"
+							));
+							return Ok(Some(BackendAuthKind::Invalid {
+								kind: "aws",
+								reason,
+							}));
+						},
+					};
+					Some(auth::AwsAssumeRole {
 						role_arn: assume_role.role_arn,
 						session_name,
-						tags: auth::aws::AwsSessionTags::try_new(tags)
-							.map_err(|e| ProtoError::Generic(e.to_string()))?,
+						tags,
 						external_id,
 					})
-				})
-				.transpose()?;
+				},
+				None => None,
+			};
 			let aws_auth = match a.kind {
 				Some(proto::agent::aws::Kind::ExplicitConfig(config)) => {
 					if assume_role.is_some() {
@@ -1631,6 +1672,12 @@ impl Listener {
 				.into(),
 			hostname: s.hostname.clone().into(),
 			protocol,
+			inline_policies: s
+				.traffic_policies
+				.iter()
+				.map(|policy| traffic_policy_from_proto(policy, diagnostics))
+				.collect::<Result<Vec<_>, _>>()?,
+			error: s.error.as_deref().map(strng::new),
 		};
 		Ok((l, strng::new(&s.bind_key)))
 	}
@@ -1770,30 +1817,26 @@ impl ModelRoute {
 						.collect::<Result<Vec<_>, _>>()?,
 				};
 				ModelRouteKind::Concrete(llm::model_router::ModelRoute {
+					route_key: Some(strng::new(&s.key)),
 					discovery: concrete.discovery_provider.as_ref().and_then(|provider| {
-						if !name.contains('*')
-							|| llm_policy
-								.overrides
-								.as_ref()
-								.is_some_and(|p| p.contains_key("model"))
-							|| llm_policy
-								.final_transformations
-								.as_ref()
-								.is_some_and(|p| p.contains_key("model"))
-						{
-							return None;
-						}
-						let transformation = match llm_policy
-							.transformations
+						// Invalid providers are reported by the backend carrying the same config.
+						let provider_config = concrete
+							.discovery_provider_config
 							.as_ref()
-							.and_then(|p| p.get("model"))
-						{
-							Some(expression) => llm::model_transform::reverse_model_transformation(expression)?,
-							None => llm::model_transform::ModelTransformation::Identity,
-						};
-						Some(llm::discovery::ModelDiscovery {
-							provider: strng::new(provider),
-							transformation,
+							.and_then(|p| ai_provider_from_proto(p, 0).ok())
+							.map(|(provider, _)| provider);
+						llm::discovery::ModelDiscovery::new(
+							strng::new(provider),
+							provider_config.as_ref().and_then(|p| p.override_model()),
+							llm_policy
+								.transformations
+								.as_ref()
+								.and_then(|p| p.get("model"))
+								.map(AsRef::as_ref),
+						)
+						.map(|d| llm::discovery::ModelDiscovery {
+							provider_config,
+							..d
 						})
 					}),
 					id: None,
@@ -1826,6 +1869,7 @@ impl ModelRoute {
 									model: target.model.clone(),
 									weight: target.weight as usize,
 									invalid: target.invalid,
+									route: target.route.as_deref().map(strng::new),
 								})
 								.collect(),
 						)
@@ -1854,6 +1898,7 @@ impl ModelRoute {
 									)
 								}),
 								invalid: target.invalid,
+								route: target.route.as_deref().map(strng::new),
 							});
 						}
 						llm::model_router::VirtualModelRouting::Conditional(targets)
@@ -1933,6 +1978,7 @@ impl ModelRoute {
 								},
 								None => llm::router_callout::VirtualModelCalloutFailureMode::FailClosed,
 							},
+							fallback_route: callout.fallback_route.as_deref().map(strng::new),
 							cache,
 							cache_store: None,
 						};
@@ -1947,6 +1993,7 @@ impl ModelRoute {
 								target: resolve_reference(failover.backend.as_ref()).into(),
 								inline_policies: vec![],
 							},
+							targets: vec![],
 						}
 					},
 					None => {
@@ -2030,11 +2077,123 @@ fn openai_moderation_config_from_proto(
 	Ok(llm::openai::ModerationConfigParam { mode })
 }
 
+/// Converts an AI backend provider, returning the preset it was built from, if any.
+fn ai_provider_from_proto(
+	provider_config: &proto::agent::ai_backend::Provider,
+	provider_idx: usize,
+) -> Result<(AIProvider, Option<llm::custom::ProviderPreset>), ProtoError> {
+	use proto::agent::ai_backend::provider;
+	let mut preset = None;
+	let mut provider = match &provider_config.provider {
+		Some(provider::Provider::Openai(openai)) => {
+			let moderation = openai
+				.moderation
+				.as_ref()
+				.map(openai_moderation_from_proto)
+				.transpose()?;
+			AIProvider::OpenAI(llm::openai::Provider {
+				model_override: openai.model.as_deref().map(strng::new),
+				moderation,
+			})
+		},
+		Some(provider::Provider::Copilot(copilot)) => AIProvider::Copilot(llm::copilot::Provider {
+			model_override: copilot.model.as_deref().map(strng::new),
+		}),
+		Some(provider::Provider::Gemini(gemini)) => AIProvider::Gemini(llm::gemini::Provider {
+			model_override: gemini.model.as_deref().map(strng::new),
+		}),
+		Some(provider::Provider::Vertex(vertex)) => AIProvider::Vertex(llm::vertex::Provider {
+			model_override: vertex.model.as_deref().map(strng::new),
+			region: (!vertex.region.is_empty()).then(|| strng::new(&vertex.region)),
+			project_id: strng::new(&vertex.project_id),
+		}),
+		Some(provider::Provider::Anthropic(anthropic)) => {
+			AIProvider::Anthropic(llm::anthropic::Provider {
+				model_override: anthropic.model.as_deref().map(strng::new),
+			})
+		},
+		Some(provider::Provider::Bedrock(bedrock)) => AIProvider::bedrock(llm::bedrock::Provider {
+			model_override: bedrock.model.as_deref().map(strng::new),
+			region: strng::new(&bedrock.region),
+			guardrail_identifier: bedrock.guardrail_identifier.as_deref().map(strng::new),
+			guardrail_version: bedrock.guardrail_version.as_deref().map(strng::new),
+			endpoint_preference: match bedrock.endpoint_preference() {
+				proto::agent::ai_backend::BedrockEndpointPreference::MantlePreferred => {
+					llm::bedrock::BedrockEndpointPreference::MantlePreferred
+				},
+				proto::agent::ai_backend::BedrockEndpointPreference::MantleOnly => {
+					llm::bedrock::BedrockEndpointPreference::MantleOnly
+				},
+				proto::agent::ai_backend::BedrockEndpointPreference::RuntimeOnly => {
+					llm::bedrock::BedrockEndpointPreference::RuntimeOnly
+				},
+				_ => llm::bedrock::BedrockEndpointPreference::RuntimePreferred,
+			},
+		}),
+		Some(provider::Provider::Azure(azure)) => {
+			let resource_type = match azure.resource_type() {
+				proto::agent::ai_backend::AzureResourceType::Foundry => {
+					llm::azure::AzureResourceType::Foundry
+				},
+				_ => llm::azure::AzureResourceType::OpenAI,
+			};
+			AIProvider::azure(llm::azure::Provider {
+				model_override: azure.model.as_deref().map(strng::new),
+				resource_name: strng::new(&azure.resource_name),
+				resource_type,
+				api_version: azure.api_version.as_deref().map(strng::new),
+				project_name: azure.project_name.as_deref().map(strng::new),
+			})
+		},
+		Some(provider::Provider::Azureopenai(_)) => {
+			return Err(ProtoError::Generic(format!(
+				"AI backend provider at index {provider_idx} uses deprecated azureOpenAI format; use azure instead"
+			)));
+		},
+		Some(provider::Provider::Custom(custom)) => {
+			if custom.formats.is_empty() {
+				return Err(ProtoError::Generic(format!(
+					"AI backend custom provider at index {provider_idx} must specify at least one format"
+				)));
+			}
+			let formats = custom
+				.formats
+				.iter()
+				.map(|format| convert_provider_format_config(format, provider_idx))
+				.collect::<Result<Vec<_>, _>>()?;
+			AIProvider::Custom(llm::custom::Provider {
+				model_override: custom.model.as_deref().map(strng::new),
+				provider_override: custom.provider_override.as_deref().map(strng::new),
+				formats,
+			})
+		},
+		Some(provider::Provider::ProviderPreset(provider_preset)) => {
+			let provider_preset = proto::agent::ai_backend::ProviderPreset::try_from(*provider_preset)
+				.map_err(|_| {
+					ProtoError::Generic(format!(
+						"AI backend provider at index {provider_idx} has an unknown provider preset {provider_preset}"
+					))
+				})?;
+			let provider_preset = provider_preset_from_proto(provider_preset, provider_idx)?;
+			preset = Some(provider_preset);
+			AIProvider::Custom(provider_preset.provider(None))
+		},
+		None => {
+			return Err(ProtoError::Generic(format!(
+				"AI backend provider at index {provider_idx} is required"
+			)));
+		},
+	};
+	if let Some(model_override) = provider_config.model_override.as_deref() {
+		override_ai_provider_model(&mut provider, model_override);
+	}
+	Ok((provider, preset))
+}
+
 pub(crate) fn backend_with_policies_from_proto(
 	s: &proto::agent::Backend,
 	diagnostics: &mut Diagnostics,
 ) -> Result<BackendWithPolicies, ProtoError> {
-	use proto::agent::ai_backend::provider;
 	use proto::agent::backend;
 	let pols = s
 		.inline_policies
@@ -2090,107 +2249,7 @@ pub(crate) fn backend_with_policies_from_proto(
 						.iter()
 						.map(|policy| backend_policy_from_proto(policy, diagnostics))
 						.collect::<Result<Vec<_>, _>>()?;
-					let mut preset = None;
-					let mut provider = match &provider_config.provider {
-						Some(provider::Provider::Openai(openai)) => {
-							let moderation = openai
-								.moderation
-								.as_ref()
-								.map(openai_moderation_from_proto)
-								.transpose()?;
-							AIProvider::OpenAI(llm::openai::Provider {
-								model_override: openai.model.as_deref().map(strng::new),
-								moderation,
-							})
-						},
-						Some(provider::Provider::Gemini(gemini)) => AIProvider::Gemini(llm::gemini::Provider {
-							model_override: gemini.model.as_deref().map(strng::new),
-						}),
-						Some(provider::Provider::Vertex(vertex)) => AIProvider::Vertex(llm::vertex::Provider {
-							model_override: vertex.model.as_deref().map(strng::new),
-							region: (!vertex.region.is_empty()).then(|| strng::new(&vertex.region)),
-							project_id: strng::new(&vertex.project_id),
-						}),
-						Some(provider::Provider::Anthropic(anthropic)) => {
-							AIProvider::Anthropic(llm::anthropic::Provider {
-								model_override: anthropic.model.as_deref().map(strng::new),
-							})
-						},
-						Some(provider::Provider::Bedrock(bedrock)) => {
-							AIProvider::bedrock(llm::bedrock::Provider {
-								model_override: bedrock.model.as_deref().map(strng::new),
-								region: strng::new(&bedrock.region),
-								guardrail_identifier: bedrock.guardrail_identifier.as_deref().map(strng::new),
-								guardrail_version: bedrock.guardrail_version.as_deref().map(strng::new),
-								endpoint_preference: match bedrock.endpoint_preference() {
-									proto::agent::ai_backend::BedrockEndpointPreference::MantlePreferred => {
-										llm::bedrock::BedrockEndpointPreference::MantlePreferred
-									},
-									proto::agent::ai_backend::BedrockEndpointPreference::MantleOnly => {
-										llm::bedrock::BedrockEndpointPreference::MantleOnly
-									},
-									proto::agent::ai_backend::BedrockEndpointPreference::RuntimeOnly => {
-										llm::bedrock::BedrockEndpointPreference::RuntimeOnly
-									},
-									_ => llm::bedrock::BedrockEndpointPreference::RuntimePreferred,
-								},
-							})
-						},
-						Some(provider::Provider::Azure(azure)) => {
-							let resource_type = match azure.resource_type() {
-								proto::agent::ai_backend::AzureResourceType::Foundry => {
-									llm::azure::AzureResourceType::Foundry
-								},
-								_ => llm::azure::AzureResourceType::OpenAI,
-							};
-							AIProvider::azure(llm::azure::Provider {
-								model_override: azure.model.as_deref().map(strng::new),
-								resource_name: strng::new(&azure.resource_name),
-								resource_type,
-								api_version: azure.api_version.as_deref().map(strng::new),
-								project_name: azure.project_name.as_deref().map(strng::new),
-							})
-						},
-						Some(provider::Provider::Azureopenai(_)) => {
-							return Err(ProtoError::Generic(format!(
-								"AI backend provider at index {provider_idx} uses deprecated azureOpenAI format; use azure instead"
-							)));
-						},
-						Some(provider::Provider::Custom(custom)) => {
-							if custom.formats.is_empty() {
-								return Err(ProtoError::Generic(format!(
-									"AI backend custom provider at index {provider_idx} must specify at least one format"
-								)));
-							}
-							let formats = custom
-								.formats
-								.iter()
-								.map(|format| convert_provider_format_config(format, provider_idx))
-								.collect::<Result<Vec<_>, _>>()?;
-							AIProvider::Custom(llm::custom::Provider {
-								model_override: custom.model.as_deref().map(strng::new),
-								provider_override: custom.provider_override.as_deref().map(strng::new),
-								formats,
-							})
-						},
-						Some(provider::Provider::ProviderPreset(provider_preset)) => {
-							let provider_preset = proto::agent::ai_backend::ProviderPreset::try_from(*provider_preset)
-								.map_err(|_| ProtoError::Generic(format!(
-									"AI backend provider at index {provider_idx} has an unknown provider preset {provider_preset}"
-								)))?;
-							let provider_preset = provider_preset_from_proto(provider_preset, provider_idx)?;
-							preset = Some(provider_preset);
-							AIProvider::Custom(provider_preset.provider(None))
-						},
-						None => {
-							return Err(ProtoError::Generic(format!(
-								"AI backend provider at index {provider_idx} is required"
-							)));
-						},
-					};
-					if let Some(model_override) = provider_config.model_override.as_deref() {
-						override_ai_provider_model(&mut provider, model_override);
-					}
+					let (provider, preset) = ai_provider_from_proto(provider_config, provider_idx)?;
 
 					let provider_name = if provider_config.name.is_empty() {
 						strng::literal!("default")
@@ -2339,6 +2398,15 @@ fn mcp_target_from_proto(
 				})
 			},
 		},
+		list_cache: s.list_cache.as_ref().map(|lc| McpListCache {
+			ttl: lc.ttl.map(convert_duration).unwrap_or_default(),
+			key: permissive_cel_expression_arc(
+				diagnostics,
+				format!("mcp target {} list cache key", s.name),
+				&lc.key,
+			),
+		}),
+		list_responses: Default::default(),
 	})
 }
 
@@ -2555,7 +2623,7 @@ fn backend_policy_from_proto(
 		}),
 		Some(bps::Kind::BackendTls(btls)) => {
 			let mode = bps::backend_tls::VerificationMode::try_from(btls.verification)?;
-			let tls = http::backendtls::ResolvedBackendTLS {
+			let resolved = http::backendtls::ResolvedBackendTLS {
 				cert: btls.cert.clone(),
 				key: btls.key.clone(),
 				root: btls.root.clone(),
@@ -2572,16 +2640,29 @@ fn backend_policy_from_proto(
 					&btls.key_exchange_groups,
 					diagnostics,
 				),
+				cert_path: btls.cert_path.as_ref().map(Into::into),
+				key_path: btls.key_path.as_ref().map(Into::into),
+				root_path: btls.root_path.as_ref().map(Into::into),
 				spiffe: bps::backend_tls::CertificateSource::try_from(btls.certificate_source)
 					.unwrap_or_default()
 					== bps::backend_tls::CertificateSource::Spiffe,
-			}
-			.try_into()
-			.map_err(|e| ProtoError::Generic(e.to_string()))?;
+			};
+			let metadata = http::backendtls::BackendTLSInfo::from_resolved(&resolved);
+			// A rejected policy must not leave the backend reachable in plaintext.
+			let tls = resolved.try_into().unwrap_or_else(|e| {
+				diagnostics.add_warning(format!(
+					"invalid backend TLS policy, requests to the backend will fail: {e}"
+				));
+				http::backendtls::BackendTLS {
+					hostname_override: None,
+					source: http::backendtls::BackendTLSSource::Invalid(strng::new(e.to_string())),
+					metadata,
+				}
+			});
 			BackendTrafficPolicy::BackendTLS(tls)
 		},
 		Some(bps::Kind::Auth(auth)) => {
-			let credentials = backend_auth_credentials_from_proto(auth.credentials.clone())?;
+			let credentials = backend_auth_credentials_from_proto(auth.credentials.clone(), diagnostics)?;
 			let auth_kind = backend_auth_kind_from_proto(auth.clone(), diagnostics)?;
 			if auth_kind.is_none() && credentials.is_empty() {
 				return Err(ProtoError::MissingRequiredField);
@@ -2613,74 +2694,117 @@ fn backend_policy_from_proto(
 			BackendTrafficPolicy::Transformation(Arc::new(transformation_from_proto(tp, diagnostics)?))
 		},
 		Some(bps::Kind::RequestHeaderModifier(rhm)) => {
-			BackendTrafficPolicy::RequestHeaderModifier(http::filters::HeaderModifier {
-				add: rhm
-					.add
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				set: rhm
-					.set
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				remove: rhm.remove.iter().map(strng::new).collect(),
-			})
+			BackendTrafficPolicy::RequestHeaderModifier(header_modifier_from_proto(rhm))
 		},
 		Some(bps::Kind::ResponseHeaderModifier(rhm)) => {
-			BackendTrafficPolicy::ResponseHeaderModifier(Arc::new(http::filters::HeaderModifier {
-				add: rhm
-					.add
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				set: rhm
-					.set
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				remove: rhm.remove.iter().map(strng::new).collect(),
-			}))
+			BackendTrafficPolicy::ResponseHeaderModifier(Arc::new(header_modifier_from_proto(rhm)))
 		},
 		Some(bps::Kind::RequestRedirect(rr)) => {
-			BackendTrafficPolicy::RequestRedirect(http::filters::RequestRedirect {
-				scheme: default_as_none(rr.scheme.as_str())
-					.map(Scheme::try_from)
-					.transpose()?,
-				authority: match (default_as_none(rr.host.as_str()), default_as_none(rr.port)) {
-					(Some(h), Some(p)) => Some(HostRedirect::Full(strng::format!("{h}:{p}"))),
-					(_, Some(p)) => Some(HostRedirect::Port(NonZeroU16::new(p as u16).unwrap())),
-					(Some(h), _) => Some(HostRedirect::Host(strng::new(h))),
-					(None, None) => None,
-				},
-				path: match &rr.path {
-					Some(proto::agent::request_redirect::Path::Full(f)) => {
-						Some(PathRedirect::Full(strng::new(f)))
-					},
-					Some(proto::agent::request_redirect::Path::Prefix(f)) => {
-						Some(PathRedirect::Prefix(strng::new(f)))
-					},
-					None => None,
-				},
-				status: default_as_none(rr.status)
-					.map(|i| StatusCode::from_u16(i as u16))
-					.transpose()?,
-			})
+			BackendTrafficPolicy::RequestRedirect(request_redirect_from_proto(rr)?)
 		},
-		Some(bps::Kind::UrlRewrite(ur)) => BackendTrafficPolicy::UrlRewrite(ur.into()),
+		Some(bps::Kind::UrlRewrite(ur)) => BackendTrafficPolicy::UrlRewrite(ur.try_into()?),
 		Some(bps::Kind::RequestMirror(m)) => {
-			let mirrors = m
-				.mirrors
-				.iter()
-				.map(|m| http::filters::RequestMirror {
-					backend: resolve_simple_reference(m.backend.as_ref()),
-					percentage: m.percentage / 100.0,
-				})
-				.collect::<Vec<_>>();
+			let mirrors = request_mirrors_from_proto(m);
 			BackendTrafficPolicy::RequestMirror(mirrors)
 		},
 		Some(bps::Kind::Health(h)) => BackendTrafficPolicy::Health(convert_health(h, diagnostics)),
+		Some(bps::Kind::Retry(_)) => {
+			return Err(ProtoError::Generic(
+				"retry is not supported for this backend".to_string(),
+			));
+		},
 		None => return Err(ProtoError::MissingRequiredField),
+	})
+}
+
+/// Converts the inline policies of an HTTP callout that supports retries. With `skip_invalid`,
+/// a policy that fails to convert is dropped instead of failing the whole list.
+fn retryable_backend_policies_from_proto(
+	specs: &[proto::agent::BackendPolicySpec],
+	diagnostics: &mut Diagnostics,
+	skip_invalid: bool,
+) -> Result<RetryableBackendPolicies, ProtoError> {
+	let mut policies = Vec::new();
+	let mut retry = None;
+	for spec in specs {
+		let converted = match &spec.kind {
+			Some(proto::agent::backend_policy_spec::Kind::Retry(r)) => {
+				retry_from_proto(r, diagnostics).map(|r| retry = Some(Arc::new(r)))
+			},
+			_ => backend_policy_from_proto(spec, diagnostics).map(|p| policies.push(p)),
+		};
+		if let Err(e) = converted
+			&& !skip_invalid
+		{
+			return Err(e);
+		}
+	}
+	Ok(RetryableBackendPolicies::new(policies, retry))
+}
+
+fn otlp_export_from_proto(
+	e: &proto::agent::frontend_policy_spec::OtlpExport,
+) -> Result<crate::telemetry::otlp::OtlpExport, ProtoError> {
+	use std::num::{NonZeroU32, NonZeroUsize};
+
+	use crate::telemetry::otlp::{OtlpExport, OtlpExportBatch, OtlpExportQueue};
+	let bytes =
+		|b: Option<u64>| b.and_then(|b| NonZeroUsize::new(usize::try_from(b).unwrap_or(usize::MAX)));
+	Ok(OtlpExport {
+		batch: e
+			.batch
+			.as_ref()
+			.map(|b| {
+				Ok::<_, ProtoError>(OtlpExportBatch {
+					max_records: b.max_records.and_then(NonZeroU32::new),
+					max_bytes: bytes(b.max_bytes),
+					interval: b.interval.map(|d| d.try_into()).transpose()?,
+				})
+			})
+			.transpose()?,
+		queue: e.queue.as_ref().map(|q| OtlpExportQueue {
+			max_records: q.max_records.and_then(NonZeroU32::new),
+			max_bytes: bytes(q.max_bytes),
+		}),
+		concurrency: e.concurrency.and_then(NonZeroU32::new),
+	})
+}
+
+fn retry_from_proto(
+	r: &proto::agent::Retry,
+	diagnostics: &mut Diagnostics,
+) -> Result<http::retry::Policy, ProtoError> {
+	let attempts = r.attempts.map(|a| a.clamp(0, 255) as u8).unwrap_or(1);
+	let backoff = r.backoff.as_ref().map(|d| (*d).try_into()).transpose()?;
+	let codes = r
+		.retry_status_codes
+		.iter()
+		.map(|c| StatusCode::from_u16(*c as u16).map_err(|e| ProtoError::Generic(e.to_string())))
+		.collect::<Result<Vec<_>, _>>()?;
+	let precondition = if r.precondition.is_empty() {
+		None
+	} else {
+		Some(permissive_cel_expression_arc(
+			diagnostics,
+			"retry.precondition",
+			&r.precondition,
+		))
+	};
+	let condition = if r.condition.is_empty() {
+		None
+	} else {
+		Some(permissive_cel_expression_arc(
+			diagnostics,
+			"retry.condition",
+			&r.condition,
+		))
+	};
+	Ok(http::retry::Policy {
+		attempts,
+		backoff,
+		codes: codes.into_boxed_slice(),
+		precondition,
+		condition,
 	})
 }
 
@@ -2742,41 +2866,7 @@ fn traffic_policy_from_proto(
 				.map(|d| (*d).try_into())
 				.transpose()?,
 		}),
-		Some(tps::Kind::Retry(r)) => {
-			let attempts = std::num::NonZeroU8::new(r.attempts as u8)
-				.unwrap_or_else(|| std::num::NonZeroU8::new(1).unwrap());
-			let backoff = r.backoff.as_ref().map(|d| (*d).try_into()).transpose()?;
-			let codes = r
-				.retry_status_codes
-				.iter()
-				.map(|c| StatusCode::from_u16(*c as u16).map_err(|e| ProtoError::Generic(e.to_string())))
-				.collect::<Result<Vec<_>, _>>()?;
-			let precondition = if r.precondition.is_empty() {
-				None
-			} else {
-				Some(permissive_cel_expression_arc(
-					diagnostics,
-					"retry.precondition",
-					&r.precondition,
-				))
-			};
-			let condition = if r.condition.is_empty() {
-				None
-			} else {
-				Some(permissive_cel_expression_arc(
-					diagnostics,
-					"retry.condition",
-					&r.condition,
-				))
-			};
-			TrafficPolicy::Retry(http::retry::Policy {
-				attempts,
-				backoff,
-				codes: codes.into_boxed_slice(),
-				precondition,
-				condition,
-			})
-		},
+		Some(tps::Kind::Retry(r)) => TrafficPolicy::Retry(retry_from_proto(r, diagnostics)?),
 		Some(tps::Kind::Delay(d)) => TrafficPolicy::Delay(http::delay::Policy {
 			duration: permissive_cel_expression_arc(diagnostics, "delay.duration", &d.duration),
 		}),
@@ -2830,6 +2920,30 @@ fn traffic_policy_from_proto(
 			TrafficPolicy::LocalRateLimit(RequestPolicy::single(http::localratelimit::RateLimits(
 				rules,
 			)))
+		},
+		Some(tps::Kind::ConcurrencyLimit(cl)) => {
+			let rules = cl
+				.rules
+				.iter()
+				.enumerate()
+				.map(|(i, rule)| {
+					let key = rule
+						.key
+						.as_deref()
+						.filter(|k| !k.trim().is_empty())
+						.map(|k| {
+							permissive_cel_expression_arc(
+								diagnostics,
+								format!("concurrencyLimit.rules[{i}].key"),
+								k,
+							)
+						});
+					http::concurrencylimit::ConcurrencyLimit::new(rule.limit, key)
+				})
+				.collect::<Vec<_>>();
+			TrafficPolicy::ConcurrencyLimit(RequestPolicy::single(
+				http::concurrencylimit::ConcurrencyLimits(rules),
+			))
 		},
 		Some(tps::Kind::ExtAuthz(ea)) => TrafficPolicy::ExtAuthz(RequestPolicy::single(
 			external_auth_from_proto(ea, diagnostics)?,
@@ -3091,74 +3205,23 @@ fn traffic_policy_from_proto(
 			}))
 		},
 		Some(tps::Kind::RequestHeaderModifier(rhm)) => {
-			TrafficPolicy::RequestHeaderModifier(RequestPolicy::single(http::filters::HeaderModifier {
-				add: rhm
-					.add
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				set: rhm
-					.set
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				remove: rhm.remove.iter().map(strng::new).collect(),
-			}))
+			TrafficPolicy::RequestHeaderModifier(RequestPolicy::single(header_modifier_from_proto(rhm)))
 		},
 		Some(tps::Kind::ResponseHeaderModifier(rhm)) => {
-			TrafficPolicy::ResponseHeaderModifier(RequestPolicy::single(http::filters::HeaderModifier {
-				add: rhm
-					.add
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				set: rhm
-					.set
-					.iter()
-					.map(|h| (strng::new(&h.name), strng::new(&h.value)))
-					.collect(),
-				remove: rhm.remove.iter().map(strng::new).collect(),
-			}))
+			TrafficPolicy::ResponseHeaderModifier(RequestPolicy::single(header_modifier_from_proto(rhm)))
 		},
 		Some(tps::Kind::RequestRedirect(rr)) => {
-			TrafficPolicy::RequestRedirect(RequestPolicy::single(http::filters::RequestRedirect {
-				scheme: default_as_none(rr.scheme.as_str())
-					.map(Scheme::try_from)
-					.transpose()?,
-				authority: match (default_as_none(rr.host.as_str()), default_as_none(rr.port)) {
-					(Some(h), Some(p)) => Some(HostRedirect::Full(strng::format!("{h}:{p}"))),
-					(_, Some(p)) => Some(HostRedirect::Port(NonZeroU16::new(p as u16).unwrap())),
-					(Some(h), _) => Some(HostRedirect::Host(strng::new(h))),
-					(None, None) => None,
-				},
-				path: match &rr.path {
-					Some(proto::agent::request_redirect::Path::Full(f)) => {
-						Some(PathRedirect::Full(strng::new(f)))
-					},
-					Some(proto::agent::request_redirect::Path::Prefix(f)) => {
-						Some(PathRedirect::Prefix(strng::new(f)))
-					},
-					None => None,
-				},
-				status: default_as_none(rr.status)
-					.map(|i| StatusCode::from_u16(i as u16))
-					.transpose()?,
-			}))
+			TrafficPolicy::RequestRedirect(RequestPolicy::single(request_redirect_from_proto(rr)?))
 		},
-		Some(tps::Kind::UrlRewrite(ur)) => TrafficPolicy::UrlRewrite(RequestPolicy::single(ur.into())),
+		Some(tps::Kind::UrlRewrite(ur)) => {
+			TrafficPolicy::UrlRewrite(RequestPolicy::single(ur.try_into()?))
+		},
 		Some(tps::Kind::RequestMirror(m)) => {
-			let mirrors = m
-				.mirrors
-				.iter()
-				.map(|m| http::filters::RequestMirror {
-					backend: resolve_simple_reference(m.backend.as_ref()),
-					percentage: m.percentage / 100.0,
-				})
-				.collect::<Vec<_>>();
+			let mirrors = request_mirrors_from_proto(m);
 			TrafficPolicy::RequestMirror(mirrors)
 		},
 		Some(tps::Kind::DirectResponse(dr)) => {
-			TrafficPolicy::DirectResponse(RequestPolicy::single(http::filters::DirectResponse {
+			let dr = http::filters::DirectResponse {
 				body: bytes::Bytes::copy_from_slice(&dr.body),
 				body_expression: (!dr.body_expression.is_empty()).then(|| {
 					Arc::new(permissive_cel_expression(
@@ -3182,7 +3245,10 @@ fn traffic_policy_from_proto(
 					})
 					.collect::<Result<_, ProtoError>>()?,
 				status: StatusCode::from_u16(dr.status as u16)?,
-			}))
+			};
+			dr.validate()
+				.map_err(|e| ProtoError::Generic(e.to_string()))?;
+			TrafficPolicy::DirectResponse(RequestPolicy::single(dr))
 		},
 		Some(tps::Kind::Cors(c)) => TrafficPolicy::CORS(RequestPolicy::single(
 			http::cors::Cors::try_from(http::cors::CorsSerde {
@@ -3288,6 +3354,66 @@ fn traffic_policy_from_proto(
 			TrafficPolicy::Buffer(RequestPolicy::single(http::buffer::Buffer {
 				request: to_body(buffer.request),
 				response: to_body(buffer.response),
+			}))
+		},
+		Some(tps::Kind::Compression(compression)) => {
+			use proto::agent::traffic_policy_spec::compression::Algorithm;
+
+			use crate::http::compression::CompressionAlgorithm;
+
+			let algorithms = |values: &[i32]| -> Result<Vec<_>, ProtoError> {
+				if values.is_empty() {
+					return Err(ProtoError::Generic(
+						"compression algorithms must not be empty".to_string(),
+					));
+				}
+				values
+					.iter()
+					.map(|v| {
+						Ok(match Algorithm::try_from(*v)? {
+							Algorithm::Gzip => CompressionAlgorithm::Gzip,
+							Algorithm::Brotli => CompressionAlgorithm::Brotli,
+							Algorithm::Deflate => CompressionAlgorithm::Deflate,
+							Algorithm::Zstd => CompressionAlgorithm::Zstd,
+						})
+					})
+					.collect()
+			};
+			TrafficPolicy::Compression(RequestPolicy::single(http::compression::Compression {
+				response: compression
+					.response
+					.as_ref()
+					.map(|r| -> Result<_, ProtoError> {
+						Ok(http::compression::CompressionResponse {
+							compress: r
+								.compress
+								.as_ref()
+								.map(|c| -> Result<_, ProtoError> {
+									Ok(http::compression::ResponseCompression {
+										algorithms: algorithms(&c.algorithms)?,
+									})
+								})
+								.transpose()?,
+						})
+					})
+					.transpose()?,
+				request: compression
+					.request
+					.as_ref()
+					.map(|r| -> Result<_, ProtoError> {
+						Ok(http::compression::CompressionRequest {
+							decompress: r
+								.decompress
+								.as_ref()
+								.map(|d| -> Result<_, ProtoError> {
+									Ok(http::compression::RequestDecompression {
+										algorithms: algorithms(&d.algorithms)?,
+									})
+								})
+								.transpose()?,
+						})
+					})
+					.transpose()?,
 			}))
 		},
 		None => return Err(ProtoError::MissingRequiredField),
@@ -3420,7 +3546,8 @@ fn external_auth_from_proto(
 							diagnostics,
 							format!("traffic.extAuthz.http.metadata.{k}"),
 							v,
-						);
+						)
+						.without_response_attributes();
 						Ok::<_, ProtoError>((k.to_owned(), Arc::new(ve)))
 					})
 					.collect::<Result<_, _>>()?,
@@ -3428,12 +3555,12 @@ fn external_auth_from_proto(
 		};
 	let cache_store = cache
 		.as_ref()
-		.map(|cache| crate::http::ext_authz::cache_store(cache.max_entries))
+		.map(|cache| crate::http::expiring_cache::ExpiringCache::new(cache.max_entries))
 		.unwrap_or_else(crate::http::ext_authz::default_cache_store);
-	let policies = backend_policies_from_proto(&ea.inline_policies, diagnostics)?;
-	Ok(http::ext_authz::ExtAuthz {
+	let policies = retryable_backend_policies_from_proto(&ea.inline_policies, diagnostics, false)?;
+	let ext_authz = http::ext_authz::ExtAuthz {
 		protocol,
-		target: SimpleBackendReferenceWithPolicies {
+		target: RetryableBackend {
 			target: Arc::new(target),
 			policies,
 		},
@@ -3456,7 +3583,11 @@ fn external_auth_from_proto(
 		include_request_body,
 		cache,
 		cache_store,
-	})
+	};
+	ext_authz
+		.validate()
+		.map_err(|e| ProtoError::Generic(e.to_string()))?;
+	Ok(ext_authz)
 }
 
 fn convert_duration(d: prost_types::Duration) -> Duration {
@@ -3563,44 +3694,81 @@ fn frontend_policy_from_proto(
 	};
 
 	Ok(match &spec.kind {
-		Some(fps::Kind::Http(h)) => FrontendPolicy::HTTP(frontend::HTTP {
-			max_buffer_size: h.max_buffer_size.map(|v| v as usize),
-			http1_max_headers: h.http1_max_headers.map(|v| v as usize),
-			http1_idle_timeout: h
-				.http1_idle_timeout
-				.map(convert_duration)
-				.unwrap_or_else(crate::defaults::http1_idle_timeout),
-			http1_header_case: HttpHeaderCase::try_from(h.http1_header_case).map(|header_case| {
-				match header_case {
-					HttpHeaderCase::Lowercase => frontend::HTTPHeaderCase::Lowercase,
-					HttpHeaderCase::Preserve => frontend::HTTPHeaderCase::Preserve,
-				}
-			})?,
-			http2_window_size: h.http2_window_size,
-			http2_connection_window_size: h.http2_connection_window_size,
-			http2_frame_size: h.http2_frame_size,
-			http2_max_header_size: h.http2_max_header_size,
-			http2_keepalive_interval: h.http2_keepalive_interval.map(convert_duration),
-			http2_keepalive_timeout: h.http2_keepalive_timeout.map(convert_duration),
-			max_connection_duration: h.max_connection_duration.map(convert_duration),
-			max_concurrent_requests: h
-				.max_concurrent_requests
-				.and_then(std::num::NonZeroU32::new),
-		}),
-		Some(fps::Kind::Tls(t)) => FrontendPolicy::TLS(frontend::TLS {
-			handshake_timeout: t
-				.handshake_timeout
-				.map(convert_duration)
-				.unwrap_or_else(crate::defaults::tls_handshake_timeout),
-			alpn: t
-				.alpn
-				.as_ref()
-				.map(|t| t.protocols.iter().map(|s| s.as_bytes().to_vec()).collect()),
-			min_version: map_tls_version(t.min_version),
-			max_version: map_tls_version(t.max_version),
-			cipher_suites: convert_tls_cipher_suites(&t.cipher_suites, diagnostics),
-			key_exchange_groups: convert_tls_key_exchange_groups(&t.key_exchange_groups, diagnostics),
-		}),
+		Some(fps::Kind::Http(h)) => {
+			use fps::http::Normalize;
+			use frontend::PathNormalization;
+
+			let http = frontend::HTTP {
+				max_buffer_size: h.max_buffer_size.map(|v| v as usize),
+				http1_max_headers: h.http1_max_headers.map(|v| v as usize),
+				http1_idle_timeout: h
+					.http1_idle_timeout
+					.map(convert_duration)
+					.unwrap_or_else(crate::defaults::http1_idle_timeout),
+				http1_header_case: HttpHeaderCase::try_from(h.http1_header_case).map(|header_case| {
+					match header_case {
+						HttpHeaderCase::Lowercase => frontend::HTTPHeaderCase::Lowercase,
+						HttpHeaderCase::Preserve => frontend::HTTPHeaderCase::Preserve,
+					}
+				})?,
+				http2_window_size: h.http2_window_size,
+				http2_connection_window_size: h.http2_connection_window_size,
+				http2_frame_size: h.http2_frame_size,
+				http2_max_header_size: h.http2_max_header_size,
+				http2_keepalive_interval: h.http2_keepalive_interval.map(convert_duration),
+				http2_keepalive_timeout: h.http2_keepalive_timeout.map(convert_duration),
+				max_connection_duration: h.max_connection_duration.map(convert_duration),
+				max_concurrent_requests: h
+					.max_concurrent_requests
+					.and_then(std::num::NonZeroU32::new),
+				normalize: h
+					.normalize
+					.iter()
+					.map(|raw| match Normalize::try_from(*raw) {
+						Ok(Normalize::MergeSlash) => Ok(PathNormalization::MergeSlash),
+						Ok(Normalize::DotSegment) => Ok(PathNormalization::DotSegment),
+						Ok(Normalize::DecodeUnreserved) => Ok(PathNormalization::DecodeUnreserved),
+						Ok(Normalize::RejectEscapedSlash) => Ok(PathNormalization::RejectEscapedSlash),
+						Ok(Normalize::UnescapeSlash) => Ok(PathNormalization::UnescapeSlash),
+						Ok(Normalize::Unspecified) | Err(_) => Err(ProtoError::EnumParse(format!(
+							"invalid path normalization: {raw}"
+						))),
+					})
+					.collect::<Result<_, _>>()?,
+			};
+			http
+				.validate()
+				.map_err(|e| ProtoError::Generic(e.to_string()))?;
+			FrontendPolicy::HTTP(http)
+		},
+		Some(fps::Kind::Tls(t)) => {
+			let cipher_suites = convert_tls_cipher_suites(&t.cipher_suites, diagnostics);
+			let key_exchange_groups =
+				convert_tls_key_exchange_groups(&t.key_exchange_groups, diagnostics);
+			// The TLS config is built lazily on the first handshake, so report an unusable selection here.
+			if let Err(e) = crate::transport::tls::provider_with_options_validated(
+				cipher_suites.as_deref().unwrap_or_default(),
+				key_exchange_groups.as_deref().unwrap_or_default(),
+			) {
+				diagnostics.add_warning(format!(
+					"invalid frontend TLS policy, TLS handshakes will fail: {e}"
+				));
+			}
+			FrontendPolicy::TLS(frontend::TLS {
+				handshake_timeout: t
+					.handshake_timeout
+					.map(convert_duration)
+					.unwrap_or_else(crate::defaults::tls_handshake_timeout),
+				alpn: t
+					.alpn
+					.as_ref()
+					.map(|t| t.protocols.iter().map(|s| s.as_bytes().to_vec()).collect()),
+				min_version: map_tls_version(t.min_version),
+				max_version: map_tls_version(t.max_version),
+				cipher_suites,
+				key_exchange_groups,
+			})
+		},
 		Some(fps::Kind::Tcp(t)) => FrontendPolicy::TCP(frontend::TCP {
 			keepalives: t
 				.keepalives
@@ -3705,11 +3873,8 @@ fn frontend_policy_from_proto(
 				.as_ref()
 				.map(|oal| -> Result<frontend::OtlpLoggingConfig, ProtoError> {
 					let provider_backend = resolve_simple_reference(oal.provider_backend.as_ref());
-					let policies = oal
-						.inline_policies
-						.iter()
-						.map(|policy| backend_policy_from_proto(policy, diagnostics))
-						.collect::<Result<Vec<_>, _>>()?;
+					let policies =
+						retryable_backend_policies_from_proto(&oal.inline_policies, diagnostics, false)?;
 					let protocol = match fps::logging::otlp_access_log::Protocol::try_from(oal.protocol) {
 						Ok(fps::logging::otlp_access_log::Protocol::Grpc) => {
 							types::agent::TracingProtocol::Grpc
@@ -3740,10 +3905,15 @@ fn frontend_policy_from_proto(
 						})
 						.transpose()?;
 					Ok(frontend::OtlpLoggingConfig {
-						target: SimpleBackendReferenceWithPolicies {
+						target: RetryableBackend {
 							target: Arc::new(provider_backend),
 							policies,
 						},
+						export: oal
+							.export
+							.as_ref()
+							.map(otlp_export_from_proto)
+							.transpose()?,
 						filter: oal.filter.as_ref().map(|expr| {
 							permissive_cel_expression_arc(diagnostics, "frontend.logging.otlp.filter", expr)
 						}),
@@ -3819,7 +3989,7 @@ fn tracing_config_from_proto(
 	diagnostics: &mut Diagnostics,
 ) -> Result<types::agent::TracingConfig, ProtoError> {
 	let provider_backend = resolve_simple_reference(t.provider_backend.as_ref());
-	let policies = backend_policies_from_proto(&t.inline_policies, diagnostics)?;
+	let policies = retryable_backend_policies_from_proto(&t.inline_policies, diagnostics, false)?;
 
 	let attributes: OrderedStringMap<Arc<cel::Expression>> = t
 		.attributes
@@ -3881,10 +4051,11 @@ fn tracing_config_from_proto(
 		};
 
 	Ok(types::agent::TracingConfig {
-		target: SimpleBackendReferenceWithPolicies {
+		target: RetryableBackend {
 			target: Arc::new(provider_backend),
 			policies,
 		},
+		export: t.export.as_ref().map(otlp_export_from_proto).transpose()?,
 		attributes,
 		resources,
 		remove: t.remove.clone(),
@@ -3916,10 +4087,13 @@ impl From<&proto::agent::KeepaliveConfig> for KeepaliveConfig {
 	}
 }
 
-impl From<&proto::agent::UrlRewrite> for http::filters::UrlRewrite {
-	fn from(ur: &proto::agent::UrlRewrite) -> Self {
-		http::filters::UrlRewrite {
-			authority: default_as_none(ur.host.as_str()).map(|h| HostRedirect::Host(strng::new(h))),
+impl TryFrom<&proto::agent::UrlRewrite> for http::filters::UrlRewrite {
+	type Error = ProtoError;
+	fn try_from(ur: &proto::agent::UrlRewrite) -> Result<Self, Self::Error> {
+		Ok(http::filters::UrlRewrite {
+			authority: default_as_none(ur.host.as_str())
+				.map(|h| h.try_into().map(HostRedirect::Host))
+				.transpose()?,
 			path: match &ur.path {
 				Some(proto::agent::url_rewrite::Path::Full(f)) => Some(PathRedirect::Full(strng::new(f))),
 				Some(proto::agent::url_rewrite::Path::Prefix(p)) => {
@@ -3927,7 +4101,7 @@ impl From<&proto::agent::UrlRewrite> for http::filters::UrlRewrite {
 				},
 				None => None,
 			},
-		}
+		})
 	}
 }
 
@@ -3956,6 +4130,7 @@ fn policy_target_from_proto(t: &proto::agent::PolicyTarget) -> Result<PolicyTarg
 			name: strng::new(&b.name),
 			namespace: strng::new(&b.namespace),
 			section: b.section.as_ref().map(Into::into),
+			kind: b.kind.as_ref().map(Into::into),
 		})),
 		Some(tgt::Kind::Service(s)) => Ok(PolicyTarget::Backend(BackendTarget::Service {
 			hostname: strng::new(&s.hostname),
@@ -4116,6 +4291,7 @@ fn conditional_traffic_policy_to_policy(
 		TrafficPolicy::ExtAuthz(_) => build!(ExtAuthz),
 		TrafficPolicy::ExtProc(_) => build!(ExtProc),
 		TrafficPolicy::LocalRateLimit(_) => build!(LocalRateLimit),
+		TrafficPolicy::ConcurrencyLimit(_) => build!(ConcurrencyLimit),
 		TrafficPolicy::RemoteRateLimit(_) => build!(RemoteRateLimit),
 		TrafficPolicy::JwtAuth(_) => build!(JwtAuth),
 		TrafficPolicy::Oidc(_) => build!(Oidc),
@@ -4130,6 +4306,7 @@ fn conditional_traffic_policy_to_policy(
 		TrafficPolicy::DirectResponse(_) => build!(DirectResponse),
 		TrafficPolicy::CORS(_) => build!(CORS),
 		TrafficPolicy::Buffer(_) => build!(Buffer),
+		TrafficPolicy::Compression(_) => build!(Compression),
 		other => Err(ProtoError::Generic(format!(
 			"conditional traffic policy kind {} is not supported",
 			traffic_policy_kind_name(other)
@@ -4145,6 +4322,7 @@ fn traffic_policy_kind_name(policy: &TrafficPolicy) -> &'static str {
 		TrafficPolicy::AI(_) => "ai",
 		TrafficPolicy::Authorization(_) => "authorization",
 		TrafficPolicy::LocalRateLimit(_) => "localRateLimit",
+		TrafficPolicy::ConcurrencyLimit(_) => "concurrencyLimit",
 		TrafficPolicy::RemoteRateLimit(_) => "remoteRateLimit",
 		TrafficPolicy::ExtAuthz(_) => "extAuthz",
 		TrafficPolicy::SubstrateEgress(_) => "substrateEgress",
@@ -4165,6 +4343,7 @@ fn traffic_policy_kind_name(policy: &TrafficPolicy) -> &'static str {
 		TrafficPolicy::RequestMirror(_) => "requestMirror",
 		TrafficPolicy::DirectResponse(_) => "directResponse",
 		TrafficPolicy::Buffer(_) => "buffer",
+		TrafficPolicy::Compression(_) => "compression",
 		TrafficPolicy::CORS(_) => "cors",
 	}
 }
@@ -4174,6 +4353,7 @@ impl From<&proto::agent::ResourceName> for ResourceName {
 		ResourceName {
 			name: strng::new(&value.name),
 			namespace: strng::new(&value.namespace),
+			kind: value.kind.as_ref().map(Into::into),
 		}
 	}
 }
@@ -4291,15 +4471,60 @@ fn convert_guardrail_failure_mode(mode: i32) -> llm::policy::FailureMode {
 	}
 }
 
+fn convert_azure_content_safety(
+	acs: &proto::agent::backend_policy_spec::ai::AzureContentSafety,
+	policies: RetryableBackendPolicies,
+) -> llm::policy::AzureContentSafety {
+	llm::policy::AzureContentSafety {
+		endpoint: strng::new(&acs.endpoint),
+		action: convert_reject_audit(acs.action),
+		failure_mode: convert_guardrail_failure_mode(acs.failure_mode),
+		policies,
+		cached_azure_auth: Default::default(),
+		analyze_text: acs
+			.analyze_text
+			.as_ref()
+			.map(|at| llm::policy::AnalyzeTextConfig {
+				severity_threshold: at.severity_threshold,
+				category_thresholds: at.category_thresholds.as_ref().map(|ct| {
+					llm::policy::CategoryThresholds {
+						hate: ct.hate,
+						self_harm: ct.self_harm,
+						sexual: ct.sexual,
+						violence: ct.violence,
+					}
+				}),
+				api_version: at.api_version.as_ref().map(strng::new),
+				blocklist_names: if at.blocklist_names.is_empty() {
+					None
+				} else {
+					Some(at.blocklist_names.clone())
+				},
+				halt_on_blocklist_hit: at.halt_on_blocklist_hit,
+			}),
+		detect_jailbreak: acs
+			.detect_jailbreak
+			.as_ref()
+			.map(|dj| llm::policy::DetectJailbreakConfig {
+				api_version: dj.api_version.as_ref().map(strng::new),
+			}),
+	}
+}
+
+/// Converts a webhook guard. With `skip_invalid_policies`, an inline policy that fails to convert
+/// is dropped instead of failing the whole webhook.
 fn convert_webhook(
 	w: &proto::agent::backend_policy_spec::ai::Webhook,
 	diagnostics: &mut Diagnostics,
+	skip_invalid_policies: bool,
 ) -> Result<llm::policy::Webhook, ProtoError> {
-	// The xDS Webhook message carries no inline backend policies yet; a
-	// named Backend reference still brings its own policies with it.
-	let target = SimpleBackendReferenceWithPolicies {
+	let target = RetryableBackend {
 		target: Arc::new(resolve_simple_reference(w.backend.as_ref())),
-		policies: vec![],
+		policies: retryable_backend_policies_from_proto(
+			&w.inline_policies,
+			diagnostics,
+			skip_invalid_policies,
+		)?,
 	};
 
 	let forward_header_matches = convert_header_match(
@@ -4550,12 +4775,11 @@ mod tests {
 		.unwrap_err();
 		convert_content_scopes(&[42], llm::policy::default_content_scope).unwrap_err();
 
-		// TODO respect scopes in all guard types
 		let ai = Ai {
 			prompt_guard: Some(proto::agent::backend_policy_spec::ai::PromptGuard {
 				request: vec![proto::agent::backend_policy_spec::ai::RequestGuard {
 					rejection: None,
-					kind: Some(Kind::OpenaiModeration(Default::default())),
+					kind: Some(Kind::Webhook(Default::default())),
 					scope: vec![ProtoScope::ToolInput as i32],
 				}],
 				..Default::default()
@@ -4563,7 +4787,7 @@ mod tests {
 			..Default::default()
 		};
 		let err = convert_backend_ai_policy(&ai, &mut Diagnostics::default()).unwrap_err();
-		assert!(err.to_string().contains("non-default scope"), "{err}");
+		assert!(err.to_string().contains("do not support scope"), "{err}");
 
 		// response guards: regex can opt in to tool calls, webhook cannot
 		let convert_response_guard = |kind, scope| {
@@ -4595,6 +4819,164 @@ mod tests {
 		)
 		.unwrap_err();
 		assert!(err.to_string().contains("non-default scope"), "{err}");
+	}
+
+	#[test]
+	fn azure_content_safety_from_proto() {
+		use proto::agent::backend_policy_spec::ai::azure_content_safety::{
+			AnalyzeText, DetectJailbreak,
+		};
+		use proto::agent::backend_policy_spec::ai::{
+			AzureContentSafety, PromptGuard, RejectAuditAction, RequestGuard, ResponseGuard, webhook,
+		};
+
+		let acs = AzureContentSafety {
+			endpoint: "test.cognitiveservices.azure.com".to_string(),
+			action: RejectAuditAction::Audit as i32,
+			failure_mode: webhook::FailureMode::FailOpen as i32,
+			analyze_text: Some(AnalyzeText {
+				severity_threshold: Some(4),
+				api_version: Some("2024-09-01".to_string()),
+				blocklist_names: vec!["list-a".to_string()],
+				halt_on_blocklist_hit: Some(true),
+				category_thresholds: None,
+			}),
+			detect_jailbreak: Some(DetectJailbreak {
+				api_version: Some("2024-02-15-preview".to_string()),
+			}),
+			..Default::default()
+		};
+		let ai = Ai {
+			prompt_guard: Some(PromptGuard {
+				request: vec![RequestGuard {
+					rejection: None,
+					kind: Some(Kind::AzureContentSafety(acs.clone())),
+					scope: vec![],
+				}],
+				response: vec![ResponseGuard {
+					rejection: None,
+					kind: Some(response_guard::Kind::AzureContentSafety(acs)),
+					scope: vec![],
+				}],
+				..Default::default()
+			}),
+			..Default::default()
+		};
+
+		let pg = convert_backend_ai_policy(&ai, &mut Diagnostics::default())
+			.unwrap()
+			.prompt_guard
+			.unwrap();
+		let llm::policy::RequestGuardKind::AzureContentSafety(req) = &pg.request[0].kind else {
+			panic!("expected azure content safety request guard");
+		};
+		assert_eq!(req.endpoint.as_str(), "test.cognitiveservices.azure.com");
+		assert_eq!(req.action, llm::policy::RejectAuditAction::Audit);
+		assert_eq!(req.failure_mode, llm::policy::FailureMode::FailOpen);
+		let at = req.analyze_text.as_ref().unwrap();
+		assert_eq!(at.severity_threshold, Some(4));
+		assert_eq!(at.api_version.as_deref(), Some("2024-09-01"));
+		assert_eq!(at.blocklist_names, Some(vec!["list-a".to_string()]));
+		assert_eq!(at.halt_on_blocklist_hit, Some(true));
+		assert!(at.category_thresholds.is_none());
+		assert_eq!(
+			req
+				.detect_jailbreak
+				.as_ref()
+				.unwrap()
+				.api_version
+				.as_deref(),
+			Some("2024-02-15-preview")
+		);
+
+		let llm::policy::ResponseGuardKind::AzureContentSafety(resp) = &pg.response[0].kind else {
+			panic!("expected azure content safety response guard");
+		};
+		assert_eq!(resp.failure_mode, llm::policy::FailureMode::FailOpen);
+		assert!(resp.analyze_text.is_some());
+		assert!(
+			resp.detect_jailbreak.is_none(),
+			"jailbreak detection is request-only"
+		);
+	}
+
+	#[test]
+	fn azure_category_thresholds_from_proto() {
+		use proto::agent::backend_policy_spec::ai::azure_content_safety::AnalyzeText;
+		use proto::agent::backend_policy_spec::ai::azure_content_safety::analyze_text::CategoryThresholds;
+		use proto::agent::backend_policy_spec::ai::{AzureContentSafety, PromptGuard, RequestGuard};
+
+		let acs = AzureContentSafety {
+			endpoint: "test.cognitiveservices.azure.com".to_string(),
+			analyze_text: Some(AnalyzeText {
+				category_thresholds: Some(CategoryThresholds {
+					hate: Some(4),
+					self_harm: Some(2),
+					sexual: Some(4),
+					violence: Some(6),
+				}),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let ai = Ai {
+			prompt_guard: Some(PromptGuard {
+				request: vec![RequestGuard {
+					rejection: None,
+					kind: Some(Kind::AzureContentSafety(acs)),
+					scope: vec![],
+				}],
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let pg = convert_backend_ai_policy(&ai, &mut Diagnostics::default())
+			.unwrap()
+			.prompt_guard
+			.unwrap();
+		let llm::policy::RequestGuardKind::AzureContentSafety(req) = &pg.request[0].kind else {
+			panic!("expected azure content safety request guard");
+		};
+		let at = req.analyze_text.as_ref().unwrap();
+		assert_eq!(at.severity_threshold, None);
+		let ct = at.category_thresholds.as_ref().unwrap();
+		assert_eq!(ct.hate, Some(4));
+		assert_eq!(ct.self_harm, Some(2));
+		assert_eq!(ct.sexual, Some(4));
+		assert_eq!(ct.violence, Some(6));
+	}
+
+	#[test]
+	fn azure_thresholds_mutually_exclusive_from_proto() {
+		use proto::agent::backend_policy_spec::ai::azure_content_safety::AnalyzeText;
+		use proto::agent::backend_policy_spec::ai::azure_content_safety::analyze_text::CategoryThresholds;
+		use proto::agent::backend_policy_spec::ai::{AzureContentSafety, PromptGuard, RequestGuard};
+
+		let acs = AzureContentSafety {
+			endpoint: "test.cognitiveservices.azure.com".to_string(),
+			analyze_text: Some(AnalyzeText {
+				severity_threshold: Some(2),
+				category_thresholds: Some(CategoryThresholds {
+					hate: Some(4),
+					..Default::default()
+				}),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let ai = Ai {
+			prompt_guard: Some(PromptGuard {
+				request: vec![RequestGuard {
+					rejection: None,
+					kind: Some(Kind::AzureContentSafety(acs)),
+					scope: vec![],
+				}],
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let err = convert_backend_ai_policy(&ai, &mut Diagnostics::default()).unwrap_err();
+		assert!(err.to_string().contains("mutually exclusive"), "{err}");
 	}
 
 	#[test]
@@ -4631,9 +5013,9 @@ mod tests {
 		let rejection = &policy.prompt_guard.unwrap().response[0].rejection;
 		let headers = rejection.headers.as_ref().unwrap();
 		assert_eq!(headers.set[0].0.as_str(), "content-type");
-		assert_eq!(headers.set[0].1.as_str(), "application/json");
+		assert_eq!(headers.set[0].1, "application/json");
 		assert_eq!(headers.add[0].0.as_str(), "x-guardrail");
-		assert_eq!(headers.add[0].1.as_str(), "regex");
+		assert_eq!(headers.add[0].1, "regex");
 		assert_eq!(headers.remove[0].as_str(), "server");
 
 		let response = rejection.as_response();
@@ -4878,6 +5260,7 @@ mod tests {
 						name: "mcp".to_string(),
 						namespace: "default".to_string(),
 						section,
+						kind: None,
 					},
 				)),
 			}),
@@ -5710,6 +6093,60 @@ mod tests {
 	}
 
 	#[test]
+	fn aws_session_tag_validation_warns_and_fails_closed() {
+		for (key, value, invalid) in [
+			("cost-center", "cc#42", true),
+			("cost-center", "R&D", true),
+			("cost-center", "Team (Payments)", true),
+			("cost-center", "a,b", true),
+			("cost#center", "payments", true),
+			("cost-center", "payments", false),
+			("cost-center", "", false),
+			("équipe", "研发 Payments_1.:/=+-@", false),
+		] {
+			let mut diagnostics = Diagnostics::default();
+			let auth = backend_auth_kind_from_proto(
+				proto::agent::BackendAuthPolicy {
+					kind: Some(proto::agent::backend_auth_policy::Kind::Aws(
+						proto::agent::Aws {
+							kind: Some(proto::agent::aws::Kind::Implicit(
+								proto::agent::AwsImplicit {},
+							)),
+							assume_role: Some(proto::agent::AwsAssumeRole {
+								role_arn: "arn:aws:iam::123456789012:role/backend".to_string(),
+								tags: vec![proto::agent::AwsSessionTag {
+									key: key.to_string(),
+									value: value.to_string(),
+									..Default::default()
+								}],
+								..Default::default()
+							}),
+							..Default::default()
+						},
+					)),
+					..Default::default()
+				},
+				&mut diagnostics,
+			)
+			.expect("invalid tags should not reject the resource")
+			.expect("AWS auth must be retained");
+			let warnings = diagnostics.into_warnings();
+			if invalid {
+				let BackendAuthKind::Invalid { kind, reason } = auth else {
+					panic!("invalid tags must reject requests");
+				};
+				assert_eq!(kind, "aws");
+				assert!(reason.contains("contains characters STS does not accept"));
+				assert_eq!(warnings.len(), 1);
+				assert!(warnings[0].contains(&reason));
+			} else {
+				assert!(matches!(auth, BackendAuthKind::Aws(_)));
+				assert!(warnings.is_empty());
+			}
+		}
+	}
+
+	#[test]
 	fn invalid_gcp_credential_becomes_runtime_invalid() {
 		for token_type in [
 			None,
@@ -5871,6 +6308,12 @@ mod tests {
 			unreachable!();
 		};
 		concrete.discovery_provider = Some("openai".to_string());
+		concrete.discovery_provider_config = Some(proto::agent::ai_backend::Provider {
+			provider: Some(proto::agent::ai_backend::provider::Provider::Openai(
+				Default::default(),
+			)),
+			..Default::default()
+		});
 		proto_route.ai_policy.as_mut().unwrap().transformations = [(
 			"model".to_string(),
 			"llmRequest.model.stripPrefix(\"openai/\")".to_string(),
@@ -5882,6 +6325,10 @@ mod tests {
 		};
 		let discovery = model.discovery.unwrap();
 		assert_eq!(discovery.provider, "openai");
+		assert!(matches!(
+			discovery.provider_config,
+			Some(AIProvider::OpenAI(_))
+		));
 		assert_eq!(
 			discovery.transformation.apply("gpt-5-mini").unwrap(),
 			"openai/gpt-5-mini"
@@ -5929,11 +6376,13 @@ mod tests {
 				routing: Some(Routing::Weighted(Weighted {
 					targets: vec![
 						weighted::Target {
+							route: None,
 							model: "openai/gpt-5-mini".to_string(),
 							weight: 40,
 							invalid: true,
 						},
 						weighted::Target {
+							route: None,
 							model: "anthropic/claude-haiku-4-5".to_string(),
 							weight: 60,
 							invalid: false,
@@ -5983,11 +6432,13 @@ mod tests {
 				routing: Some(Routing::Conditional(Conditional {
 					targets: vec![
 						conditional::Target {
+							route: None,
 							model: "gpt-5-large".to_string(),
 							when: Some(r#"request.headers["x-tier"] == "premium""#.to_string()),
 							invalid: true,
 						},
 						conditional::Target {
+							route: None,
 							model: "gpt-5-mini".to_string(),
 							when: None,
 							invalid: false,
@@ -6034,11 +6485,13 @@ mod tests {
 				routing: Some(Routing::Conditional(Conditional {
 					targets: vec![
 						conditional::Target {
+							route: None,
 							model: "gpt-5-mini".to_string(),
 							when: None,
 							invalid: false,
 						},
 						conditional::Target {
+							route: None,
 							model: "gpt-5-large".to_string(),
 							when: Some("true".to_string()),
 							invalid: false,
@@ -6092,7 +6545,7 @@ mod tests {
 		let ModelRouteKind::Virtual(model) = route.kind else {
 			panic!("expected virtual model route");
 		};
-		let llm::model_router::VirtualModelRouting::Failover { backend } = model.routing else {
+		let llm::model_router::VirtualModelRouting::Failover { backend, .. } = model.routing else {
 			panic!("expected failover routing");
 		};
 		assert_eq!(backend.weight, 1);
@@ -6117,6 +6570,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "aws-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Aws(proto::agent::AwsBackend {
 				service: Some(Service::AgentCore(proto::agent::AwsAgentCoreBackend {
@@ -6150,6 +6604,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "mcp-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Mcp(proto::agent::McpBackend {
 				targets: vec![],
@@ -6199,6 +6654,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "vertex-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Ai(proto::agent::AiBackend {
 				provider_groups: vec![proto::agent::ai_backend::ProviderGroup {
@@ -6245,6 +6701,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "vertex-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Ai(proto::agent::AiBackend {
 				provider_groups: vec![proto::agent::ai_backend::ProviderGroup {
@@ -6292,6 +6749,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "custom-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Ai(proto::agent::AiBackend {
 				provider_groups: vec![proto::agent::ai_backend::ProviderGroup {
@@ -6374,6 +6832,7 @@ mod tests {
 			name: Some(proto::agent::ResourceName {
 				name: "ollama-backend".to_string(),
 				namespace: "test-ns".to_string(),
+				kind: None,
 			}),
 			kind: Some(proto::agent::backend::Kind::Ai(proto::agent::AiBackend {
 				provider_groups: vec![proto::agent::ai_backend::ProviderGroup {
@@ -6532,6 +6991,64 @@ mod tests {
 	}
 
 	#[test]
+	fn test_frontend_policy_spec_http_normalize() {
+		use crate::types::frontend::PathNormalization;
+		use crate::types::proto::agent::frontend_policy_spec as fps;
+
+		let spec = |normalize: &[fps::http::Normalize]| proto::agent::FrontendPolicySpec {
+			kind: Some(fps::Kind::Http(fps::Http {
+				normalize: normalize.iter().map(|n| *n as i32).collect(),
+				..Default::default()
+			})),
+		};
+
+		let policy = frontend_policy_from_proto(
+			&spec(&[
+				fps::http::Normalize::MergeSlash,
+				fps::http::Normalize::DotSegment,
+				fps::http::Normalize::DecodeUnreserved,
+				fps::http::Normalize::RejectEscapedSlash,
+			]),
+			&mut Diagnostics::default(),
+		)
+		.expect("valid normalize rules");
+		let FrontendPolicy::HTTP(http) = policy else {
+			panic!("Expected HTTP policy variant, got: {policy:?}");
+		};
+		assert_eq!(
+			http.normalize,
+			vec![
+				PathNormalization::MergeSlash,
+				PathNormalization::DotSegment,
+				PathNormalization::DecodeUnreserved,
+				PathNormalization::RejectEscapedSlash,
+			]
+		);
+
+		let err = frontend_policy_from_proto(
+			&spec(&[
+				fps::http::Normalize::RejectEscapedSlash,
+				fps::http::Normalize::UnescapeSlash,
+			]),
+			&mut Diagnostics::default(),
+		)
+		.expect_err("conflicting escaped slash rules");
+		assert!(err.to_string().contains("mutually exclusive"), "{err}");
+
+		for raw in [fps::http::Normalize::Unspecified as i32, 99] {
+			let spec = proto::agent::FrontendPolicySpec {
+				kind: Some(fps::Kind::Http(fps::Http {
+					normalize: vec![raw],
+					..Default::default()
+				})),
+			};
+			let err = frontend_policy_from_proto(&spec, &mut Diagnostics::default())
+				.expect_err("unknown normalize value");
+			assert!(matches!(err, ProtoError::EnumParse(_)), "{raw}: {err}");
+		}
+	}
+
+	#[test]
 	fn test_convert_webhook_empty_headers() -> Result<(), ProtoError> {
 		let wh = proto::agent::backend_policy_spec::ai::Webhook {
 			backend: None,
@@ -6539,9 +7056,10 @@ mod tests {
 			forward_header_matches: vec![],
 			failure_mode: 0,
 			action: 0,
+			inline_policies: vec![],
 		};
 		let mut diag = Diagnostics::default();
-		let result = convert_webhook(&wh, &mut diag)?;
+		let result = convert_webhook(&wh, &mut diag, false)?;
 		assert!(
 			result.headers.is_empty(),
 			"empty headers map should produce empty vec"
@@ -6564,9 +7082,10 @@ mod tests {
 			forward_header_matches: vec![],
 			failure_mode: 0,
 			action: 0,
+			inline_policies: vec![],
 		};
 		let mut diag = Diagnostics::default();
-		let result = convert_webhook(&wh, &mut diag)?;
+		let result = convert_webhook(&wh, &mut diag, false)?;
 		assert_eq!(result.headers.len(), 2, "both headers should be parsed");
 		// Verify header names are valid
 		let names: std::collections::HashSet<_> =
@@ -6593,9 +7112,10 @@ mod tests {
 			forward_header_matches: vec![],
 			failure_mode: 0,
 			action: 0,
+			inline_policies: vec![],
 		};
 		let mut diag = Diagnostics::default();
-		let result = convert_webhook(&wh, &mut diag)?;
+		let result = convert_webhook(&wh, &mut diag, false)?;
 		assert_eq!(result.headers.len(), 1);
 		// :path is a valid pseudo-header
 		let p = &result.headers[0];
@@ -6619,10 +7139,11 @@ mod tests {
 			forward_header_matches: vec![],
 			failure_mode: 0,
 			action: 0,
+			inline_policies: vec![],
 		};
 		let mut diag = Diagnostics::default();
 		// convert_webhook returns Result, but invalid header names produce warnings not errors
-		let result = convert_webhook(&wh, &mut diag)
+		let result = convert_webhook(&wh, &mut diag, false)
 			.expect("invalid header names should produce warnings, not errors");
 		assert_eq!(
 			result.headers.len(),
@@ -6718,5 +7239,186 @@ mod tests {
 			spiffe.verify_sans,
 			vec!["spiffe://example.org/ns/default/sa/upstream".to_string()]
 		);
+	}
+
+	#[test]
+	fn backend_policy_from_proto_invalid_tls_fails_closed() {
+		use crate::http::backendtls::BackendTLSSource;
+		use crate::types::proto::agent::backend_policy_spec as bps;
+
+		let spec = proto::agent::BackendPolicySpec {
+			kind: Some(bps::Kind::BackendTls(bps::BackendTls {
+				certificate_source: bps::backend_tls::CertificateSource::Spiffe as i32,
+				verification: bps::backend_tls::VerificationMode::InsecureAll as i32,
+				..Default::default()
+			})),
+		};
+		let mut diagnostics = Diagnostics::default();
+		let policy = backend_policy_from_proto(&spec, &mut diagnostics)
+			.expect("an invalid backend TLS policy should still be stored");
+
+		let BackendTrafficPolicy::BackendTLS(bt) = policy else {
+			panic!("expected a BackendTLS policy");
+		};
+		assert!(matches!(bt.source, BackendTLSSource::Invalid(_)));
+		assert_eq!(diagnostics.into_warnings().len(), 1);
+	}
+
+	#[cfg(feature = "fips")]
+	#[test]
+	fn fips_backend_policy_from_proto_non_approved_group_fails_closed() {
+		use crate::http::backendtls::BackendTLSSource;
+		use crate::types::proto::agent::backend_policy_spec as bps;
+
+		let spec = proto::agent::BackendPolicySpec {
+			kind: Some(bps::Kind::BackendTls(bps::BackendTls {
+				verification: bps::backend_tls::VerificationMode::InsecureAll as i32,
+				key_exchange_groups: vec![proto::agent::tls_config::KeyExchangeGroup::X25519 as i32],
+				..Default::default()
+			})),
+		};
+		let mut diagnostics = Diagnostics::default();
+		let policy = backend_policy_from_proto(&spec, &mut diagnostics)
+			.expect("a non-approved backend TLS policy should still be stored");
+
+		let BackendTrafficPolicy::BackendTLS(bt) = policy else {
+			panic!("expected a BackendTLS policy");
+		};
+		let BackendTLSSource::Invalid(err) = bt.source else {
+			panic!("expected an invalid backend TLS source");
+		};
+		assert!(
+			err.contains("X25519"),
+			"error should name the group, got: {err}"
+		);
+		assert_eq!(diagnostics.into_warnings().len(), 1);
+	}
+
+	#[cfg(feature = "fips")]
+	#[rstest::rstest]
+	#[case::cipher_suite(
+		vec![proto::agent::tls_config::CipherSuite::TlsChacha20Poly1305Sha256 as i32],
+		vec![],
+		"TLS_CHACHA20_POLY1305_SHA256"
+	)]
+	#[case::key_exchange_group(
+		vec![],
+		vec![proto::agent::tls_config::KeyExchangeGroup::X25519 as i32],
+		"X25519"
+	)]
+	fn fips_frontend_policy_from_proto_non_approved_tls_warns(
+		#[case] cipher_suites: Vec<i32>,
+		#[case] key_exchange_groups: Vec<i32>,
+		#[case] expected: &str,
+	) {
+		use crate::types::proto::agent::frontend_policy_spec as fps;
+
+		let spec = proto::agent::FrontendPolicySpec {
+			kind: Some(fps::Kind::Tls(fps::Tls {
+				cipher_suites,
+				key_exchange_groups,
+				..Default::default()
+			})),
+		};
+		let mut diagnostics = Diagnostics::default();
+		let policy = frontend_policy_from_proto(&spec, &mut diagnostics)
+			.expect("a non-approved frontend TLS policy should still be stored");
+
+		assert!(matches!(policy, FrontendPolicy::TLS(_)));
+		let warnings = diagnostics.into_warnings();
+		assert_eq!(warnings.len(), 1, "{warnings:?}");
+		assert!(
+			warnings[0].contains(expected),
+			"warning should name {expected}, got: {}",
+			warnings[0]
+		);
+	}
+
+	#[test]
+	fn frontend_policy_from_proto_approved_tls_does_not_warn() {
+		use crate::types::proto::agent::frontend_policy_spec as fps;
+
+		let spec = proto::agent::FrontendPolicySpec {
+			kind: Some(fps::Kind::Tls(fps::Tls {
+				cipher_suites: vec![proto::agent::tls_config::CipherSuite::TlsAes128GcmSha256 as i32],
+				key_exchange_groups: vec![proto::agent::tls_config::KeyExchangeGroup::P256 as i32],
+				..Default::default()
+			})),
+		};
+		let mut diagnostics = Diagnostics::default();
+		frontend_policy_from_proto(&spec, &mut diagnostics).expect("valid frontend TLS policy");
+		assert!(diagnostics.into_warnings().is_empty());
+	}
+
+	#[test]
+	fn compression_from_proto() {
+		use proto::agent::traffic_policy_spec::Compression as ProtoCompression;
+		use proto::agent::traffic_policy_spec::compression::{
+			Algorithm, Request, RequestDecompression, Response, ResponseCompression,
+		};
+
+		use crate::http::compression::CompressionAlgorithm;
+
+		let spec = |response: Vec<i32>, request: Vec<i32>| proto::agent::TrafficPolicySpec {
+			phase: proto::agent::traffic_policy_spec::PolicyPhase::Route as i32,
+			kind: Some(proto::agent::traffic_policy_spec::Kind::Compression(
+				ProtoCompression {
+					response: Some(Response {
+						compress: Some(ResponseCompression {
+							algorithms: response,
+						}),
+					}),
+					request: Some(Request {
+						decompress: Some(RequestDecompression {
+							algorithms: request,
+						}),
+					}),
+				},
+			)),
+		};
+
+		let policy = traffic_policy_from_proto(
+			&spec(
+				vec![Algorithm::Zstd as i32, Algorithm::Brotli as i32],
+				vec![Algorithm::Gzip as i32],
+			),
+			&mut Diagnostics::default(),
+		)
+		.unwrap();
+		let TrafficPolicy::Compression(policy) = policy else {
+			panic!("expected compression policy");
+		};
+		let compression = &policy.iter().next().unwrap().pol;
+		assert_eq!(
+			compression
+				.response
+				.as_ref()
+				.and_then(|r| r.compress.as_ref())
+				.unwrap()
+				.algorithms,
+			vec![CompressionAlgorithm::Zstd, CompressionAlgorithm::Brotli]
+		);
+		assert_eq!(
+			compression
+				.request
+				.as_ref()
+				.and_then(|r| r.decompress.as_ref())
+				.unwrap()
+				.algorithms,
+			vec![CompressionAlgorithm::Gzip]
+		);
+
+		let gzip = || vec![Algorithm::Gzip as i32];
+		for (response, request) in [
+			(vec![99], gzip()),
+			(gzip(), vec![Algorithm::Gzip as i32, 99]),
+			(vec![], gzip()),
+			(gzip(), vec![]),
+		] {
+			assert!(
+				traffic_policy_from_proto(&spec(response, request), &mut Diagnostics::default()).is_err(),
+				"unknown or empty algorithms must be rejected"
+			);
+		}
 	}
 }

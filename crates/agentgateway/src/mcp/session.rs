@@ -35,6 +35,10 @@ use crate::telemetry::log::AsyncLog;
 use crate::types::agent::ResourceName;
 use crate::{mcp, *};
 
+// send_internal is awaited inline, so its size can enlarge every send future that awaits it.
+// A larger future usually means some value is now held across an await.
+const SEND_INTERNAL_FUTURE_SIZE: usize = 6 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Session {
 	encoder: http::sessionpersistence::Encoder,
@@ -69,7 +73,7 @@ impl Session {
 		};
 		let res = self
 			.send_internal(ctx, message)
-			.assert_size::<{ 6 * 1024 }>()
+			.assert_size::<{ SEND_INTERNAL_FUTURE_SIZE }>()
 			.await;
 		Self::handle_error(req_id, res, false).await
 	}
@@ -101,32 +105,67 @@ impl Session {
 			)? {
 				client_info.protocol_version = protocol_version;
 			}
-			let init_request = rmcp::model::InitializeRequest::new(client_info);
-			let request_type = match &message {
+			let request = match &message {
 				ClientJsonRpcMessage::Request(r) => Some(&r.request),
 				_ => None,
 			};
-			match request_type {
-				// Initialize only the target named by a prefixed call. With prefixMode: never,
-				// the list request used to find that target requires every target to be initialized.
-				Some(ClientRequest::CallToolRequest(_)) | Some(ClientRequest::GetPromptRequest(_))
-					if !self.relay.needs_resolution() =>
-				{
-					let name = match request_type {
-						Some(ClientRequest::CallToolRequest(ctr)) => ctr.params.name.to_string(),
-						Some(ClientRequest::GetPromptRequest(gpr)) => gpr.params.name.clone(),
-						_ => unreachable!("match arm guarantees single-target request type"),
-					};
-					let (service_name, _) = match self.relay.parse_resource_name(&name) {
-						Ok(target) => target,
-						Err(err) => return Self::handle_error(req_id.clone(), Err(err), false).await,
-					};
+			if matches!(
+				request,
+				Some(
+					ClientRequest::ListSkillsRequest(_)
+						| ClientRequest::GetSkillRequest(_)
+						| ClientRequest::ReadResourceDirectoryRequest(_)
+				)
+			) {
+				client_info
+					.capabilities
+					.extensions
+					.get_or_insert_default()
+					.insert(
+						rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+						Default::default(),
+					);
+			}
+			let init_request = rmcp::model::InitializeRequest::new(client_info);
+			// Initialize only the owner of a directly addressed request. Unprefixed
+			// tool and prompt lookups still need every target initialized.
+			let name = match request {
+				Some(ClientRequest::CallToolRequest(r)) => Some(&*r.params.name),
+				Some(ClientRequest::GetPromptRequest(r)) => Some(r.params.name.as_str()),
+				_ => None,
+			};
+			let uri = match request {
+				Some(ClientRequest::ReadResourceRequest(r)) => Some(&r.params.uri),
+				Some(ClientRequest::GetSkillRequest(r)) => Some(&r.params.uri),
+				Some(ClientRequest::ReadResourceDirectoryRequest(r)) => Some(&r.params.uri),
+				_ => None,
+			};
+			let target = if let Some(uri) = uri {
+				Some(self.relay.parse_resource_uri(uri).map(|(target, _)| target))
+			} else {
+				name.filter(|_| !self.relay.needs_resolution()).map(|name| {
+					self
+						.relay
+						.parse_resource_name(name)
+						.map(|(target, _)| target)
+				})
+			};
+			match target {
+				Some(Ok(service_name)) => {
 					let res = self
 						.send_init_single(ctx.clone(), init_request, service_name)
 						.await;
 					if let Some(sessions) = self.relay.get_sessions() {
 						let s = http::sessionpersistence::SessionState::MCP(
-							http::sessionpersistence::MCPSessionState::new(sessions),
+							http::sessionpersistence::MCPSessionState::new(
+								sessions,
+								self
+									.relay
+									.backend_id
+									.as_ref()
+									.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
+									.map(ToString::to_string),
+							),
 						);
 						if let Ok(id) = s.encode(&self.encoder) {
 							self.id = id.into();
@@ -143,7 +182,8 @@ impl Session {
 					)
 					.await?;
 				},
-				_ => {
+				Some(Err(err)) => return Self::handle_error(req_id, Err(err), false).await,
+				None => {
 					// We should fan out the initialize request to all MCP servers
 					let _ = self
 						.send(
@@ -168,7 +208,7 @@ impl Session {
 		}
 		let res = self
 			.send_internal(ctx, message)
-			.assert_size::<{ 6 * 1024 }>()
+			.assert_size::<{ SEND_INTERNAL_FUTURE_SIZE }>()
 			.await;
 		match res {
 			// Modern requests are never part of a legacy session, so method-not-found can use its
@@ -180,9 +220,13 @@ impl Session {
 		}
 	}
 
-	pub fn with_inputs(mut self, inputs: RelayInputs) -> Self {
-		self.relay = Arc::new(self.relay.with_policies(inputs.policies));
-		self
+	pub fn with_inputs(
+		mut self,
+		inputs: RelayInputs,
+		ctx: &IncomingRequestContext,
+	) -> Result<Self, mcp::Error> {
+		self.relay = Arc::new(inputs.build(ctx, Some(&self.relay))?);
+		Ok(self)
 	}
 
 	async fn authorize_prompt_request<'a, 'b: 'a>(
@@ -245,31 +289,38 @@ impl Session {
 	}
 
 	// task_id here is the resolved upstream id, not the client-visible `target+id` form.
-	fn authorize_task_request(
+	#[allow(clippy::too_many_arguments)]
+	async fn authorize_task_request<P>(
 		&self,
 		service_name: &str,
 		task_id: &str,
 		method: &Strng,
+		params: &mut P,
+		extensions: &mut rmcp::model::Extensions,
+		ctx: &mut IncomingRequestContext,
 		log: &AsyncLog<mcp::MCPInfo>,
-		cel: &rbac::CelExecWrapper,
-	) -> Result<(), UpstreamError> {
+	) -> Result<(), UpstreamError>
+	where
+		P: mcp::guardrails::GuardrailParams,
+	{
 		log.non_atomic_mutate(|l| {
 			l.set_task(service_name.to_string(), task_id.to_string());
 		});
-		if !self.relay.policies.validate(
-			&rbac::ResourceType::Task(rbac::ResourceId::new(
-				service_name.to_string(),
-				task_id.to_string(),
-			)),
-			method,
-			cel,
-		) {
-			return Err(UpstreamError::Authorization {
-				resource_type: "task".to_string(),
-				resource_name: task_id.to_string(),
-			});
-		}
-		Ok(())
+		self
+			.authorize_with_ctx(
+				service_name,
+				method,
+				params,
+				extensions,
+				ctx,
+				rbac::ResourceType::Task(rbac::ResourceId::new(
+					service_name.to_string(),
+					task_id.to_string(),
+				)),
+				"task",
+				task_id,
+			)
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -285,12 +336,7 @@ impl Session {
 		resource_name: &str,
 	) -> Result<(), UpstreamError>
 	where
-		P: serde::Serialize
-			+ serde::de::DeserializeOwned
-			+ std::fmt::Debug
-			+ Send
-			+ Sync
-			+ rmcp::model::RequestParamsMeta,
+		P: mcp::guardrails::GuardrailParams,
 	{
 		// run guardrails before other policies, as it may add context to CEL
 		self
@@ -391,15 +437,18 @@ impl Session {
 		match d {
 			Ok(r) => Ok(r),
 			Err(UpstreamError::Http(ClientError::Status(resp))) => {
-				let resp = http::SendDirectResponse::new(*resp)
-					.await
-					.map_err(ProxyError::Body)?;
-				Err(mcp::Error::UpstreamError(Box::new(resp)).into())
+				Err(mcp::Error::UpstreamError(Box::new(http::SyncResponse::new(*resp))).into())
 			},
 			Err(UpstreamError::Proxy(p)) => Err(p),
-			// Preserve backend-auth error classification through the MCP HTTP transport.
+			// Preserve backend-auth and unknown-session classification, and responses from backend
+			// policies (such as an ext_authz deny), through the MCP HTTP transport.
 			Err(UpstreamError::Http(ClientError::Proxy(
-				p @ (ProxyError::InvalidRequest | ProxyError::BackendAuthenticationFailed(_)),
+				p @ (ProxyError::InvalidRequest
+				| ProxyError::BackendAuthenticationFailed(_)
+				| ProxyError::JwtAuthenticationFailure(_)
+				| ProxyError::McpAuthenticationFailure(_, _)
+				| ProxyError::DirectResponse { .. }
+				| ProxyError::MCP(mcp::Error::UnknownSession)),
 			))) => Err(p),
 			Err(UpstreamError::Authorization {
 				resource_type,
@@ -427,7 +476,11 @@ impl Session {
 				Err(mcp::Error::Unavailable(req_id, message).into())
 			},
 			// TODO: this is too broad. We have a big tangle of errors to untangle though
-			Err(e) => Err(mcp::Error::SendError(req_id, e.to_string()).into()),
+			Err(e) => {
+				let retryable =
+					matches!(&e, UpstreamError::Http(ClientError::Proxy(p)) if p.is_retryable());
+				Err(mcp::Error::SendError(req_id, e.to_string(), retryable).into())
+			},
 		}
 	}
 
@@ -519,7 +572,15 @@ impl Session {
 						.await;
 						if let Some(sessions) = self.relay.get_sessions() {
 							let s = http::sessionpersistence::SessionState::MCP(
-								http::sessionpersistence::MCPSessionState::new(sessions),
+								http::sessionpersistence::MCPSessionState::new(
+									sessions,
+									self
+										.relay
+										.backend_id
+										.as_ref()
+										.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
+										.map(ToString::to_string),
+								),
 							);
 							if let Ok(id) = s.encode(&self.encoder) {
 								self.id = id.into();
@@ -720,22 +781,103 @@ impl Session {
 					ClientRequest::GetTaskRequest(gtr) => {
 						let (service_name, original_id) =
 							mcp::handler::parse_task_id(&self.relay.upstreams, &gtr.params.task_id)?;
-						self.authorize_task_request(service_name, &original_id, &method, &log, &cel)?;
-						gtr.params.task_id = original_id;
+						gtr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut gtr.params,
+							&mut gtr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
 						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 					ClientRequest::UpdateTaskRequest(utr) => {
 						let (service_name, original_id) =
 							mcp::handler::parse_task_id(&self.relay.upstreams, &utr.params.task_id)?;
-						self.authorize_task_request(service_name, &original_id, &method, &log, &cel)?;
-						utr.params.task_id = original_id;
+						utr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut utr.params,
+							&mut utr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
 						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 					ClientRequest::CancelTaskRequest(ctr) => {
 						let (service_name, original_id) =
 							mcp::handler::parse_task_id(&self.relay.upstreams, &ctr.params.task_id)?;
-						self.authorize_task_request(service_name, &original_id, &method, &log, &cel)?;
-						ctr.params.task_id = original_id;
+						ctr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut ctr.params,
+							&mut ctr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::ListSkillsRequest(_) => {
+						Box::pin(
+							self
+								.relay
+								.send_list(r, ctx, self.relay.merge_skills(), self.encoder.clone()),
+						)
+						.await
+					},
+					ClientRequest::GetSkillRequest(req) => {
+						let client_uri = req.params.uri.clone();
+						let (service_name, uri) = self.relay.parse_resource_uri(&client_uri)?;
+						req.params.uri = uri.clone();
+						log.non_atomic_mutate(|l| {
+							l.set_resource(service_name.to_string(), uri.clone());
+						});
+						Box::pin(self.authorize_with_ctx(
+							service_name,
+							&method,
+							&mut req.params,
+							&mut req.extensions,
+							&mut ctx,
+							rbac::ResourceType::Resource(rbac::ResourceId::new(
+								service_name.to_string(),
+								uri.clone(),
+							)),
+							"resource",
+							&client_uri,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::ReadResourceDirectoryRequest(req) => {
+						let client_uri = req.params.uri.clone();
+						let (service_name, uri) = self.relay.parse_resource_uri(&client_uri)?;
+						req.params.uri = uri.clone();
+						log.non_atomic_mutate(|l| {
+							l.set_resource(service_name.to_string(), uri.clone());
+						});
+						Box::pin(self.authorize_with_ctx(
+							service_name,
+							&method,
+							&mut req.params,
+							&mut req.extensions,
+							&mut ctx,
+							rbac::ResourceType::Resource(rbac::ResourceId::new(
+								service_name.to_string(),
+								uri.clone(),
+							)),
+							"resource",
+							&client_uri,
+						))
+						.await?;
 						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 					ClientRequest::CustomRequest(_) => {
@@ -886,14 +1028,28 @@ impl SessionManager {
 			.get_or_init(|| tokio::spawn(run_idle_reaper(self.sessions.clone())).abort_handle());
 	}
 
-	pub fn get_session(&self, id: &str, builder: RelayInputs) -> Option<Session> {
-		let mut sessions = self.sessions.write().ok()?;
-		let entry = sessions.get_mut(id)?;
-		if entry.backend_id != builder.backend_id {
-			return None;
+	pub fn get_session(
+		&self,
+		id: &str,
+		builder: RelayInputs,
+		ctx: &IncomingRequestContext,
+	) -> Result<Option<Session>, mcp::Error> {
+		let mut sessions = self.sessions.write().expect("poisoned");
+		let Some(entry) = sessions.get_mut(id) else {
+			return Ok(None);
+		};
+		if entry.backend_id != builder.backend_id
+			|| !entry
+				.session
+				.relay
+				.upstreams
+				.conditions_match(&builder.backend, ctx)
+		{
+			return Ok(None);
 		}
 		entry.last_access = Instant::now();
-		Some(entry.session.clone().with_inputs(builder))
+		entry.session = entry.session.clone().with_inputs(builder, ctx)?;
+		Ok(Some(entry.session.clone()))
 	}
 
 	pub fn get_or_resume_session(
@@ -903,11 +1059,18 @@ impl SessionManager {
 		ctx: &IncomingRequestContext,
 	) -> Result<Option<Session>, mcp::Error> {
 		if let Some(s) = self.sessions.write().expect("poisoned").get_mut(id) {
-			if s.backend_id != builder.backend_id {
+			if s.backend_id != builder.backend_id
+				|| !s
+					.session
+					.relay
+					.upstreams
+					.conditions_match(&builder.backend, ctx)
+			{
 				return Ok(None);
 			}
 			s.last_access = Instant::now();
-			return Ok(Some(s.session.clone().with_inputs(builder)));
+			s.session = s.session.clone().with_inputs(builder, ctx)?;
+			return Ok(Some(s.session.clone()));
 		}
 		let idle_ttl = builder.backend.session_idle_ttl;
 		let backend_id = builder.backend_id.clone();
@@ -916,30 +1079,30 @@ impl SessionManager {
 		let http::sessionpersistence::SessionState::MCP(state) = d else {
 			return Ok(None);
 		};
-		let relay = builder.build_new_connections(ctx)?;
+		if state
+			.backend
+			.as_ref()
+			.is_some_and(|b| *b != backend_id.to_string())
+		{
+			return Ok(None);
+		}
+		let relay = builder.build(ctx, None)?;
 		if let Err(err) = relay.set_sessions(state.sessions) {
 			warn!("failed to resume session: {err}");
 			return Ok(None);
 		}
 
-		let sess = Session {
+		let session = Session {
 			id: id.into(),
 			relay: Arc::new(relay),
 			tx: None,
 			synthetic: false,
 			encoder: self.encoder.clone(),
 		};
-		let mut sm = self.sessions.write().expect("write lock");
-		sm.insert(
-			id.to_string(),
-			SessionEntry {
-				session: sess.clone(),
-				backend_id,
-				last_access: Instant::now(),
-				idle_ttl,
-			},
-		);
-		Ok(Some(sess))
+		if session.has_connection_teardown() {
+			self.insert_session(backend_id, session.clone(), idle_ttl);
+		}
+		Ok(Some(session))
 	}
 
 	/// create_session establishes an MCP session.
@@ -1014,21 +1177,21 @@ impl SessionManager {
 		(sess, rx)
 	}
 
+	/// Deletion is best effort: upstream failures are not reported to the client, and a target
+	/// that fails to close keeps its upstream session until that target's own idle timeout.
 	pub async fn delete_session(
 		&self,
-		backend_id: &ResourceName,
 		id: &str,
+		builder: RelayInputs,
 		parts: Parts,
-	) -> Option<Response> {
-		let sess = {
-			let mut sm = self.sessions.write().expect("write lock");
-			if sm.get(id)?.backend_id != *backend_id {
-				return None;
-			}
-			sm.remove(id)?.session
+	) -> Result<Option<Response>, mcp::Error> {
+		let ctx = IncomingRequestContext::new(&parts);
+		// Resume so a replica that never saw the session still closes its upstream sessions.
+		let Some(sess) = self.get_or_resume_session(id, builder, &ctx)? else {
+			return Ok(None);
 		};
-		// Swallow the error
-		sess.delete_session(parts).await.ok()
+		self.sessions.write().expect("write lock").remove(id);
+		Ok(sess.delete_session(parts).await.ok())
 	}
 }
 

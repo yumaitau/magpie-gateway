@@ -17,21 +17,29 @@ use crate::common::gateway::AgentGateway;
 //   - Optional: VERTEX_ANTHROPIC_MODEL to run Anthropic-on-Vertex specific tests
 // - Bedrock: (requires AWS implicit auth)
 // - Azure OpenAI: AZURE_HOST (requires implicit auth)
+// - Azure AI Foundry: FOUNDRY_RESOURCE_NAME (requires implicit auth)
+//   - FOUNDRY_ANTHROPIC_MODEL: Anthropic model deployed in Foundry, for the Messages tests
+//   - FOUNDRY_OPENAI_MODEL: OpenAI-compatible model deployed in Foundry, for the Completions tests
 //
 // Examples:
 //
 // 1. Run all E2E tests for all providers:
-//    AGENTGATEWAY_E2E=true ANTHROPIC_API_KEY=... OPENAI_API_KEY=... cargo test --test integration tests::llm::
+//    AGENTGATEWAY_E2E=true ANTHROPIC_API_KEY=... OPENAI_API_KEY=... cargo test --test integration tests::llm_providers::
 //
 // 2. Run all tests for a specific provider (e.g., OpenAI):
-//    AGENTGATEWAY_E2E=true OPENAI_API_KEY=... cargo test --test integration tests::llm::openai::
+//    AGENTGATEWAY_E2E=true OPENAI_API_KEY=... cargo test --test integration tests::llm_providers::openai::
 //
 // 3. Run a specific targeted test case (e.g., Bedrock messages):
-//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm::bedrock::messages
+//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm_providers::bedrock::messages
+//
+// 4. Run the Azure AI Foundry tests:
+//    AGENTGATEWAY_E2E=true FOUNDRY_RESOURCE_NAME=my-resource \
+//    FOUNDRY_ANTHROPIC_MODEL=claude-3-5-haiku-20241022 FOUNDRY_OPENAI_MODEL=gpt-4o-mini \
+//    cargo test --test integration tests::llm_providers::foundry::
 //
 // DNS configuration can be overridden via environment variables, for example:
 //    IPV6_ENABLED=false DNS_LOOKUP_FAMILY=V4Only DNS_EDNS0=true \
-//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm::gemini::
+//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm_providers::gemini::
 // This will disable IPv6 and enable EDNS0 for the Gemini tests.
 //
 // Note: Some providers (Bedrock, Vertex) use implicit environment auth (AWS/GCP) instead of explicit keys.
@@ -233,9 +241,9 @@ fn llm_config_pref(
               "#
 		)
 	} else if provider == "vertex" {
-		// Discovery Engine ranking (rerank) is only served from `global`/`us`/`eu`, not the Vertex AI
-		// regions used for chat/embeddings, so the rerank model pins the location to `global`.
-		let region = if model == VERTEX_RERANK_MODEL {
+		// Discovery Engine ranking (rerank) is only served from `global`/`us`/`eu`, and Gemini 3 is
+		// only served from `global`, not the regions used for the other chat/embedding models.
+		let region = if model == VERTEX_RERANK_MODEL || model.contains("gemini-3") {
 			"global"
 		} else {
 			"us-east5"
@@ -598,28 +606,28 @@ mod anthropic {
 
 mod gemini {
 	use super::*;
-	send_completions_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
-	send_completions_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
-	send_messages_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
+	send_completions_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
+	send_completions_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
+	send_messages_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
 	send_messages_image_tests!(
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_messages_with_image_url
 	);
-	send_messages_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
+	send_messages_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
 	provider_model_test!(
 		messages_count_tokens_completions_backend,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_messages_count_tokens
 	);
 	provider_model_test!(
 		responses,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_responses,
 		false
 	);
@@ -627,8 +635,24 @@ mod gemini {
 		responses_streaming,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_streaming_responses_and_drain,
+	);
+	provider_model_test!(
+		responses_image,
+		"gemini",
+		"GEMINI_API_KEY",
+		"gemini-3.8-flash",
+		send_responses_with_image,
+		false
+	);
+	provider_model_test!(
+		responses_image_streaming,
+		"gemini",
+		"GEMINI_API_KEY",
+		"gemini-3.8-flash",
+		send_responses_with_image,
+		true
 	);
 
 	// NOTE: AsyncLog::non_atomic_mutate is racey be design.
@@ -667,16 +691,24 @@ mod gemini {
 
 mod vertex {
 	use super::*;
-	send_completions_tests!("vertex", "", "google/gemini-2.5-flash-lite");
-	send_completions_tool_tests!("vertex", "", "google/gemini-2.5-flash-lite");
-	send_messages_tests!("vertex", "", "google/gemini-2.5-flash-lite");
+	send_completions_tests!("vertex", "", "google/gemini-3.8-flash");
+	send_completions_tool_tests!("vertex", "", "google/gemini-3.8-flash");
+	send_messages_tests!("vertex", "", "google/gemini-3.8-flash");
 	send_messages_image_tests!(
 		"vertex",
 		"",
-		"google/gemini-2.5-flash-lite",
+		"google/gemini-3.8-flash",
 		send_messages_with_image_url
 	);
-	send_messages_tool_tests!("vertex", "", "google/gemini-2.5-flash-lite");
+	send_messages_tool_tests!("vertex", "", "google/gemini-3.8-flash");
+	provider_model_test!(
+		responses_image,
+		"vertex",
+		"",
+		"google/gemini-3.8-flash",
+		send_responses_with_image,
+		false
+	);
 
 	// TODO(https://github.com/agentgateway/agentgateway/pull/909) support this
 	provider_env_model_test!(
@@ -732,7 +764,7 @@ mod vertex {
 		messages_count_tokens_completions_backend,
 		"vertex",
 		"",
-		"google/gemini-2.5-flash-lite",
+		"google/gemini-3.8-flash",
 		send_messages_count_tokens
 	);
 }
@@ -755,20 +787,6 @@ mod azure {
 	);
 }
 
-// Azure AI Foundry tests.
-//
-// Required env vars:
-//   AGENTGATEWAY_E2E=true
-//   FOUNDRY_RESOURCE_NAME   — Foundry resource/workspace name (e.g. my-foundry-resource)
-//   FOUNDRY_ANTHROPIC_MODEL — Anthropic model deployed in Foundry (e.g. claude-3-5-haiku-20241022)
-//   FOUNDRY_OPENAI_MODEL    — OpenAI-compatible model deployed in Foundry (e.g. gpt-4o-mini)
-//
-// Example:
-//   AGENTGATEWAY_E2E=true \
-//   FOUNDRY_RESOURCE_NAME=my-resource \
-//   FOUNDRY_ANTHROPIC_MODEL=claude-3-5-haiku-20241022 \
-//   FOUNDRY_OPENAI_MODEL=gpt-4o-mini \
-//   cargo test --test integration tests::llm::foundry::
 mod foundry {
 	use super::*;
 
@@ -1298,7 +1316,7 @@ pub async fn send_messages_multi_turn_tool_use(gw: &AgentGateway) {
 				},
 				{
 					"role": "assistant",
-					"content": [tool_use]
+					"content": content
 				},
 				{
 					"role": "user",
@@ -1484,6 +1502,85 @@ async fn send_messages_with_image_url(gw: &AgentGateway) {
 	let body: serde_json::Value = serde_json::from_slice(&body.to_bytes()).expect("parse json");
 	assert_eq!(status, StatusCode::OK, "response: {body}");
 	assert_log_with_output_range("/v1/messages", false, &test_id, 1, 300).await;
+}
+
+// A dropped image still returns 200, so check the model saw it.
+async fn send_responses_with_image(gw: &AgentGateway, stream: bool) {
+	use http_body_util::BodyExt;
+
+	const RED_16X16_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
+
+	let resp = gw
+		.send_request_json(
+			"http://localhost/v1/responses",
+			json!({
+				"max_output_tokens": 1024,
+				"input": [
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "What colour is the attached image? Answer with one word, or 'none' if no image is attached."
+							},
+							{
+								"type": "input_image",
+								"image_url": format!("data:image/png;base64,{RED_16X16_PNG_B64}"),
+								"detail": "original"
+							}
+						]
+					}
+				],
+				"stream": stream,
+			}),
+		)
+		.await;
+
+	let test_id = test_id_from_response(&resp);
+	let status = resp.status();
+	let bytes = resp
+		.into_body()
+		.collect()
+		.await
+		.expect("collect body")
+		.to_bytes();
+	let body = String::from_utf8_lossy(&bytes);
+	assert_eq!(status, StatusCode::OK, "body: {body}");
+	let answer = if stream {
+		let mut answer = String::new();
+		let mut completed = false;
+		for event in body
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+		{
+			completed = event["type"] == "response.completed";
+			if event["type"] == "response.output_text.delta"
+				&& let Some(delta) = event["delta"].as_str()
+			{
+				answer.push_str(delta);
+			}
+		}
+		assert!(
+			completed,
+			"expected stream to end with response.completed, got: {body}"
+		);
+		answer
+	} else {
+		let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+		body["output"]
+			.as_array()
+			.expect("output array")
+			.iter()
+			.flat_map(|item| item["content"].as_array().cloned().unwrap_or_default())
+			.filter_map(|part| part["text"].as_str().map(str::to_owned))
+			.collect::<String>()
+	};
+	assert!(
+		answer.to_lowercase().contains("red"),
+		"expected the model to see a red image, got: {answer:?}"
+	);
+	assert_request_log("/v1/responses", stream, &test_id).await;
 }
 
 async fn send_messages_count_tokens(gw: &AgentGateway) {

@@ -1,4 +1,5 @@
-import { Link } from '@tanstack/react-router';
+import { useMutation } from '@tanstack/react-query';
+import { Button, Checkbox, Input, Tag } from 'antd';
 import {
 	Bot,
 	Braces,
@@ -16,9 +17,9 @@ import { type ReactNode, useEffect, useMemo, useState } from 'react';
 
 import { sendChatCompletion, sendMcpJsonRpc } from '@/api/playgroundApi';
 import { claudeSubscriptionWarning } from '@/claudeSubscription';
-import { CatalogModelSelector } from '@/components/CatalogModelSelector';
 import { GatewayModelPicker } from '@/components/GatewayModelPicker';
 import {
+	ButtonLink,
 	Dropdown,
 	Field,
 	FieldGroup,
@@ -28,24 +29,28 @@ import {
 	StatusBanner
 } from '@/components/Primitives';
 import { ProviderIcon } from '@/components/ProviderIcon';
+import { WildcardModelSelector } from '@/components/WildcardModelSelector';
 import { providerLabel } from '@/config';
-import { corsNeedsUpdate, currentOrigin, playgroundCorsPolicy } from '@/cors';
+import { contentKeys } from '@/contentKeys';
+import { corsNeedsUpdate, currentOrigin, playgroundCorsPolicy, waitForLlmCors } from '@/cors';
 import { hasKeyValue, keyLabel } from '@/credentialDisplay';
 import { llmPlaygroundEndpoint, mcpPlaygroundEndpoint } from '@/gatewayUrls';
 import {
-	useLlmConfigData,
-	useMcpConfigData,
+	useConfigResourcesByKind,
+	useLlmClientData,
+	useMcpEndpoints,
+	useRuntimeInfo,
 	useStoredStringState,
 	useUpsertPolicyResource
 } from '@/hooks';
 import { extractMcpTools, initializeMcpSession, type McpTool, nextRpcId } from '@/mcp';
+import { modelLabel, modelMatchHeaders, modelOptionValue, modelSubtitle } from '@/modelLabel';
 import {
 	isWildcardModelName,
 	modelCatalogProvider,
 	modelProviderLabel,
 	resolveModelName,
-	wildcardModelPrefix,
-	wildcardResolvedSuffix
+	wildcardMatchesModel
 } from '@/modelResolution';
 import { markSetupStep, useSetupProgress } from '@/setupProgress';
 import type { CorsPolicy, LlmModel, LlmProvider, ProviderName } from '@/types';
@@ -116,18 +121,18 @@ const legacySecretStorageKeys = [
 export function PlaygroundPage() {
 	const progress = useSetupProgress();
 	const {
-		config,
-		hybrid,
-		filePolicies,
-		policies,
 		models,
 		virtualModels,
 		providers,
 		apiKeys,
+		modelsHidden,
 		isLoading: configDataLoading,
 		error: configDataError
-	} = useLlmConfigData();
-	const mcpData = useMcpConfigData();
+	} = useLlmClientData();
+	const runtime = useRuntimeInfo();
+	const hybrid = runtime.data?.ui.configStoreMode === 'hybrid';
+	const llmPolicyQuery = useConfigResourcesByKind('llm.policy');
+	const mcp = useMcpEndpoints();
 	const [catalogSelection, setCatalogSelection] = useState<{
 		provider: string;
 		model: string;
@@ -135,9 +140,11 @@ export function PlaygroundPage() {
 	const upsertPolicy = useUpsertPolicyResource();
 	const modelOptions = useMemo(
 		() => [
-			...models.map(item => ({
+			...models.map((item, index) => ({
 				kind: 'model' as const,
 				name: item.name,
+				value: modelOptionValue(models, index),
+				description: modelSubtitle(item) || undefined,
 				icon: <ProviderIcon provider={modelProviderLabel(item, providers) as ProviderName} />,
 				searchText: `${item.name} ${modelProviderLabel(item, providers)} ${providerLabel(item.provider)}`,
 				config: item
@@ -145,6 +152,8 @@ export function PlaygroundPage() {
 			...virtualModels.map(item => ({
 				kind: 'virtual' as const,
 				name: item.name,
+				value: item.name,
+				description: 'Virtual model',
 				icon: <GitBranch size={16} />,
 				searchText: `${item.name} virtual`,
 				config: item
@@ -155,7 +164,8 @@ export function PlaygroundPage() {
 	const rawVirtualKeys = useMemo(() => apiKeys.filter(hasKeyValue), [apiKeys]);
 	const [storedModel, setStoredModel] = useStoredStringState(storageKeys.model, '');
 	const [model, setModel] = useState(() => queryModel() ?? storedModel);
-	const llmEndpoint = llmPlaygroundEndpoint(config.data);
+	const endpoints = runtime.data?.config?.endpoints;
+	const llmEndpoint = llmPlaygroundEndpoint(endpoints?.llm);
 	const llmBaseUrl = llmEndpoint.baseUrl;
 	const [specificModel, setSpecificModel] = useStoredStringState(storageKeys.specificModel, '');
 	const [apiKeyMode, setApiKeyMode] = useState<'saved' | 'raw'>(() => storedApiKeyMode());
@@ -168,35 +178,29 @@ export function PlaygroundPage() {
 	const [error, setError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [runSteps, setRunSteps] = useState<RunStep[]>([]);
-	const mcpEndpoint = mcpPlaygroundEndpoint(mcpData.data);
+	// Tools come from the first MCP endpoint: the top-level targets when there are any.
+	const firstMcpEndpoint = mcp.endpoints[0];
+	const mcpEndpoint = mcpPlaygroundEndpoint(endpoints?.mcp, firstMcpEndpoint?.path);
 	const derivedMcpBaseUrl = mcpEndpoint.baseUrl;
 	const [mcpEnabled, setMcpEnabled] = useState(false);
 	const [mcpSessionId, setMcpSessionId] = useState('');
 	const [mcpTools, setMcpTools] = useState<PlaygroundTool[]>([]);
-	const mcpServerCount = mcpData.data?.mcp?.targets?.length ?? 0;
+	const mcpServerCount = firstMcpEndpoint?.targets.length ?? 0;
 
 	useEffect(() => {
 		for (const key of legacySecretStorageKeys) localStorage.removeItem(key);
 	}, []);
 
-	const savedModelExists = modelOptions.some(item => item.name === model);
-	const selectedModel = (savedModelExists ? model : '') || modelOptions[0]?.name || '';
-	const selectedModelOption = modelOptions.find(item => item.name === selectedModel);
+	const savedModelExists = modelOptions.some(item => item.value === model);
+	const selectedModel = (savedModelExists ? model : '') || modelOptions[0]?.value || '';
+	const selectedModelOption = modelOptions.find(item => item.value === selectedModel);
 	const selectedModelConfig =
 		selectedModelOption?.kind === 'model' ? selectedModelOption.config : undefined;
 	const displayRequestModel = catalogSelection
 		? ''
 		: playgroundRequestModel(selectedModelOption, selectedModel, specificModel, providers);
-	const wildcardPrefix =
-		selectedModelConfig && isWildcardModelName(selectedModelConfig.name)
-			? wildcardModelPrefix(selectedModelConfig.name)
-			: '';
-	const specificModelSuffix =
-		selectedModelConfig && isWildcardModelName(selectedModelConfig.name)
-			? wildcardResolvedSuffix(displayRequestModel, selectedModelConfig.name, wildcardPrefix)
-			: specificModel;
 	const selectedCatalogProvider = selectedModelConfig
-		? modelProviderLabel(selectedModelConfig, providers)
+		? modelCatalogProvider(selectedModelConfig, providers)
 		: null;
 	const selectedKeyOptionRef = rawVirtualKeys.some(
 		(item, index) => virtualKeyStorageRef(item, index) === selectedKeyRef
@@ -211,19 +215,27 @@ export function PlaygroundPage() {
 		rawVirtualKeys[0]?.key ??
 		'';
 	const selectedKeyValue = apiKeyMode === 'saved' && rawVirtualKeys.length > 0 ? savedKey : apiKey;
-	const llmCors = policies.cors as CorsPolicy | null | undefined;
-	const fileCorsOwned = Object.hasOwn(filePolicies, 'cors');
-	const fileMcpCorsOwned = Boolean(
-		mcpData.rawConfig.data?.mcp?.policies &&
-			Object.hasOwn(mcpData.rawConfig.data.mcp.policies, 'cors')
-	);
+	const llmCorsResource = llmPolicyQuery.data?.resources.find(policy => policy.id === 'cors');
+	const llmCors = llmCorsResource?.value as CorsPolicy | undefined;
+	const applyCors = useMutation({
+		mutationFn: async () => {
+			await upsertPolicy.mutateAsync({
+				kind: 'llm.policy',
+				id: 'cors',
+				value: playgroundCorsPolicy(llmCors, 'llm')
+			});
+			await waitForLlmCors(llmBaseUrl);
+		}
+	});
+	const fileCorsOwned = llmCorsResource?.source === 'file';
+	const mcpCors = mcp.corsFor(firstMcpEndpoint);
 	const needsCors =
-		!configDataLoading && !configDataError && config.data && !llmEndpoint.sameOrigin
-			? corsNeedsUpdate(llmCors, 'llm')
-			: false;
+		applyCors.isPending ||
+		applyCors.isError ||
+		(llmPolicyQuery.data && !llmEndpoint.sameOrigin ? corsNeedsUpdate(llmCors, 'llm') : false);
 	const needsMcpCors =
-		mcpEnabled && mcpData.data && !mcpEndpoint.sameOrigin
-			? corsNeedsUpdate(mcpData.data.mcp?.policies?.cors, 'mcp')
+		mcpEnabled && mcpCors && !mcpEndpoint.sameOrigin
+			? corsNeedsUpdate(mcpCors.policy, 'mcp')
 			: false;
 	const sendBlockers = sendReadinessBlockers({
 		loading,
@@ -234,22 +246,21 @@ export function PlaygroundPage() {
 		apiKeyMode,
 		virtualKeysCount: rawVirtualKeys.length
 	});
-	const corsSaving = upsertPolicy.isPending;
-	const corsSaveError = upsertPolicy.error?.message ?? null;
+	if (applyCors.isPending || applyCors.isError)
+		sendBlockers.push('Waiting for the LLM CORS policy.');
+	const corsSaving = upsertPolicy.isPending || applyCors.isPending;
+	const corsSaveError = applyCors.error?.message ?? upsertPolicy.error?.message ?? null;
 
 	function applyLlmCors() {
-		upsertPolicy.mutate({
-			kind: 'llm.policy',
-			id: 'cors',
-			value: playgroundCorsPolicy(llmCors, 'llm')
-		});
+		applyCors.mutate();
 	}
 
 	function applyMcpCors() {
+		if (!mcpCors) return;
 		upsertPolicy.mutate({
 			kind: 'mcp.policy',
-			id: 'cors',
-			value: playgroundCorsPolicy(mcpData.data?.mcp?.policies?.cors, 'mcp')
+			id: mcpCors.id,
+			value: playgroundCorsPolicy(mcpCors.policy, 'mcp')
 		});
 	}
 
@@ -320,7 +331,8 @@ export function PlaygroundPage() {
 				baseUrl: llmBaseUrl,
 				model: displayRequestModel,
 				apiKey: selectedKeyValue,
-				messages: [{ role: 'user', content: 'Reply with OK.' }]
+				messages: [{ role: 'user', content: 'Reply with OK.' }],
+				headers: selectedModelConfig && modelMatchHeaders(selectedModelConfig)
 			});
 			if (!assistantContent(response))
 				throw new Error(
@@ -390,7 +402,8 @@ export function PlaygroundPage() {
 				model: requestModel,
 				apiKey: selectedKeyValue,
 				messages: toOpenAiMessages(outboundMessages),
-				tools
+				tools,
+				headers: selectedModelConfig && modelMatchHeaders(selectedModelConfig)
 			});
 			if (assistantContent(response) || extractToolCalls(response).length) {
 				markSetupStep('testedModel', selectedModel);
@@ -464,7 +477,8 @@ export function PlaygroundPage() {
 					model: requestModel,
 					apiKey: selectedKeyValue,
 					messages: toOpenAiMessages(followUpMessages),
-					tools
+					tools,
+					headers: selectedModelConfig && modelMatchHeaders(selectedModelConfig)
 				});
 				const finalLatencyMs = Math.round(performance.now() - finalStarted);
 				setRunSteps([
@@ -520,6 +534,7 @@ export function PlaygroundPage() {
 		}
 	}
 
+	const messageKeys = contentKeys(messages.map(message => message.role));
 	return (
 		<div className="page-stack">
 			<PageHeader title="LLM Playground" description="Send test requests through the gateway." />
@@ -551,13 +566,13 @@ export function PlaygroundPage() {
 					title="Browser access is not allowed"
 					action={
 						hybrid && fileCorsOwned ? (
-							<Link className="button" to="/llm/policies" hash="cors">
+							<ButtonLink to="/llm/policies" hash="cors">
 								Configure CORS
-							</Link>
+							</ButtonLink>
 						) : (
-							<button className="button" type="button" disabled={corsSaving} onClick={applyLlmCors}>
+							<Button disabled={corsSaving} onClick={applyLlmCors}>
 								Apply CORS
-							</button>
+							</Button>
 						)
 					}
 				>
@@ -570,14 +585,14 @@ export function PlaygroundPage() {
 					state="warn"
 					title="MCP browser access is not allowed"
 					action={
-						hybrid && fileMcpCorsOwned ? (
-							<Link className="button" to="/mcp/policies" hash="cors">
+						hybrid && mcpCors?.fileOwned ? (
+							<ButtonLink to="/mcp/policies" hash="cors">
 								Configure CORS
-							</Link>
+							</ButtonLink>
 						) : (
-							<button className="button" type="button" disabled={corsSaving} onClick={applyMcpCors}>
+							<Button disabled={corsSaving} onClick={applyMcpCors}>
 								Apply MCP CORS
-							</button>
+							</Button>
 						)
 					}
 				>
@@ -586,9 +601,15 @@ export function PlaygroundPage() {
 				</StatusBanner>
 			) : null}
 			{!configDataLoading && !configDataError && modelOptions.length === 0 ? (
-				<StatusBanner state="warn" title="No configured models">
-					Create a model before testing chat traffic.
-				</StatusBanner>
+				modelsHidden ? (
+					<StatusBanner state="info" title="Models are hidden">
+						Your access does not include viewing models.
+					</StatusBanner>
+				) : (
+					<StatusBanner state="warn" title="No configured models">
+						Create a model before testing chat traffic.
+					</StatusBanner>
+				)
 			) : null}
 			{claudeSubscriptionWarning(selectedModelConfig, providers) ? (
 				<StatusBanner state="warn" title="Claude subscription key detected">
@@ -618,41 +639,38 @@ export function PlaygroundPage() {
 									models={models}
 									providers={providers}
 									configuredOptions={modelOptions.map(item => ({
-										value: item.name,
-										label: item.name,
+										value: item.value,
+										label: item.kind === 'model' ? modelLabel(item.config) : item.name,
+										description: item.description,
 										searchText: item.searchText
 									}))}
 									catalogSelection={catalogSelection}
 									onCatalogSelection={setCatalogSelection}
 									onSelect={(name, specific) => {
 										setModel(name);
-										if (specific !== undefined) setSpecificModel(specific);
+										setSpecificModel(specific ?? '');
 									}}
 								/>
 							</FieldGroup>
 							{!catalogSelection &&
 							selectedModelConfig &&
 							isWildcardModelName(selectedModelConfig.name) ? (
-								<FieldGroup
+								<Field
 									label="Specific model"
 									hint="Model uses a wildcard; specify the specific model."
 								>
-									<div className="target-resolved-composite">
-										{wildcardPrefix ? (
-											<span className="target-prefix">{wildcardPrefix}</span>
-										) : null}
-										<CatalogModelSelector
+									{(id, hintId) => (
+										<WildcardModelSelector
+											id={id}
 											ariaLabel="Specific model"
-											value={specificModelSuffix}
-											provider={
-												selectedModelConfig
-													? modelCatalogProvider(selectedModelConfig, providers)
-													: null
-											}
-											onChange={value => setSpecificModel(`${wildcardPrefix}${value}`)}
+											aria-describedby={hintId}
+											model={selectedModelConfig}
+											value={specificModel}
+											provider={selectedCatalogProvider}
+											onChange={setSpecificModel}
 										/>
-									</div>
-								</FieldGroup>
+									)}
+								</Field>
 							) : (
 								<div aria-hidden="true" />
 							)}
@@ -690,9 +708,8 @@ export function PlaygroundPage() {
 							</FieldGroup>
 							{apiKeyMode === 'raw' || rawVirtualKeys.length === 0 ? (
 								<Field label="Raw API key">
-									<input
+									<Input
 										value={apiKey}
-										type="text"
 										className="masked-secret-input"
 										autoComplete="off"
 										autoCorrect="off"
@@ -712,12 +729,11 @@ export function PlaygroundPage() {
 						</div>
 						{mcpServerCount > 0 ? (
 							<div className="playground-tool-cell">
-								<label className="config-option-row">
-									<input
-										type="checkbox"
-										checked={mcpEnabled}
-										onChange={event => setMcpEnabled(event.target.checked)}
-									/>
+								<Checkbox
+									className="option-checkbox"
+									checked={mcpEnabled}
+									onChange={event => setMcpEnabled(event.target.checked)}
+								>
 									<span>
 										<strong>
 											Include MCP tools ({mcpServerCount}{' '}
@@ -725,7 +741,7 @@ export function PlaygroundPage() {
 										</strong>
 										<small>Let the model call tools exposed by the MCP gateway.</small>
 									</span>
-								</label>
+								</Checkbox>
 							</div>
 						) : null}
 					</div>
@@ -740,7 +756,11 @@ export function PlaygroundPage() {
 							<ChevronDown size={16} />
 						</summary>
 						<Field label="System prompt">
-							<textarea rows={4} value={system} onChange={event => setSystem(event.target.value)} />
+							<Input.TextArea
+								rows={4}
+								value={system}
+								onChange={event => setSystem(event.target.value)}
+							/>
 						</Field>
 					</details>
 				</Panel>
@@ -751,13 +771,7 @@ export function PlaygroundPage() {
 							<div className="chat-empty">No messages yet.</div>
 						) : (
 							messages.map((message, index) => (
-								<ChatMessageView
-									message={message}
-									key={`${message.role}-${
-										// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-										index
-									}`}
-								/>
+								<ChatMessageView message={message} key={messageKeys[index]} />
 							))
 						)}
 						{loading ? (
@@ -773,7 +787,7 @@ export function PlaygroundPage() {
 						) : null}
 					</div>
 					<Field label="User message">
-						<textarea
+						<Input.TextArea
 							rows={6}
 							value={prompt}
 							onChange={event => setPrompt(event.target.value)}
@@ -787,18 +801,15 @@ export function PlaygroundPage() {
 						/>
 					</Field>
 					<div className="button-row">
-						<button
-							className="button primary"
-							type="button"
+						<Button
+							type="primary"
+							icon={<Send size={16} />}
 							disabled={sendBlockers.length > 0}
 							onClick={() => void send()}
 						>
-							<Send size={16} />
 							Send
-						</button>
-						<button
-							className="button"
-							type="button"
+						</Button>
+						<Button
 							disabled={loading || messages.length === 0}
 							onClick={() => {
 								setMessages([]);
@@ -807,7 +818,7 @@ export function PlaygroundPage() {
 							}}
 						>
 							Clear
-						</button>
+						</Button>
 					</div>
 					{sendBlockers.length ? (
 						<div className="playground-send-blockers">
@@ -856,10 +867,7 @@ function playgroundRequestModel(
 function normalizedSpecificModel(model: LlmModel, specificModel: string) {
 	if (!isWildcardModelName(model.name)) return specificModel;
 	const trimmed = specificModel.trim();
-	const prefix = wildcardModelPrefix(model.name);
-	if (!trimmed || trimmed === prefix) return '';
-	if (prefix && !trimmed.startsWith(prefix)) return '';
-	return trimmed;
+	return wildcardMatchesModel(model.name, trimmed) ? trimmed : '';
 }
 
 function ChatMessageView(props: { message: ChatMessage }) {
@@ -935,26 +943,20 @@ function MessageMetaChips(props: { meta: MessageMeta }) {
 	return (
 		<div className="message-meta-chips">
 			{chips.map(chip => (
-				<span className="message-meta-chip" key={chip.key}>
-					{chip.icon}
+				<Tag key={chip.key} icon={chip.icon}>
 					{chip.label}
-				</span>
+				</Tag>
 			))}
 		</div>
 	);
 }
 
 function RunTimeline(props: { steps: RunStep[] }) {
+	const keys = contentKeys(props.steps.map(step => step.label));
 	return (
 		<div className="playground-run-timeline">
 			{props.steps.map((step, index) => (
-				<div
-					className={`run-step ${step.state}`}
-					key={`${
-						// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-						index
-					}-${step.label}`}
-				>
+				<div className={`run-step ${step.state}`} key={keys[index]}>
 					<span className="run-step-dot">
 						{step.state === 'active' ? <Loader2 className="spin" size={12} /> : null}
 					</span>
@@ -971,7 +973,7 @@ function ToolCallSummary(props: { message: ChatMessage }) {
 			{props.message.content.trim() ? <p>{props.message.content}</p> : null}
 			{props.message.tool_calls?.map(call => (
 				<div className="tool-call-row" key={call.id}>
-					<span className="tool-pill">Tool call</span>
+					<Tag>Tool call</Tag>
 					<strong>{call.function?.name || 'unknown'}</strong>
 					<small>{summarizeValue(parseToolArguments(call.function?.arguments))}</small>
 				</div>
@@ -984,7 +986,7 @@ function ToolResultSummary(props: { message: ChatMessage }) {
 	return (
 		<div className="tool-call-summary">
 			<div className="tool-call-row">
-				<span className="tool-pill">Tool result</span>
+				<Tag>Tool result</Tag>
 				<strong>{props.message.name || 'unknown'}</strong>
 				<small>{summarizeToolResult(props.message.content)}</small>
 			</div>

@@ -9,13 +9,16 @@ use serde_json::{Map, Value};
 use tracing::{debug, trace, warn};
 
 use super::{AuthorizationLocation, BackendAuthError};
-use crate::http::Request;
 use crate::http::jwt::Claims;
 use crate::http::oauth::{TOKEN_TYPE_ACCESS, TOKEN_TYPE_ID, TOKEN_TYPE_ID_JAG, TOKEN_TYPE_JWT};
+use crate::http::{Request, jwt};
+use crate::mcp::auth::McpResourceChallenge;
 use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
 use crate::serdes::schema;
-use crate::types::agent::SimpleBackendReferenceWithPolicies;
+use crate::types::agent::{
+	SimpleBackendReferenceWithPolicies, SimpleBackendReferenceWithPoliciesAndPath,
+};
 use crate::types::agent_xds::{
 	Diagnostics, authorization_location, optional_authorization_location,
 	permissive_cel_expression_arc, resolve_simple_reference,
@@ -28,18 +31,19 @@ pub(crate) mod client_auth;
 mod cross_app_access;
 mod transport;
 
-use cache::{InMemoryTokenCache, TokenCacheResult};
+use cache::InMemoryTokenCache;
 use client_auth::sign_client_assertion;
 pub use client_auth::{OAuthClientAuth, OAuthClientAuthMethod, PrivateKeyJwt};
 pub use cross_app_access::CrossAppAccessAuth;
-pub(super) use transport::FetchError;
+pub(crate) use transport::FetchError;
 
 #[apply(schema!)]
 pub struct OAuthTokenExchangeAuth {
 	// ----- Token endpoint -----
 	/// Backend serving the RFC 8693 token endpoint and policies used when connecting to it.
+	/// A `host` URL may include the token endpoint path, such as `https://auth.example.com/oauth/token`.
 	#[serde(flatten)]
-	target: SimpleBackendReferenceWithPolicies,
+	target: SimpleBackendReferenceWithPoliciesAndPath,
 	/// Token endpoint path on the backend; defaults to "/".
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	path: String,
@@ -110,7 +114,7 @@ pub struct OAuthTokenExchangeAuth {
 struct ChainedExchange {
 	/// Backend serving the chained RFC 7523 token endpoint and policies used when connecting to it.
 	#[serde(flatten)]
-	target: SimpleBackendReferenceWithPolicies,
+	target: SimpleBackendReferenceWithPoliciesAndPath,
 	/// Token endpoint path on the backend; defaults to "/".
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	path: String,
@@ -140,6 +144,7 @@ impl ChainedExchange {
 				self.path
 			));
 		}
+		validate_token_endpoint_path(&self.target, &self.path)?;
 		if let Some(client_auth) = &self.client_auth {
 			client_auth.validate_load()?;
 		}
@@ -152,6 +157,16 @@ impl ChainedExchange {
 	fn evaluate_additional_params(&self, req: &Request) -> anyhow::Result<Vec<(String, String)>> {
 		evaluate_additional_params(&self.additional_params, req)
 	}
+}
+
+fn validate_token_endpoint_path(
+	target: &SimpleBackendReferenceWithPoliciesAndPath,
+	path: &str,
+) -> Result<(), String> {
+	if target.path.is_some() && !path.is_empty() {
+		return Err("path must not be set when the host URL includes a path".into());
+	}
+	Ok(())
 }
 
 /// Spec-defined form parameters that `additional_params` must not override.
@@ -177,6 +192,7 @@ impl OAuthTokenExchangeAuth {
 		if !self.path.is_empty() && !self.path.starts_with('/') {
 			return Err(format!("path {:?} must start with /", self.path));
 		}
+		validate_token_endpoint_path(&self.target, &self.path)?;
 		if self.grant_type == OAuthGrantType::JwtBearer {
 			if self.requested_token_type.is_some() {
 				return Err("requested_token_type is only valid with the token-exchange grant".into());
@@ -300,9 +316,12 @@ impl OAuthTokenExchangeAuth {
 		let cache = token_cache_from_proto(t.cache)?;
 
 		let auth = Self {
-			target: SimpleBackendReferenceWithPolicies {
-				target: Arc::new(target),
-				policies,
+			target: SimpleBackendReferenceWithPoliciesAndPath {
+				target: SimpleBackendReferenceWithPolicies {
+					target: Arc::new(target),
+					policies,
+				},
+				path: None,
 			},
 			path,
 			grant_type,
@@ -348,6 +367,22 @@ impl OAuthTokenExchangeAuth {
 				debug!(source=?self.subject_token.source, "oauth token exchange subject token missing");
 				ProxyError::InvalidRequest
 			})?;
+		// The subject token need not pass through a JWT policy. Decode JWT-shaped tokens directly so
+		// an expired credential still produces the 401 clients use to refresh. This is only a local
+		// expiry check, not a trust decision; the authorization server still validates the token.
+		#[derive(serde::Deserialize)]
+		struct ExpClaim {
+			exp: Option<f64>,
+		}
+		let expired = decode_unverified_jwt_claims::<ExpClaim>(&subject_token)
+			.and_then(|claims| claims.exp)
+			.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
+		if expired {
+			let err = ProxyError::JwtAuthenticationFailure(jwt::TokenError::Invalid(
+				jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
+			));
+			return Err(McpResourceChallenge::wrap(req, err));
+		}
 		let actor = self
 			.actor_token
 			.as_ref()
@@ -374,6 +409,7 @@ impl OAuthTokenExchangeAuth {
 			actor,
 			extra_params,
 			chained_extra_params,
+			cache_context: vec![],
 		})
 	}
 
@@ -715,6 +751,7 @@ struct ExchangeRequest {
 	actor: Option<(SecretString, OAuthTokenType)>,
 	extra_params: Vec<(String, String)>,
 	chained_extra_params: Vec<(String, String)>,
+	cache_context: Vec<String>,
 }
 
 impl ExchangeRequest {
@@ -724,6 +761,86 @@ impl ExchangeRequest {
 			extra_params,
 			..Default::default()
 		}
+	}
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TokenExchangeClient {
+	cache: InMemoryTokenCache,
+	timeout: Duration,
+	response_limit: usize,
+}
+
+pub(crate) struct TokenExchangeRequest<'a> {
+	pub endpoint: &'a str,
+	pub subject_token: SecretString,
+	pub audiences: &'a [String],
+	pub scopes: &'a [String],
+	pub resources: &'a [String],
+	pub requested_token_type: Option<&'a str>,
+	pub additional_parameters: &'a [(String, String)],
+}
+
+impl TokenExchangeClient {
+	pub(crate) fn new(default_ttl: Duration, timeout: Duration, response_limit: usize) -> Self {
+		Self {
+			cache: InMemoryTokenCache::new(cache::DEFAULT_CACHE_CAPACITY, default_ttl),
+			timeout,
+			response_limit,
+		}
+	}
+
+	pub(crate) async fn exchange(
+		&self,
+		client: &PolicyClient,
+		request: TokenExchangeRequest<'_>,
+	) -> Result<SecretString, FetchError> {
+		let mut audiences = request.audiences.to_vec();
+		audiences.sort_unstable();
+		let mut scopes = request.scopes.to_vec();
+		scopes.sort_unstable();
+		let mut resources = request.resources.to_vec();
+		resources.sort_unstable();
+		let requested_token_type = request
+			.requested_token_type
+			.map(|token_type| {
+				OAuthTokenType::from_urn(token_type).ok_or_else(|| {
+					BackendAuthError::local(anyhow::anyhow!(
+						"invalid requested token type {token_type:?}"
+					))
+				})
+			})
+			.transpose()?;
+		let cache_context = std::iter::once(request.endpoint.to_owned())
+			.chain(audiences.iter().map(|value| format!("audience:{value}")))
+			.chain(scopes.iter().map(|value| format!("scope:{value}")))
+			.chain(resources.iter().map(|value| format!("resource:{value}")))
+			.chain(
+				requested_token_type
+					.iter()
+					.map(|value| format!("requested_token_type:{}", value.as_str())),
+			)
+			.collect();
+		let exchange = ExchangeRequest {
+			subject_token: request.subject_token,
+			subject_token_type: OAuthTokenType::Jwt,
+			extra_params: request.additional_parameters.to_vec(),
+			cache_context,
+			..Default::default()
+		};
+		let spec = transport::TokenRequestSpec::at_uri(
+			request.endpoint,
+			&audiences,
+			&scopes,
+			&resources,
+			requested_token_type,
+		);
+		self
+			.cache
+			.get_or_insert_with(&exchange, || {
+				transport::request_token_at_uri(client, &spec, &exchange, self.timeout, self.response_limit)
+			})
+			.await
 	}
 }
 
@@ -867,25 +984,18 @@ async fn fetch_token(
 	auth: &OAuthTokenExchangeAuth,
 	req: ExchangeRequest,
 ) -> Result<SecretString, FetchError> {
-	let result = match auth.cache.as_ref() {
+	// TODO: export metrics
+	match auth.cache.as_ref() {
 		Some(cache) => {
 			cache
-				.get_or_insert_with(&req, || fetch_token_uncached(client, auth, &req))
-				.await?
+				.get_or_insert_with(&req, || {
+					trace!("token exchange cache miss");
+					fetch_token_uncached(client, auth, &req)
+				})
+				.await
 		},
-		None => {
-			let transport::TokenEndpointResponse { access_token, .. } =
-				fetch_token_uncached(client, auth, &req).await?;
-			TokenCacheResult::Miss(access_token)
-		},
-	};
-
-	// TODO: export metrics
-	match &result {
-		TokenCacheResult::Hit(_) => trace!("token exchange cache hit"),
-		TokenCacheResult::Miss(_) => trace!("token exchange succeeded"),
+		None => Ok(fetch_token_uncached(client, auth, &req).await?.access_token),
 	}
-	Ok(result.into_token())
 }
 
 async fn fetch_token_uncached(
@@ -893,16 +1003,20 @@ async fn fetch_token_uncached(
 	auth: &OAuthTokenExchangeAuth,
 	req: &ExchangeRequest,
 ) -> Result<transport::TokenEndpointResponse, FetchError> {
-	let first =
-		transport::request_token(client, &transport::TokenRequestSpec::from(auth), req).await?;
+	let first = transport::request_token_via_backend(
+		client,
+		&transport::ConfiguredTokenEndpoint::from(auth),
+		req,
+	)
+	.await?;
 	let Some(chained_exchange) = &auth.chained_exchange else {
 		return Ok(first);
 	};
 	let chained_req =
 		ExchangeRequest::jwt_bearer_assertion(first.access_token, req.chained_extra_params.clone());
-	transport::request_token(
+	transport::request_token_via_backend(
 		client,
-		&transport::TokenRequestSpec::from(chained_exchange),
+		&transport::ConfiguredTokenEndpoint::from(chained_exchange),
 		&chained_req,
 	)
 	.await

@@ -44,6 +44,15 @@ spec:
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
+      {{- else }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- end }}
+      {{- with .Values.controller.extraInitContainers }}
+      initContainers:
+      {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: controller
@@ -53,8 +62,11 @@ spec:
           {{- else }}
           securityContext:
             allowPrivilegeEscalation: false
+            privileged: false
             readOnlyRootFilesystem: true
             runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop:
               - ALL
@@ -175,8 +187,6 @@ spec:
             - name: AGW_ENABLE_INFER_EXT
               value: "true"
             {{- end }}
-            - name: AGW_ENABLE_AGENTGATEWAY_MODELS
-              value: {{ .Values.agentgatewayModels.enabled | quote }}
             {{- if .Values.xBackend.enabled }}
             - name: AGW_ENABLE_X_BACKEND
               value: "true"

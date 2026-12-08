@@ -234,8 +234,10 @@ output:
         weighted:
           targets:
           - model: gpt-5-mini
+            route: default/gpt-5-mini.llm
             weight: 90
           - model: gpt-5-large
+            route: default/openai-models.llm
             weight: 1
 - gateway:
     Name: virtual-models
@@ -251,6 +253,9 @@ output:
       concreteModel:
         backend:
           backend: default/gpt-5-mini/backend.llm
+        discoveryProvider: openai
+        discoveryProviderConfig:
+          openai: {}
       key: default/gpt-5-mini.llm
       listenerKey: default/virtual-models.llm
       match:
@@ -264,6 +269,8 @@ output:
         backend:
           backend: default/openai-models/backend.llm
         discoveryProvider: openai
+        discoveryProviderConfig:
+          openai: {}
         modelVisibility: INTERNAL
       key: default/openai-models.llm
       listenerKey: default/virtual-models.llm
@@ -299,6 +306,7 @@ output:
             - request.headers["x-session-id"]
             ttl: duration("5m")
           fallbackModel: gpt-5-mini
+          fallbackRoute: default/gpt-5-mini.llm
           headers:
             x-tenant: request.headers["x-tenant"]
           inlinePolicies:
@@ -325,8 +333,10 @@ output:
         conditional:
           targets:
           - model: gpt-5-large
+            route: default/openai-models.llm
             when: request.headers["x-tier"] == "premium"
           - model: gpt-5-mini
+            route: default/gpt-5-mini.llm
 status:
 - apiVersion: agentgateway.dev/v1alpha1
   kind: AgentgatewayModel

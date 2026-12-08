@@ -1,7 +1,8 @@
+import { InputNumber } from 'antd';
 import { ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 
-import { UnsupportedYamlFallback } from '@/components/EditorContracts';
+import { LostFieldsWarning, UnsupportedInForm, useMergedEdits } from '@/components/EditorContracts';
 import { EnumSelector } from '@/components/EnumSelector';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { Field, FieldGroup } from '@/components/Primitives';
@@ -10,13 +11,12 @@ import { ListEditor } from '@/policies/ListEditor';
 import {
 	hasUnsupportedTarget,
 	KeyValueEditor,
+	OptionCheckbox,
 	TargetEditor,
-	targetFrom,
-	unsupportedTargetLabel
+	targetFrom
 } from '@/policies/PolicyFormControls';
 import { PolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import type { ExtAuthzDraft } from '@/policies/types';
 import type { SchemaHelp } from '@/schemaHelp';
 
@@ -74,19 +74,10 @@ export function ExtAuthzPolicyEditor(props: {
 	const [addRequestHeaders, setAddRequestHeaders] = useState(http.addRequestHeaders ?? {});
 	const [httpMetadata, setHttpMetadata] = useState(http.metadata ?? {});
 	const preview = buildExtAuthz();
+	const merged = useMergedEdits(props.extAuthz, preview);
 
 	if (unsupportedTarget) {
-		return (
-			<UnsupportedYamlFallback
-				title="Unsupported target type"
-				value={props.extAuthz ?? {}}
-				schema={props.help.node(['$defs', 'ExtAuthz'])}
-				help={props.help}
-			>
-				This policy uses a {unsupportedTargetLabel(props.extAuthz)} target. The visual editor
-				currently supports host targets only.
-			</UnsupportedYamlFallback>
-		);
+		return <UnsupportedInForm supports="host targets" />;
 	}
 
 	function buildExtAuthz() {
@@ -105,8 +96,11 @@ export function ExtAuthzPolicyEditor(props: {
 				protocolMode === 'grpc'
 					? {
 							grpc: {
-								context: grpcContext,
-								metadata: grpcMetadata
+								context: Object.keys(grpcContext).length ? grpcContext : undefined,
+								// Without metadata the gateway forwards JWT claims, so an
+								// emptied map stays.
+								metadata:
+									Object.keys(grpcMetadata).length || grpc.metadata ? grpcMetadata : undefined
 							}
 						}
 					: {
@@ -114,8 +108,10 @@ export function ExtAuthzPolicyEditor(props: {
 								path: httpPath,
 								redirect: httpRedirect,
 								includeResponseHeaders,
-								addRequestHeaders,
-								metadata: httpMetadata
+								addRequestHeaders: Object.keys(addRequestHeaders).length
+									? addRequestHeaders
+									: undefined,
+								metadata: Object.keys(httpMetadata).length ? httpMetadata : undefined
 							}
 						}
 		}) as ExtAuthzDraft;
@@ -127,11 +123,13 @@ export function ExtAuthzPolicyEditor(props: {
 			className="policy-editor-stack"
 			onSubmit={event => {
 				event.preventDefault();
-				props.onSave(preview);
+				props.onSave(merged.value);
 			}}
 		>
+			<LostFieldsWarning lost={merged.lost} />
 			<TargetEditor
 				value={target}
+				help={props.help}
 				tooltip={props.help.field<ExtAuthz>('ExtAuthz', 'host')}
 				onChange={setTarget}
 			/>
@@ -145,18 +143,8 @@ export function ExtAuthzPolicyEditor(props: {
 						<EnumSelector
 							ariaLabel="Protocol"
 							value={protocolMode}
-							options={[
-								{
-									value: 'grpc',
-									label: 'gRPC',
-									description: 'Use Envoy external authorization over gRPC.'
-								},
-								{
-									value: 'http',
-									label: 'HTTP',
-									description: 'Call an HTTP authorization service.'
-								}
-							]}
+							schema={props.help.fieldNode<ExtAuthz>('ExtAuthz', 'protocol')}
+							labels={{ grpc: 'gRPC', http: 'HTTP' }}
 							onChange={setProtocolMode}
 						/>
 					</FieldGroup>
@@ -172,7 +160,7 @@ export function ExtAuthzPolicyEditor(props: {
 								{ value: 'allow', label: 'Allow' },
 								{ value: 'denyWithStatus', label: 'Deny with status' }
 							]}
-							schema={props.help.node(['$defs', 'FailureMode4'])}
+							schema={props.help.fieldNode<ExtAuthz>('ExtAuthz', 'failureMode')}
 							onChange={setFailureMode}
 						/>
 					</FieldGroup>
@@ -182,11 +170,7 @@ export function ExtAuthzPolicyEditor(props: {
 						label="Deny status"
 						tooltip={props.help.field<ExtAuthz>('ExtAuthz', 'failureMode.denyWithStatus')}
 					>
-						<input
-							type="number"
-							value={denyStatus}
-							onChange={event => setDenyStatus(Number(event.target.value))}
-						/>
+						<InputNumber value={denyStatus} onChange={value => setDenyStatus(Number(value ?? 0))} />
 					</Field>
 				) : null}
 				<ListEditor
@@ -196,29 +180,21 @@ export function ExtAuthzPolicyEditor(props: {
 					placeholder="authorization"
 					onChange={setIncludeRequestHeaders}
 				/>
-				<label className="config-option-row">
-					<input
-						type="checkbox"
-						checked={includeBody}
-						onChange={event => setIncludeBody(event.target.checked)}
-					/>
-					<span>
-						<strong>Include request body</strong>
-						<small>{props.help.field<ExtAuthz>('ExtAuthz', 'includeRequestBody')}</small>
-					</span>
-				</label>
+				<OptionCheckbox
+					checked={includeBody}
+					onChange={setIncludeBody}
+					title="Include request body"
+					description={props.help.field<ExtAuthz>('ExtAuthz', 'includeRequestBody')}
+				/>
 				{includeBody ? (
 					<div className="form-grid">
 						<Field
 							label="Max request bytes"
 							tooltip={props.help.field<BodyOptions>('BodyOptions', 'maxRequestBytes')}
 						>
-							<input
-								type="number"
-								value={maxRequestBytes}
-								onChange={event =>
-									setMaxRequestBytes(event.target.value === '' ? '' : Number(event.target.value))
-								}
+							<InputNumber
+								value={maxRequestBytes === '' ? null : maxRequestBytes}
+								onChange={value => setMaxRequestBytes(value == null ? '' : Number(value))}
 								placeholder="8192"
 							/>
 						</Field>
@@ -226,30 +202,18 @@ export function ExtAuthzPolicyEditor(props: {
 							label="Body options"
 							tooltip={props.help.field<ExtAuthz>('ExtAuthz', 'includeRequestBody')}
 						>
-							<label className="config-option-row">
-								<input
-									type="checkbox"
-									checked={allowPartialMessage}
-									onChange={event => setAllowPartialMessage(event.target.checked)}
-								/>
-								<span>
-									<strong>Allow partial message</strong>
-									<small>
-										{props.help.field<BodyOptions>('BodyOptions', 'allowPartialMessage')}
-									</small>
-								</span>
-							</label>
-							<label className="config-option-row">
-								<input
-									type="checkbox"
-									checked={packAsBytes}
-									onChange={event => setPackAsBytes(event.target.checked)}
-								/>
-								<span>
-									<strong>Pack as bytes</strong>
-									<small>{props.help.field<BodyOptions>('BodyOptions', 'packAsBytes')}</small>
-								</span>
-							</label>
+							<OptionCheckbox
+								checked={allowPartialMessage}
+								onChange={setAllowPartialMessage}
+								title="Allow partial message"
+								description={props.help.field<BodyOptions>('BodyOptions', 'allowPartialMessage')}
+							/>
+							<OptionCheckbox
+								checked={packAsBytes}
+								onChange={setPackAsBytes}
+								title="Pack as bytes"
+								description={props.help.field<BodyOptions>('BodyOptions', 'packAsBytes')}
+							/>
 						</FieldGroup>
 					</div>
 				) : null}
@@ -336,8 +300,6 @@ export function ExtAuthzPolicyEditor(props: {
 					/>
 				</PolicySection>
 			)}
-
-			<ResultingYaml value={preview} />
 		</form>
 	);
 }

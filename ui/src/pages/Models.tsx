@@ -1,4 +1,5 @@
-import { Link } from '@tanstack/react-router';
+import { createLink } from '@tanstack/react-router';
+import { Button, Input, InputNumber, Table, Tag } from 'antd';
 import {
 	Activity,
 	FileText,
@@ -15,11 +16,18 @@ import { useEffect, useMemo, useState } from 'react';
 
 import { CatalogModelSelector } from '@/components/CatalogModelSelector';
 import { ConfigDiffSaveActions } from '@/components/ConfigDiffDrawer';
+import {
+	LostFieldsWarning,
+	UnsupportedInForm,
+	useMergedEdits,
+	useRowKeys
+} from '@/components/EditorContracts';
 import { type CatalogSelection, GatewayModelPicker } from '@/components/GatewayModelPicker';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { catalogModelDraft, ModelCatalogBrowser } from '@/components/ModelCatalogBrowser';
 import { ModelCatalogStatus } from '@/components/ModelCatalogStatus';
 import {
+	ButtonLink,
 	ConfirmDialog,
 	Drawer,
 	EmptyState,
@@ -27,11 +35,12 @@ import {
 	FieldGroup,
 	PageHeader,
 	Panel,
+	SegmentedControl,
 	StatusBanner,
-	Tooltip,
-	YamlBlock
+	Tooltip
 } from '@/components/Primitives';
 import { ProviderIcon } from '@/components/ProviderIcon';
+import { WildcardModelSelector } from '@/components/WildcardModelSelector';
 import {
 	invalidProviderApiKey,
 	isDatabaseConfigResource,
@@ -41,9 +50,7 @@ import {
 	modelWarnings,
 	providerDisplayName,
 	providerLabel,
-	providerReferenceName,
-	upsertModel,
-	upsertVirtualModel
+	providerReferenceName
 } from '@/config';
 import type {
 	LocalLLMConditionalRouting,
@@ -53,19 +60,20 @@ import type {
 	LocalLLMWeightedRouting
 } from '@/gateway-config';
 import {
+	resetFinishedSaves,
 	useConfigDumpMode,
+	useConfigResourcesByKind,
 	useDeleteConfigResource,
-	useLlmConfigData,
+	useRuntimeInfo,
 	useUpsertConfigResource
 } from '@/hooks';
 import { isMagpie } from '@/magpie';
+import { modelLabel, modelOptionValue, modelSubtitle } from '@/modelLabel';
 import {
 	concreteModelName,
 	isWildcardModelName,
 	modelCatalogProvider,
-	selectedConfiguredModelName,
-	wildcardModelPrefix,
-	wildcardResolvedSuffix
+	selectedConfiguredModelName
 } from '@/modelResolution';
 import { DumpModelsView } from '@/pages/models/DumpModelsView';
 import { ModelMatchesEditor, normalizeMatches } from '@/pages/models/ModelMatchesEditor';
@@ -100,17 +108,22 @@ import { AuthorizationPolicyEditor } from '@/policies/AuthorizationPolicyEditor'
 import { KeyValueEditor } from '@/policies/PolicyFormControls';
 import { CollapsiblePolicySection } from '@/policies/PolicyLayout';
 import { cleanEmpty, parseYamlText, toYamlText } from '@/policies/policyUtils';
-import { ResultingYaml } from '@/policies/ResultingYaml';
 import type { AuthorizationDraft } from '@/policies/types';
 import { randomUuid } from '@/randomUuid';
 import { type SchemaHelp, useSchemaHelp } from '@/schemaHelp';
 import { markSetupStep } from '@/setupProgress';
-import type { GatewayConfig, LlmModel, LlmProvider, LlmVirtualModel, ProviderName } from '@/types';
+import type { LlmModel, LlmProvider, LlmVirtualModel, ProviderName } from '@/types';
 
+const TagLink = createLink(Tag);
+
+type ModelRow =
+	| { kind: 'model'; model: LlmModel; source: 'file' | 'database' }
+	| { kind: 'virtual'; model: LlmVirtualModel; source: 'file' | 'database' };
 type VirtualRoutingStrategy = 'weighted' | 'failover' | 'conditional';
 type ConditionalVirtualTarget = NonNullable<
 	LlmVirtualModel['routing']['conditional']
 >['targets'][number];
+type FailoverVirtualTarget = NonNullable<LlmVirtualModel['routing']['failover']>['targets'][number];
 
 export function ModelsPage() {
 	const mode = useConfigDumpMode();
@@ -144,8 +157,32 @@ export function ModelsPage() {
 
 function ModelsEditorPage() {
 	const [inventory, setInventory] = useState(isMagpie ? 'catalog' : 'configured');
-	const { config, hybrid, resources, models, virtualModels, providers, isLoading, error } =
-		useLlmConfigData();
+	const runtime = useRuntimeInfo();
+	const hybrid = runtime.data?.ui.configStoreMode === 'hybrid';
+	const modelQuery = useConfigResourcesByKind('llm.model');
+	const virtualModelQuery = useConfigResourcesByKind('llm.virtualModel');
+	const providerQuery = useConfigResourcesByKind('llm.provider');
+	const modelResources = modelQuery.data?.resources;
+	const virtualModelResources = virtualModelQuery.data?.resources;
+	const providerResources = providerQuery.data?.resources;
+	const models = useMemo(
+		() => modelResources?.map(resource => resource.value) ?? [],
+		[modelResources]
+	);
+	const virtualModels = useMemo(
+		() => virtualModelResources?.map(resource => resource.value) ?? [],
+		[virtualModelResources]
+	);
+	const providers = useMemo(
+		() => providerResources?.map(resource => resource.value) ?? [],
+		[providerResources]
+	);
+	const isLoading =
+		runtime.isLoading ||
+		modelQuery.isLoading ||
+		virtualModelQuery.isLoading ||
+		providerQuery.isLoading;
+	const error = runtime.error ?? modelQuery.error ?? virtualModelQuery.error ?? providerQuery.error;
 	const upsertResource = useUpsertConfigResource();
 	const deleteResource = useDeleteConfigResource();
 	const [savedModel, setSavedModel] = useState<string | null>(null);
@@ -201,32 +238,40 @@ function ModelsEditorPage() {
 	const activeVirtualEditing =
 		editingVirtual ??
 		(modelHash?.kind === 'add' && modelHash.type === 'virtual'
-			? { model: makeEmptyVirtualModel() }
+			? { model: makeEmptyVirtualModel(defaultVirtualTargetModel(models)) }
 			: null);
 	const editingDatabaseModel = Boolean(
 		hybrid &&
 			activeEditing &&
 			(!activeEditing.previousId ||
-				isDatabaseConfigResource(resources, 'llm.model', activeEditing.previousId))
+				isDatabaseConfigResource(modelResources, 'llm.model', activeEditing.previousId))
 	);
 	const editingDatabaseVirtualModel = Boolean(
 		hybrid &&
 			activeVirtualEditing &&
 			(!activeVirtualEditing.previousName ||
-				isDatabaseConfigResource(resources, 'llm.virtualModel', activeVirtualEditing.previousName))
+				isDatabaseConfigResource(
+					virtualModelResources,
+					'llm.virtualModel',
+					activeVirtualEditing.previousName
+				))
 	);
-	const modelRows = useMemo(
-		() => [
-			...models.map(model => ({ kind: 'model' as const, model })),
-			...virtualModels.map(model => ({ kind: 'virtual' as const, model }))
-		],
-		[models, virtualModels]
-	);
+	const modelRows: ModelRow[] = [
+		...(modelResources ?? []).map(({ source, value }) => ({
+			kind: 'model' as const,
+			model: value,
+			source
+		})),
+		...(virtualModelResources ?? []).map(({ source, value }) => ({
+			kind: 'virtual' as const,
+			model: value,
+			source
+		}))
+	];
 
 	useEffect(() => {
 		function syncSelectedFromUrl() {
-			upsertResource.reset();
-			deleteResource.reset();
+			resetFinishedSaves(upsertResource, deleteResource);
 			setEditing(null);
 			setEditingVirtual(null);
 			setModelHashState(modelHashFromUrl());
@@ -288,8 +333,7 @@ function ModelsEditorPage() {
 
 	function resetSaves() {
 		setSavedModel(null);
-		upsertResource.reset();
-		deleteResource.reset();
+		resetFinishedSaves(upsertResource, deleteResource);
 	}
 
 	function saveModel(model: LlmModel, previousId?: string) {
@@ -350,14 +394,12 @@ function ModelsEditorPage() {
 				description="Configure the models callers can request and the providers that serve them."
 				actions={
 					<div className="button-row">
-						<button className="button" type="button" onClick={openNewVirtualModel}>
-							<GitBranch size={16} />
+						<Button icon={<GitBranch size={16} />} onClick={openNewVirtualModel}>
 							Add virtual model
-						</button>
-						<button className="button primary" type="button" onClick={openNewModel}>
-							<Plus size={16} />
+						</Button>
+						<Button type="primary" icon={<Plus size={16} />} onClick={openNewModel}>
 							Add model
-						</button>
+						</Button>
 					</div>
 				}
 			/>
@@ -365,22 +407,20 @@ function ModelsEditorPage() {
 			<ModelCatalogStatus />
 			{isMagpie ? (
 				<nav className="button-row" aria-label="Model inventory">
-					<button
-						type="button"
-						className={inventory === 'catalog' ? 'button primary' : 'button'}
+					<Button
+						type={inventory === 'catalog' ? 'primary' : 'default'}
 						aria-pressed={inventory === 'catalog'}
 						onClick={() => setInventory('catalog')}
 					>
 						All catalog models
-					</button>
-					<button
-						type="button"
-						className={inventory === 'configured' ? 'button primary' : 'button'}
+					</Button>
+					<Button
+						type={inventory === 'configured' ? 'primary' : 'default'}
 						aria-pressed={inventory === 'configured'}
 						onClick={() => setInventory('configured')}
 					>
 						Configured routes ({modelRows.length})
-					</button>
+					</Button>
 				</nav>
 			) : null}
 			{inventory === 'catalog' ? (
@@ -398,7 +438,7 @@ function ModelsEditorPage() {
 				/>
 			) : null}
 
-			{saveError ? (
+			{saveError && !activeEditing && !activeVirtualEditing ? (
 				<StatusBanner state="bad" title="Save failed">
 					{saveError}
 				</StatusBanner>
@@ -409,9 +449,9 @@ function ModelsEditorPage() {
 					title="Configuration saved"
 					action={
 						savedModel ? (
-							<Link className="button" to="/llm/playground" search={{ model: savedModel }}>
+							<ButtonLink to="/llm/playground" search={{ model: savedModel }}>
 								Try your model
-							</Link>
+							</ButtonLink>
 						) : undefined
 					}
 				>
@@ -429,187 +469,169 @@ function ModelsEditorPage() {
 						<StatusBanner state="bad" title="Configuration API unavailable">
 							{error.message}
 						</StatusBanner>
+					) : modelQuery.forbidden && virtualModelQuery.forbidden ? (
+						<EmptyState
+							title="Models are hidden"
+							description="Your access does not include viewing models."
+						/>
 					) : modelRows.length === 0 ? (
 						<EmptyState
 							title="No models configured"
 							description="Create the first model to make LLM traffic available through the gateway."
 							action={
 								<div className="button-row">
-									<button className="button primary" type="button" onClick={openNewModel}>
-										<Plus size={16} />
+									<Button type="primary" icon={<Plus size={16} />} onClick={openNewModel}>
 										Add model
-									</button>
-									<button className="button" type="button" onClick={openNewVirtualModel}>
-										<GitBranch size={16} />
+									</Button>
+									<Button icon={<GitBranch size={16} />} onClick={openNewVirtualModel}>
 										Add virtual model
-									</button>
+									</Button>
 								</div>
 							}
 						/>
 					) : (
 						<div className="table-wrap">
-							<table>
-								<thead>
-									<tr>
-										<th>Name</th>
-										{hybrid ? <th>Source</th> : null}
-										<th>Provider</th>
-										<th>Outgoing model</th>
-										<th>Policy state</th>
-										<th />
-									</tr>
-								</thead>
-								<tbody>
-									{modelRows.map(row => {
-										if (row.kind === 'virtual') {
-											const model = row.model;
-											const databaseBacked = isDatabaseConfigResource(
-												resources,
-												'llm.virtualModel',
-												model.name
-											);
+							<Table<ModelRow>
+								size="middle"
+								rowKey={row =>
+									row.kind === 'virtual'
+										? `virtual:${row.model.name}`
+										: `model:${row.model.id ?? modelOptionValue(models, models.indexOf(row.model))}`
+								}
+								dataSource={modelRows}
+								pagination={false}
+								columns={[
+									{
+										title: 'Name',
+										key: 'name',
+										className: 'strong',
+										render: (_, row) => {
+											if (row.kind === 'virtual') return row.model.name;
+											const subtitle = modelSubtitle(row.model);
 											return (
-												<tr key={`virtual:${model.name}`}>
-													<td className="strong">{model.name}</td>
-													{hybrid ? (
-														<td>
-															<span className="badge">{databaseBacked ? 'Database' : 'File'}</span>
-														</td>
-													) : null}
-													<td>
-														<span className="badge">
-															<GitBranch size={14} /> Virtual
-														</span>
-													</td>
-													<td>{virtualModelSummary(model)}</td>
-													<td>
-														<span className="badge ok">{virtualModelStrategy(model)}</span>
-													</td>
-													<td className="row-actions">
-														<Tooltip content="Open in playground">
-															<Link
-																className="icon-button"
-																aria-label="Open in playground"
-																to="/llm/playground"
-																search={{ model: model.name }}
-															>
-																<Play size={16} />
-															</Link>
-														</Tooltip>
-														<Tooltip content="Edit model">
-															<button
-																className="icon-button"
-																aria-label="Edit model"
-																type="button"
-																onClick={() =>
-																	setEditingVirtual({
-																		previousName: model.name,
-																		model: structuredClone(model)
-																	})
-																}
-															>
-																<Pencil size={16} />
-															</button>
-														</Tooltip>
-														<Tooltip
-															content={
-																hybrid && !databaseBacked
-																	? 'File-owned models cannot be deleted here'
-																	: 'Delete model'
-															}
-														>
-															<button
-																className="icon-button danger"
-																aria-label="Delete model"
-																type="button"
-																disabled={saving || (hybrid && !databaseBacked)}
-																onClick={() =>
-																	setDeleting({
-																		kind: 'virtual model',
-																		id: model.name,
-																		name: model.name
-																	})
-																}
-															>
-																<Trash2 size={16} />
-															</button>
-														</Tooltip>
-													</td>
-												</tr>
+												<>
+													{modelLabel(row.model)}
+													{subtitle ? <div className="model-name-pattern">{subtitle}</div> : null}
+												</>
 											);
 										}
-										const model = row.model;
-										const warnings = modelWarnings(model);
-										const databaseBacked = isDatabaseConfigResource(
-											resources,
-											'llm.model',
-											modelIdentity(model)
-										);
-										return (
-											<tr key={`model:${modelIdentity(model)}`}>
-												<td className="strong">{model.name}</td>
-												{hybrid ? (
-													<td>
-														<span className="badge">{databaseBacked ? 'Database' : 'File'}</span>
-													</td>
-												) : null}
-												<td>
-													<ModelProviderBadge model={model} providers={providers} />
-												</td>
-												<td>{model.params?.model || 'Incoming model'}</td>
-												<td>
-													<ModelPolicyState model={model} warnings={warnings.length} />
-												</td>
-												<td className="row-actions">
+									},
+									...(hybrid
+										? [
+												{
+													title: 'Source',
+													key: 'source',
+													render: (_: unknown, row: ModelRow) => (
+														<Tag>{row.source === 'database' ? 'Database' : 'File'}</Tag>
+													)
+												}
+											]
+										: []),
+									{
+										title: 'Provider',
+										key: 'provider',
+										render: (_, row) =>
+											row.kind === 'virtual' ? (
+												<Tag className="provider-badge" icon={<GitBranch size={14} />}>
+													Virtual
+												</Tag>
+											) : (
+												<ModelProviderBadge model={row.model} providers={providers} />
+											)
+									},
+									{
+										title: 'Outgoing model',
+										key: 'outgoing',
+										render: (_, row) =>
+											row.kind === 'virtual'
+												? virtualModelSummary(row.model)
+												: row.model.params?.model || 'Incoming model'
+									},
+									{
+										title: 'Policy state',
+										key: 'policy',
+										render: (_, row) =>
+											row.kind === 'virtual' ? (
+												<Tag color="success">{virtualModelStrategy(row.model)}</Tag>
+											) : (
+												<ModelPolicyState
+													model={row.model}
+													warnings={modelWarnings(row.model).length}
+												/>
+											)
+									},
+									{
+										key: 'actions',
+										align: 'right',
+										onHeaderCell: () => ({ 'aria-label': 'Actions' }),
+										render: (_, row) => {
+											const fileOwned = hybrid && row.source === 'file';
+											return (
+												<div className="row-actions">
 													<Tooltip content="Open in playground">
-														<Link
-															className="icon-button"
+														<ButtonLink
+															color="default"
+															variant="outlined"
 															aria-label="Open in playground"
+															icon={<Play size={16} />}
 															to="/llm/playground"
-															search={{ model: model.name }}
-														>
-															<Play size={16} />
-														</Link>
+															search={{
+																model:
+																	row.kind === 'virtual'
+																		? row.model.name
+																		: modelOptionValue(models, models.indexOf(row.model))
+															}}
+														/>
 													</Tooltip>
 													<Tooltip content="Edit model">
-														<button
-															className="icon-button"
+														<Button
 															aria-label="Edit model"
-															type="button"
-															onClick={() => openModelEditor(model)}
-														>
-															<Pencil size={16} />
-														</button>
+															icon={<Pencil size={16} />}
+															onClick={() =>
+																row.kind === 'virtual'
+																	? setEditingVirtual({
+																			previousName: row.model.name,
+																			model: structuredClone(row.model)
+																		})
+																	: openModelEditor(row.model)
+															}
+														/>
 													</Tooltip>
 													<Tooltip
 														content={
-															hybrid && !databaseBacked
+															fileOwned
 																? 'File-owned models cannot be deleted here'
 																: 'Delete model'
 														}
 													>
-														<button
-															className="icon-button danger"
+														<Button
+															danger
 															aria-label="Delete model"
-															type="button"
-															disabled={saving || (hybrid && !databaseBacked)}
+															icon={<Trash2 size={16} />}
+															disabled={saving || fileOwned}
 															onClick={() =>
-																setDeleting({
-																	kind: 'model',
-																	id: modelIdentity(model),
-																	name: model.name
-																})
+																setDeleting(
+																	row.kind === 'virtual'
+																		? {
+																				kind: 'virtual model',
+																				id: row.model.name,
+																				name: row.model.name
+																			}
+																		: {
+																				kind: 'model',
+																				id: modelIdentity(row.model),
+																				name: row.model.name
+																			}
+																)
 															}
-														>
-															<Trash2 size={16} />
-														</button>
+														/>
 													</Tooltip>
-												</td>
-											</tr>
-										);
-									})}
-								</tbody>
-							</table>
+												</div>
+											);
+										}
+									}
+								]}
+							/>
 						</div>
 					)}
 				</Panel>
@@ -620,7 +642,6 @@ function ModelsEditorPage() {
 					key={activeEditing.previousId ?? 'new'}
 					previousId={activeEditing.previousId}
 					initial={activeEditing.model}
-					config={config.data}
 					databaseBacked={editingDatabaseModel}
 					providers={providers}
 					help={help}
@@ -630,14 +651,14 @@ function ModelsEditorPage() {
 					onSave={saveModel}
 				/>
 			) : null}
-			{activeVirtualEditing ? (
+			{activeVirtualEditing && !isLoading ? (
 				<VirtualModelEditor
 					key={activeVirtualEditing.previousName ?? 'new'}
 					previousName={activeVirtualEditing.previousName}
 					initial={activeVirtualEditing.model}
-					config={config.data}
 					databaseBacked={editingDatabaseVirtualModel}
 					baseModels={models}
+					virtualModels={virtualModels}
 					providers={providers}
 					help={help}
 					saving={saving}
@@ -668,9 +689,36 @@ function ModelsEditorPage() {
 	);
 }
 
+type ModelForm = ReturnType<typeof modelFormFrom>;
+
+// The form state for a model: from the saved config, or from raw mode. A model
+// without a name matches its provider's default name until one is entered.
+function modelFormFrom(model: LlmModel) {
+	return {
+		// The model itself, for which policy sections start open.
+		source: model,
+		model:
+			model.name || !model.provider
+				? model
+				: { ...model, name: defaultIncomingModelMatch(model.provider) },
+		autoModelMatch: !model.name,
+		upstreamMode: initialUpstreamMode(model),
+		explicitModel: model.params?.model ?? '',
+		customModelExpression: model.transformation?.model ?? 'llmRequest.model',
+		transformation: expressionMap(model.transformation),
+		finalTransformation: expressionMap(model.finalTransformation),
+		health: model.health ?? null,
+		defaultsText: optionalMappingYamlText(model.defaults),
+		overridesText: optionalMappingYamlText(model.overrides),
+		requestHeaders: model.requestHeaders ?? null,
+		responseHeaders: model.responseHeaders ?? null,
+		promptCaching: model.promptCaching ?? null,
+		authorization: (model.authorization as AuthorizationDraft | null) ?? null
+	};
+}
+
 function ModelEditor(props: {
 	initial: LlmModel;
-	config?: GatewayConfig;
 	databaseBacked: boolean;
 	providers: LlmProvider[];
 	previousId?: string;
@@ -680,51 +728,11 @@ function ModelEditor(props: {
 	onCancel: () => void;
 	onSave: (model: LlmModel, previousId?: string) => void;
 }) {
-	const [model, setModel] = useState<LlmModel>(() => {
-		if (props.initial.name || !props.initial.provider) return props.initial;
-		return {
-			...props.initial,
-			name: defaultIncomingModelMatch(props.initial.provider)
-		};
-	});
-	const [autoModelMatch, setAutoModelMatch] = useState(() => !props.initial.name);
-	const [upstreamMode, setUpstreamMode] = useState<UpstreamModelMode>(() =>
-		initialUpstreamMode(props.initial)
-	);
-	const [explicitModel, setExplicitModel] = useState(props.initial.params?.model ?? '');
-	const [customModelExpression, setCustomModelExpression] = useState(
-		() => props.initial.transformation?.model ?? 'llmRequest.model'
-	);
-	const [transformation, setTransformation] = useState<Record<string, string>>(() =>
-		expressionMap(props.initial.transformation)
-	);
-	const [finalTransformation, setFinalTransformation] = useState<Record<string, string>>(() =>
-		expressionMap(props.initial.finalTransformation)
-	);
-	const [health, setHealth] = useState<LlmModel['health']>(() => props.initial.health ?? null);
-	const [defaultsText, setDefaultsText] = useState(() =>
-		optionalMappingYamlText(props.initial.defaults)
-	);
-	const [overridesText, setOverridesText] = useState(() =>
-		optionalMappingYamlText(props.initial.overrides)
-	);
-	const [requestHeaders, setRequestHeaders] = useState<LlmModel['requestHeaders']>(
-		() => props.initial.requestHeaders ?? null
-	);
-	const [responseHeaders, setResponseHeaders] = useState<LlmModel['responseHeaders']>(
-		() => props.initial.responseHeaders ?? null
-	);
-	const [promptCaching, setPromptCaching] = useState<LlmModel['promptCaching']>(
-		() => props.initial.promptCaching ?? null
-	);
-	const [authorization, setAuthorization] = useState<AuthorizationDraft | null>(
-		() => (props.initial.authorization as AuthorizationDraft | null) ?? null
-	);
-	const [policyError, setPolicyError] = useState<string | null>(null);
-	const [saveAttempted, setSaveAttempted] = useState(false);
-	const draft = JSON.stringify({
+	const [form, setForm] = useState(() => modelFormFrom(props.initial));
+	const [initialForm] = useState(form);
+	const {
+		source,
 		model,
-		autoModelMatch,
 		upstreamMode,
 		explicitModel,
 		customModelExpression,
@@ -737,8 +745,9 @@ function ModelEditor(props: {
 		responseHeaders,
 		promptCaching,
 		authorization
-	});
-	const [initialDraft] = useState(() => draft);
+	} = form;
+	const [policyError, setPolicyError] = useState<string | null>(null);
+	const [saveAttempted, setSaveAttempted] = useState(false);
 	const warnings = modelWarnings(model);
 	const invalidApiKey = invalidProviderApiKey(model.params?.apiKey);
 	const providerApiKeyError =
@@ -754,19 +763,33 @@ function ModelEditor(props: {
 		promptCaching,
 		authorization
 	});
-	const preview = cleanEmpty(
-		applyUpstreamMode(
-			{
-				...model,
-				...policyPatch.value,
-				matches: normalizeMatches(model.matches)
-			},
-			upstreamMode,
-			explicitModel,
-			customModelExpression
-		)
-	) as LlmModel | undefined;
+	// The gateway applies the transformation to a fixed model, which the form's
+	// single upstream model choice cannot show.
+	const fixedAndTransformed = Boolean(source.params?.model && source.transformation?.model);
+	const built = fixedAndTransformed
+		? source
+		: (cleanEmpty(
+				applyUpstreamMode(
+					{
+						...model,
+						...policyPatch.value,
+						matches: normalizeMatches(model.matches)
+					},
+					upstreamMode,
+					explicitModel,
+					customModelExpression
+				)
+			) as LlmModel | undefined);
+	const merged = useMergedEdits(props.previousId ? props.initial : undefined, built, [
+		'$defs',
+		'LocalLLMModels'
+	]);
+	const preview = merged.value;
 	const providerSelected = Boolean(model.provider);
+
+	function update(patch: Partial<ModelForm>) {
+		setForm(current => ({ ...current, ...patch }));
+	}
 
 	function save() {
 		setSaveAttempted(true);
@@ -796,30 +819,38 @@ function ModelEditor(props: {
 		<Drawer
 			title={props.previousId ? 'Edit model' : 'Add model'}
 			onClose={props.onCancel}
-			dirty={draft !== initialDraft}
+			dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
 			saving={props.saving}
+			error={props.saveError}
+			raw={{
+				schemaPath: ['$defs', 'LocalLLMModels'],
+				value: () => preview ?? model,
+				onChange: value => {
+					setForm(modelFormFrom(value as LlmModel));
+					merged.reset(value);
+				},
+				empty: makeEmptyModel()
+			}}
 			footer={requestClose => (
 				<ConfigDiffSaveActions
-					config={props.config}
-					resourceDiff={
-						props.databaseBacked
-							? {
-									original: props.previousId ? modelConfigForDisplay(props.initial) : {},
-									modified: modelConfigForDisplay(preview)
-								}
-							: undefined
-					}
-					diffTitle={props.databaseBacked ? 'Model resource diff' : 'Model config diff'}
+					allowHybridWrite={props.databaseBacked}
+					resourceDiff={{
+						original: props.previousId ? modelConfigForDisplay(props.initial) : {},
+						modified: modelConfigForDisplay(preview)
+					}}
+					diffTitle="Model resource diff"
 					saveLabel="Save model"
 					saving={props.saving}
-					saveDisabled={!model.name.trim() || !preview?.provider}
 					onCancel={requestClose}
 					onSave={save}
 					beforeDiff={validateBeforeDiff}
-					applyDiff={next => upsertModel(next, preview ?? model, props.previousId)}
 				/>
 			)}
 		>
+			{fixedAndTransformed ? (
+				<UnsupportedInForm supports="either a fixed upstream model or a model transformation" />
+			) : null}
+			<LostFieldsWarning lost={merged.lost} />
 			{!props.previousId && props.initial.params?.model ? (
 				<p>
 					Selected model: <strong>{props.initial.params.model}</strong>. Choose or review the
@@ -858,24 +889,35 @@ function ModelEditor(props: {
 				help={props.help}
 				apiKeyError={providerApiKeyError}
 				onProviderChange={(provider, params) =>
-					setModel(current => {
-						const currentDefault = defaultIncomingModelMatch(current.provider);
+					setForm(current => {
+						const currentDefault = defaultIncomingModelMatch(current.model.provider);
 						const nextDefault = defaultIncomingModelMatch(provider);
 						const shouldUseDefault =
-							autoModelMatch || !current.name.trim() || current.name === currentDefault;
-						if (shouldUseDefault) setAutoModelMatch(true);
-						if (!props.previousId && shouldUseDefault && stripPrefixCandidate(nextDefault))
-							setUpstreamMode('strip');
+							current.autoModelMatch ||
+							!current.model.name.trim() ||
+							current.model.name === currentDefault;
 						return {
 							...current,
-							provider,
-							params,
-							name: shouldUseDefault ? nextDefault : current.name
+							autoModelMatch: current.autoModelMatch || shouldUseDefault,
+							upstreamMode:
+								!props.previousId && shouldUseDefault && stripPrefixCandidate(nextDefault)
+									? 'strip'
+									: current.upstreamMode,
+							model: {
+								...current.model,
+								provider,
+								params,
+								name: shouldUseDefault ? nextDefault : current.model.name
+							}
 						};
 					})
 				}
-				onParamsChange={params => setModel(current => ({ ...current, params }))}
-				onAuthChange={auth => setModel(current => ({ ...current, auth }))}
+				onParamsChange={params =>
+					setForm(current => ({ ...current, model: { ...current.model, params } }))
+				}
+				onAuthChange={auth =>
+					setForm(current => ({ ...current, model: { ...current.model, auth } }))
+				}
 			/>
 
 			{providerSelected ? (
@@ -892,24 +934,43 @@ function ModelEditor(props: {
 						<div className="form-grid">
 							<Field
 								label="Incoming model match"
+								path="name"
 								tooltip={props.help.field<LlmModel>(
 									'LocalLLMModels',
 									'name',
 									'The model name matched from incoming requests. Use an exact name like gpt-4.1-mini or a wildcard like openai/*.'
 								)}
 							>
-								<input
+								<Input
 									value={model.name}
 									onChange={event => {
 										const name = event.target.value;
-										setAutoModelMatch(
-											!name.trim() || name === defaultIncomingModelMatch(model.provider)
-										);
-										setModel({ ...model, name });
+										update({
+											model: { ...model, name },
+											autoModelMatch:
+												!name.trim() || name === defaultIncomingModelMatch(model.provider)
+										});
 									}}
 									placeholder={
 										model.provider ? defaultIncomingModelMatch(model.provider) : 'openai/*'
 									}
+								/>
+							</Field>
+							<Field
+								label="Display name"
+								path="displayName"
+								tooltip={props.help.field<LlmModel>(
+									'LocalLLMModels',
+									'displayName',
+									'Optional label for lists and pickers. Matching still uses the incoming model match.'
+								)}
+							>
+								<Input
+									value={model.displayName ?? ''}
+									onChange={event =>
+										update({ model: { ...model, displayName: event.target.value || undefined } })
+									}
+									placeholder="Defaults to the model match"
 								/>
 							</Field>
 						</div>
@@ -921,9 +982,9 @@ function ModelEditor(props: {
 							gatewayModelName={model.name}
 							provider={model.provider ? modelCatalogProvider(model, props.providers) : null}
 							help={props.help}
-							setMode={setUpstreamMode}
-							setExplicitModel={setExplicitModel}
-							setCustomModelExpression={setCustomModelExpression}
+							setMode={value => update({ upstreamMode: value })}
+							setExplicitModel={value => update({ explicitModel: value })}
+							setCustomModelExpression={value => update({ customModelExpression: value })}
 						/>
 					</details>
 
@@ -935,11 +996,11 @@ function ModelEditor(props: {
 						<div className="policy-editor-stack">
 							<ModelMatchesEditor
 								matches={model.matches ?? []}
-								onChange={matches => setModel(current => ({ ...current, matches }))}
+								onChange={matches => update({ model: { ...model, matches } })}
 							/>
 
 							<ModelPoliciesInline
-								model={props.initial}
+								model={source}
 								help={props.help}
 								transformation={transformation}
 								finalTransformation={finalTransformation}
@@ -950,15 +1011,15 @@ function ModelEditor(props: {
 								responseHeaders={responseHeaders}
 								promptCaching={promptCaching}
 								authorization={authorization}
-								setTransformation={setTransformation}
-								setFinalTransformation={setFinalTransformation}
-								setHealth={setHealth}
-								setDefaultsText={setDefaultsText}
-								setOverridesText={setOverridesText}
-								setRequestHeaders={setRequestHeaders}
-								setResponseHeaders={setResponseHeaders}
-								setPromptCaching={setPromptCaching}
-								setAuthorization={setAuthorization}
+								setTransformation={value => update({ transformation: value })}
+								setFinalTransformation={value => update({ finalTransformation: value })}
+								setHealth={value => update({ health: value })}
+								setDefaultsText={value => update({ defaultsText: value })}
+								setOverridesText={value => update({ overridesText: value })}
+								setRequestHeaders={value => update({ requestHeaders: value })}
+								setResponseHeaders={value => update({ responseHeaders: value })}
+								setPromptCaching={value => update({ promptCaching: value })}
+								setAuthorization={value => update({ authorization: value })}
 							/>
 						</div>
 					</CollapsiblePolicySection>
@@ -980,18 +1041,6 @@ function ModelEditor(props: {
 				<StatusBanner state="bad" title="Invalid model policies">
 					{policyError}
 				</StatusBanner>
-			) : null}
-			{props.saveError ? (
-				<StatusBanner state="bad" title="Save failed">
-					{props.saveError}
-				</StatusBanner>
-			) : null}
-
-			{providerSelected ? (
-				<details>
-					<summary>Generated model config</summary>
-					<YamlBlock value={modelConfigForDisplay(preview)} />
-				</details>
 			) : null}
 		</Drawer>
 	);
@@ -1019,42 +1068,21 @@ function UpstreamModelFields(props: {
 				label="Outgoing model"
 				tooltip={props.help.field<LocalLLMParams>('LocalLLMParams', 'model')}
 			>
-				<div className="segmented-control upstream-model-control">
-					<button
-						className={mode === 'incoming' ? 'active' : ''}
-						type="button"
-						onClick={() => props.setMode('incoming')}
-					>
-						Incoming model
-					</button>
-					<button
-						className={mode === 'explicit' ? 'active' : ''}
-						type="button"
-						onClick={() => props.setMode('explicit')}
-					>
-						Explicit
-					</button>
-					{prefix ? (
-						<button
-							className={mode === 'strip' ? 'active' : ''}
-							type="button"
-							onClick={() => props.setMode('strip')}
-						>
-							{stripLabel}
-						</button>
-					) : null}
-					<button
-						className={mode === 'custom' ? 'active' : ''}
-						type="button"
-						onClick={() => props.setMode('custom')}
-					>
-						Custom
-					</button>
-				</div>
+				<SegmentedControl<UpstreamModelMode>
+					ariaLabel="Outgoing model"
+					value={mode}
+					options={[
+						{ value: 'incoming', label: 'Incoming model' },
+						{ value: 'explicit', label: 'Explicit' },
+						...(prefix ? [{ value: 'strip' as const, label: stripLabel }] : []),
+						{ value: 'custom', label: 'Custom' }
+					]}
+					onChange={props.setMode}
+				/>
 			</FieldGroup>
 
 			{mode === 'explicit' ? (
-				<FieldGroup
+				<Field
 					label="Explicit outgoing model"
 					tooltip={props.help.field<LocalLLMParams>('LocalLLMParams', 'model')}
 				>
@@ -1065,7 +1093,7 @@ function UpstreamModelFields(props: {
 						onChange={props.setExplicitModel}
 						placeholder="gpt-4.1-mini"
 					/>
-				</FieldGroup>
+				</Field>
 			) : null}
 			{mode === 'custom' ? (
 				<FieldGroup
@@ -1237,9 +1265,7 @@ function ModelPoliciesInline(props: {
 							onSave={props.setAuthorization}
 						/>
 						{props.authorization ? (
-							<button className="button" type="button" onClick={() => props.setAuthorization(null)}>
-								Clear authorization
-							</button>
+							<Button onClick={() => props.setAuthorization(null)}>Clear authorization</Button>
 						) : null}
 					</div>
 				</CollapsiblePolicySection>
@@ -1255,7 +1281,6 @@ function ModelPoliciesInline(props: {
 						onChange={props.setPromptCaching}
 					/>
 				</CollapsiblePolicySection>
-				<ResultingYaml value={patch.value} />
 			</div>
 		</CollapsiblePolicySection>
 	);
@@ -1337,10 +1362,10 @@ function modelPolicySummary(model: Partial<LlmModel>) {
 
 function VirtualModelEditor(props: {
 	initial: LlmVirtualModel;
-	config?: GatewayConfig;
 	databaseBacked: boolean;
 	previousName?: string;
 	baseModels: LlmModel[];
+	virtualModels: LlmVirtualModel[];
 	providers: LlmProvider[];
 	help: SchemaHelp;
 	saving: boolean;
@@ -1349,16 +1374,36 @@ function VirtualModelEditor(props: {
 	onSave: (model: LlmVirtualModel, previousName?: string) => void;
 }) {
 	const [model, setModel] = useState<LlmVirtualModel>(props.initial);
-	const strategy = model.routing.conditional
+	const strategy: VirtualRoutingStrategy | undefined = model.routing.conditional
 		? 'conditional'
 		: model.routing.failover
 			? 'failover'
-			: 'weighted';
+			: model.routing.weighted
+				? 'weighted'
+				: undefined;
 	const weightedTargets = model.routing.weighted?.targets ?? [];
 	const failoverTargets = model.routing.failover?.targets ?? [];
 	const conditionalTargets = model.routing.conditional?.targets ?? [];
 	const targetOptions = modelTargetOptions(props.baseModels, props.providers);
-	const preview = cleanEmpty(model) as LlmVirtualModel | undefined;
+	// Weighted and conditional targets may point at other virtual models; failover targets may not.
+	const nestedVirtualModels = props.virtualModels
+		.map(virtualModel => virtualModel.name)
+		.filter(name => name !== model.name && name !== props.previousName);
+	const nestedTargetOptions = [
+		...targetOptions,
+		...nestedVirtualModels.map(name => ({
+			value: name,
+			label: name,
+			icon: <GitBranch size={16} />,
+			searchText: `${name} virtual model`
+		}))
+	];
+	const merged = useMergedEdits(
+		props.previousName ? props.initial : undefined,
+		cleanEmpty(model) as LlmVirtualModel | undefined,
+		['$defs', 'LocalLLMVirtualModel']
+	);
+	const preview = merged.value;
 	const activeTargets =
 		strategy === 'weighted'
 			? weightedTargets
@@ -1366,7 +1411,10 @@ function VirtualModelEditor(props: {
 				? failoverTargets
 				: conditionalTargets;
 	const hasInvalidTarget = activeTargets.some(
-		target => !target.model.trim() || isIncompleteWildcardTarget(target.model, props.baseModels)
+		target =>
+			!target.model.trim() ||
+			((strategy === 'failover' || !nestedVirtualModels.includes(target.model)) &&
+				isIncompleteWildcardTarget(target.model, props.baseModels))
 	);
 	const hasInvalidConditionalFallback =
 		strategy === 'conditional' &&
@@ -1374,13 +1422,14 @@ function VirtualModelEditor(props: {
 			(target, index) => !target.when?.trim() && index !== conditionalTargets.length - 1
 		);
 	const failoverGroups = failoverTargetGroups(failoverTargets);
+	const weightedRows = useRowKeys(weightedTargets.length);
+	const failoverRows = useRowKeys(failoverGroups.length);
+	const conditionalRows = useRowKeys(conditionalTargets.length);
 	const defaultTarget = defaultVirtualTargetModel(props.baseModels);
 	const saveDisabled =
 		props.saving ||
-		!model.name.trim() ||
-		activeTargets.length === 0 ||
-		hasInvalidTarget ||
-		hasInvalidConditionalFallback;
+		(strategy !== undefined &&
+			(activeTargets.length === 0 || hasInvalidTarget || hasInvalidConditionalFallback));
 	const [initialDraft] = useState(() => JSON.stringify(model));
 
 	function setStrategy(next: VirtualRoutingStrategy) {
@@ -1439,9 +1488,7 @@ function VirtualModelEditor(props: {
 		});
 	}
 
-	function updateFailoverGroups(
-		groups: Array<Array<NonNullable<LlmVirtualModel['routing']['failover']>['targets'][number]>>
-	) {
+	function updateFailoverGroups(groups: FailoverVirtualTarget[][]) {
 		setModel(current => ({
 			...current,
 			routing: {
@@ -1457,7 +1504,10 @@ function VirtualModelEditor(props: {
 	function updateConditional(index: number, patch: Partial<ConditionalVirtualTarget>) {
 		setModel(current => {
 			const targets = [...(current.routing.conditional?.targets ?? [])];
-			targets[index] = { ...targets[index], ...patch };
+			targets[index] = cleanEmpty({
+				...targets[index],
+				...patch
+			}) as ConditionalVirtualTarget;
 			return { ...current, routing: { conditional: { targets } } };
 		});
 	}
@@ -1468,34 +1518,42 @@ function VirtualModelEditor(props: {
 			onClose={props.onCancel}
 			dirty={JSON.stringify(model) !== initialDraft}
 			saving={props.saving}
+			error={props.saveError}
+			raw={{
+				schemaPath: ['$defs', 'LocalLLMVirtualModel'],
+				value: () => preview ?? model,
+				onChange: value => {
+					setModel(value as LlmVirtualModel);
+					merged.reset(value);
+				},
+				empty: makeEmptyVirtualModel(defaultTarget)
+			}}
 			footer={requestClose => (
 				<ConfigDiffSaveActions
-					config={props.config}
-					resourceDiff={
-						props.databaseBacked
-							? {
-									original: props.previousName ? props.initial : {},
-									modified: preview ?? {}
-								}
-							: undefined
-					}
-					diffTitle={
-						props.databaseBacked ? 'Virtual model resource diff' : 'Virtual model config diff'
-					}
+					allowHybridWrite={props.databaseBacked}
+					resourceDiff={{
+						original: props.previousName ? props.initial : {},
+						modified: preview ?? {}
+					}}
+					diffTitle="Virtual model resource diff"
 					saveLabel="Save virtual model"
 					saving={props.saving}
 					saveDisabled={saveDisabled}
 					onCancel={requestClose}
 					onSave={() => props.onSave(preview ?? model, props.previousName)}
-					applyDiff={next => upsertVirtualModel(next, preview ?? model, props.previousName)}
 				/>
 			)}
 		>
+			{strategy ? null : (
+				<UnsupportedInForm supports="weighted, failover, and conditional routing" />
+			)}
+			<LostFieldsWarning lost={merged.lost} />
 			<Field
 				label="Virtual model name"
+				path="name"
 				tooltip={props.help.field<LlmVirtualModel>('LocalLLMVirtualModel', 'name')}
 			>
-				<input
+				<Input
 					value={model.name}
 					onChange={event => setModel({ ...model, name: event.target.value })}
 					placeholder="resilient"
@@ -1506,29 +1564,16 @@ function VirtualModelEditor(props: {
 				label="Routing strategy"
 				tooltip={props.help.field<LlmVirtualModel>('LocalLLMVirtualModel', 'routing')}
 			>
-				<div className="segmented-control">
-					<button
-						className={strategy === 'weighted' ? 'active' : ''}
-						type="button"
-						onClick={() => setStrategy('weighted')}
-					>
-						Weighted
-					</button>
-					<button
-						className={strategy === 'failover' ? 'active' : ''}
-						type="button"
-						onClick={() => setStrategy('failover')}
-					>
-						Failover
-					</button>
-					<button
-						className={strategy === 'conditional' ? 'active' : ''}
-						type="button"
-						onClick={() => setStrategy('conditional')}
-					>
-						Conditional
-					</button>
-				</div>
+				<SegmentedControl<VirtualRoutingStrategy | ''>
+					ariaLabel="Routing strategy"
+					value={strategy ?? ''}
+					options={[
+						{ value: 'weighted', label: 'Weighted' },
+						{ value: 'failover', label: 'Failover' },
+						{ value: 'conditional', label: 'Conditional' }
+					]}
+					onChange={next => next && setStrategy(next)}
+				/>
 			</FieldGroup>
 
 			{strategy === 'weighted' ? (
@@ -1538,35 +1583,30 @@ function VirtualModelEditor(props: {
 				>
 					<div className="target-list">
 						{weightedTargets.map((target, index) => (
-							// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-							<div className="target-row weighted" key={index}>
+							<div className="target-row weighted" key={weightedRows.keys[index]}>
 								<VirtualTargetSelector
 									label="Model"
 									targetModel={target.model}
 									baseModels={props.baseModels}
-									options={targetOptions}
+									virtualModels={nestedVirtualModels}
+									options={nestedTargetOptions}
 									providers={props.providers}
 									onChange={value => updateWeighted(index, { model: value })}
 								/>
-								<label className="target-field">
+								<div className="target-field">
 									<span className="target-label">Weight</span>
-									<input
+									<InputNumber
 										aria-label="Weight"
 										value={target.weight ?? 1}
-										onChange={event =>
-											updateWeighted(index, {
-												weight: Number(event.target.value) || 1
-											})
-										}
-										type="number"
+										onChange={weight => updateWeighted(index, { weight: weight || 1 })}
 										min={1}
 									/>
-								</label>
-								<button
-									className="icon-button danger"
-									type="button"
+								</div>
+								<Button
+									danger
 									aria-label="Remove target"
-									onClick={() =>
+									onClick={() => {
+										weightedRows.remove(index);
 										setModel(current => ({
 											...current,
 											routing: {
@@ -1576,17 +1616,15 @@ function VirtualModelEditor(props: {
 													)
 												}
 											}
-										}))
-									}
-								>
-									<Trash2 size={16} />
-								</button>
+										}));
+									}}
+									icon={<Trash2 size={16} />}
+								/>
 							</div>
 						))}
 					</div>
-					<button
-						className="button"
-						type="button"
+					<Button
+						icon={<Plus size={16} />}
 						onClick={() =>
 							setModel(current => ({
 								...current,
@@ -1601,9 +1639,8 @@ function VirtualModelEditor(props: {
 							}))
 						}
 					>
-						<Plus size={16} />
 						Add target
-					</button>
+					</Button>
 				</FieldGroup>
 			) : strategy === 'failover' ? (
 				<FieldGroup
@@ -1612,98 +1649,32 @@ function VirtualModelEditor(props: {
 				>
 					<div className="failover-group-list">
 						{failoverGroups.map((group, groupIndex) => (
-							// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-							<section className="match-card" key={groupIndex}>
-								<div className="match-card-header">
-									<strong>
-										{groupIndex === 0 ? 'First attempt' : `Fallback group ${groupIndex + 1}`}
-									</strong>
-									<Tooltip content="Remove group">
-										<button
-											className="icon-button danger"
-											type="button"
-											aria-label={`Remove failover group ${groupIndex + 1}`}
-											onClick={() =>
-												updateFailoverGroups(
-													failoverGroups.filter((_, itemIndex) => itemIndex !== groupIndex)
-												)
-											}
-										>
-											<Trash2 size={15} />
-										</button>
-									</Tooltip>
-								</div>
-								<div className="match-card-body">
-									<div className="target-list">
-										{group.map((target, targetIndex) => (
-											// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-											<div className="target-row failover" key={targetIndex}>
-												<VirtualTargetSelector
-													label="Model"
-													targetModel={target.model}
-													baseModels={props.baseModels}
-													options={targetOptions}
-													providers={props.providers}
-													onChange={value =>
-														updateFailoverGroups(
-															failoverGroups.map((item, itemIndex) =>
-																itemIndex === groupIndex
-																	? item.map((groupTarget, groupTargetIndex) =>
-																			groupTargetIndex === targetIndex
-																				? { ...groupTarget, model: value }
-																				: groupTarget
-																		)
-																	: item
-															)
-														)
-													}
-												/>
-												<button
-													className="icon-button danger"
-													type="button"
-													aria-label="Remove target"
-													onClick={() =>
-														updateFailoverGroups(
-															failoverGroups
-																.map((item, itemIndex) =>
-																	itemIndex === groupIndex
-																		? item.filter(
-																				(_, groupTargetIndex) => groupTargetIndex !== targetIndex
-																			)
-																		: item
-																)
-																.filter(item => item.length > 0)
-														)
-													}
-												>
-													<Trash2 size={16} />
-												</button>
-											</div>
-										))}
-									</div>
-									<button
-										className="button small"
-										type="button"
-										onClick={() =>
-											updateFailoverGroups(
-												failoverGroups.map((item, itemIndex) =>
-													itemIndex === groupIndex
-														? [...item, { model: defaultTarget, priority: groupIndex }]
-														: item
-												)
-											)
-										}
-									>
-										<Plus size={16} />
-										Add target
-									</button>
-								</div>
-							</section>
+							<FailoverGroupCard
+								key={failoverRows.keys[groupIndex]}
+								group={group}
+								groupIndex={groupIndex}
+								baseModels={props.baseModels}
+								options={targetOptions}
+								providers={props.providers}
+								defaultTarget={defaultTarget}
+								onChange={next =>
+									updateFailoverGroups(
+										failoverGroups.map((item, itemIndex) =>
+											itemIndex === groupIndex ? next : item
+										)
+									)
+								}
+								onRemove={() => {
+									failoverRows.remove(groupIndex);
+									updateFailoverGroups(
+										failoverGroups.filter((_, itemIndex) => itemIndex !== groupIndex)
+									);
+								}}
+							/>
 						))}
 					</div>
-					<button
-						className="button"
-						type="button"
+					<Button
+						icon={<Plus size={16} />}
 						onClick={() =>
 							updateFailoverGroups([
 								...failoverGroups,
@@ -1711,9 +1682,8 @@ function VirtualModelEditor(props: {
 							])
 						}
 					>
-						<Plus size={16} />
 						Add fallback group
-					</button>
+					</Button>
 				</FieldGroup>
 			) : (
 				<FieldGroup
@@ -1727,16 +1697,15 @@ function VirtualModelEditor(props: {
 						{conditionalTargets.map((target, index) => {
 							const isFallback = !target.when?.trim();
 							return (
-								// biome-ignore lint/suspicious/noArrayIndexKey: Existing lint violation; remove this suppression when the underlying issue is fixed.
-								<div className="conditional-target-card" key={index}>
+								<div className="conditional-target-card" key={conditionalRows.keys[index]}>
 									<div className="match-card-header">
 										<strong>{isFallback ? 'Fallback' : `Rule ${index + 1}`}</strong>
 										<Tooltip content="Remove rule">
-											<button
-												className="icon-button danger"
-												type="button"
+											<Button
+												danger
 												aria-label="Remove conditional target"
-												onClick={() =>
+												onClick={() => {
+													conditionalRows.remove(index);
 													setModel(current => ({
 														...current,
 														routing: {
@@ -1746,11 +1715,10 @@ function VirtualModelEditor(props: {
 																)
 															}
 														}
-													}))
-												}
-											>
-												<Trash2 size={15} />
-											</button>
+													}));
+												}}
+												icon={<Trash2 size={15} />}
+											/>
 										</Tooltip>
 									</div>
 									<div className="conditional-target-body">
@@ -1780,7 +1748,8 @@ function VirtualModelEditor(props: {
 											label="Target model"
 											targetModel={target.model}
 											baseModels={props.baseModels}
-											options={targetOptions}
+											virtualModels={nestedVirtualModels}
+											options={nestedTargetOptions}
 											providers={props.providers}
 											onChange={value => updateConditional(index, { model: value })}
 										/>
@@ -1796,9 +1765,8 @@ function VirtualModelEditor(props: {
 						/>
 					) : null}
 					<div className="button-row">
-						<button
-							className="button"
-							type="button"
+						<Button
+							icon={<Plus size={16} />}
 							onClick={() =>
 								setModel(current => ({
 									...current,
@@ -1816,13 +1784,14 @@ function VirtualModelEditor(props: {
 								}))
 							}
 						>
-							<Plus size={16} />
 							Add rule
-						</button>
-						<button
-							className="button"
-							type="button"
-							onClick={() =>
+						</Button>
+						<Button
+							icon={<Plus size={16} />}
+							onClick={() => {
+								for (let index = conditionalTargets.length - 1; index >= 0; index--) {
+									if (!conditionalTargets[index].when?.trim()) conditionalRows.remove(index);
+								}
 								setModel(current => ({
 									...current,
 									routing: {
@@ -1835,26 +1804,97 @@ function VirtualModelEditor(props: {
 											]
 										}
 									}
-								}))
-							}
+								}));
+							}}
 						>
-							<Plus size={16} />
 							Add fallback
-						</button>
+						</Button>
 					</div>
 				</FieldGroup>
 			)}
-
-			<details>
-				<summary>Generated virtual model config</summary>
-				<YamlBlock value={preview ?? {}} />
-			</details>
-			{props.saveError ? (
-				<StatusBanner state="bad" title="Save failed">
-					{props.saveError}
-				</StatusBanner>
-			) : null}
 		</Drawer>
+	);
+}
+
+function FailoverGroupCard(props: {
+	group: FailoverVirtualTarget[];
+	groupIndex: number;
+	baseModels: LlmModel[];
+	options: ReturnType<typeof modelTargetOptions>;
+	providers: LlmProvider[];
+	defaultTarget: string;
+	onChange: (group: FailoverVirtualTarget[]) => void;
+	onRemove: () => void;
+}) {
+	const rows = useRowKeys(props.group.length);
+	return (
+		<section className="match-card">
+			<div className="match-card-header">
+				<strong>
+					{props.groupIndex === 0 ? 'First attempt' : `Fallback group ${props.groupIndex + 1}`}
+				</strong>
+				<Tooltip content="Remove group">
+					<Button
+						danger
+						aria-label={`Remove failover group ${props.groupIndex + 1}`}
+						onClick={props.onRemove}
+						icon={<Trash2 size={15} />}
+					/>
+				</Tooltip>
+			</div>
+			<div className="match-card-body">
+				<div className="target-list">
+					{props.group.map((target, targetIndex) => (
+						<div className="target-row failover" key={rows.keys[targetIndex]}>
+							<VirtualTargetSelector
+								label="Model"
+								targetModel={target.model}
+								baseModels={props.baseModels}
+								options={props.options}
+								providers={props.providers}
+								onChange={value =>
+									props.onChange(
+										props.group.map((groupTarget, groupTargetIndex) =>
+											groupTargetIndex === targetIndex
+												? { ...groupTarget, model: value }
+												: groupTarget
+										)
+									)
+								}
+							/>
+							<Button
+								danger
+								aria-label="Remove target"
+								onClick={() => {
+									// A group without targets is removed.
+									if (props.group.length === 1) {
+										props.onRemove();
+										return;
+									}
+									rows.remove(targetIndex);
+									props.onChange(
+										props.group.filter((_, groupTargetIndex) => groupTargetIndex !== targetIndex)
+									);
+								}}
+								icon={<Trash2 size={16} />}
+							/>
+						</div>
+					))}
+				</div>
+				<Button
+					size="small"
+					icon={<Plus size={16} />}
+					onClick={() =>
+						props.onChange([
+							...props.group,
+							{ model: props.defaultTarget, priority: props.groupIndex }
+						])
+					}
+				>
+					Add target
+				</Button>
+			</div>
+		</section>
 	);
 }
 
@@ -1862,6 +1902,7 @@ function VirtualTargetSelector(props: {
 	label: string;
 	targetModel: string;
 	baseModels: LlmModel[];
+	virtualModels?: string[];
 	options: Array<{
 		value: string;
 		label: ReactNode;
@@ -1872,13 +1913,13 @@ function VirtualTargetSelector(props: {
 	onChange: (model: string) => void;
 }) {
 	const [catalogSelection, setCatalogSelection] = useState<CatalogSelection | null>(null);
-	const selectedModelName = selectedConfiguredModelName(props.targetModel, props.baseModels);
-	const selectedModel = props.baseModels.find(model => model.name === selectedModelName);
-	const wildcard = Boolean(selectedModel && isWildcardModelName(selectedModel.name));
-	const wildcardPrefix = selectedModel ? wildcardModelPrefix(selectedModel.name) : '';
-	const resolvedSuffix = wildcard
-		? wildcardResolvedSuffix(props.targetModel, selectedModelName, wildcardPrefix)
-		: '';
+	const isVirtualTarget = props.virtualModels?.includes(props.targetModel) ?? false;
+	const selectedModelName = isVirtualTarget
+		? props.targetModel
+		: selectedConfiguredModelName(props.targetModel, props.baseModels);
+	const selectedModel = isVirtualTarget
+		? undefined
+		: props.baseModels.find(model => model.name === selectedModelName);
 	const provider = selectedModel ? modelCatalogProvider(selectedModel, props.providers) : null;
 
 	return (
@@ -1892,7 +1933,7 @@ function VirtualTargetSelector(props: {
 				providers={props.providers}
 				configuredOptions={props.options.map(item => ({
 					value: item.value,
-					label: item.value,
+					label: typeof item.label === 'string' ? item.label : item.value,
 					searchText: item.searchText ?? item.value
 				}))}
 				catalogSelection={catalogSelection}
@@ -1902,17 +1943,15 @@ function VirtualTargetSelector(props: {
 				}}
 				onSelect={(name, specific) => props.onChange(specific ?? concreteModelName(name, ''))}
 			/>
-			{!catalogSelection && wildcard ? (
-				<div className="target-resolved-composite">
-					{wildcardPrefix ? <span className="target-prefix">{wildcardPrefix}</span> : null}
-					<CatalogModelSelector
-						ariaLabel="Specific model"
-						value={resolvedSuffix}
-						provider={provider}
-						onChange={value => props.onChange(concreteModelName(selectedModelName, value))}
-						placeholder="claude-haiku-4-5"
-					/>
-				</div>
+			{!catalogSelection && selectedModel && isWildcardModelName(selectedModel.name) ? (
+				<WildcardModelSelector
+					ariaLabel="Specific model"
+					model={selectedModel}
+					value={props.targetModel}
+					provider={provider}
+					onChange={props.onChange}
+					placeholder="claude-haiku-4-5"
+				/>
 			) : null}
 		</div>
 	);
@@ -1920,10 +1959,9 @@ function VirtualTargetSelector(props: {
 
 function ProviderBadge(props: { provider: ProviderName }) {
 	return (
-		<span className="badge provider-badge">
-			<ProviderIcon provider={props.provider} />
+		<Tag className="provider-badge" icon={<ProviderIcon provider={props.provider} />}>
 			{providerDisplayName(props.provider)}
-		</span>
+		</Tag>
 	);
 }
 
@@ -1933,15 +1971,14 @@ function ModelProviderBadge(props: { model: LlmModel; providers: LlmProvider[] }
 		const shared = props.providers.find(provider => provider.name === reference);
 		const provider = shared ? providerLabel(shared.provider) : 'custom';
 		return (
-			<Link
-				className="badge provider-badge badge-link"
+			<TagLink
+				className="provider-badge badge-link"
+				icon={<ProviderIcon provider={provider as ProviderName} />}
 				to="/llm/providers"
 				search={{ provider: reference }}
 			>
-				<ProviderIcon provider={provider as ProviderName} />
-				{reference}
-				<span className="muted">reference</span>
-			</Link>
+				{reference} <span className="muted">reference</span>
+			</TagLink>
 		);
 	}
 	return <ProviderBadge provider={providerLabel(props.model.provider) as ProviderName} />;
@@ -1963,15 +2000,15 @@ function ModelPolicyState(props: { model: LlmModel; warnings: number }) {
 		props.model.authorization ? 'authorization' : null,
 		props.model.promptCaching ? 'promptCaching' : null
 	].filter(Boolean);
-	if (props.warnings > 0) return <span className="badge warn">{props.warnings} warnings</span>;
-	if (props.model.auth) return <span className="badge">Custom auth detected</span>;
+	if (props.warnings > 0) return <Tag color="warning">{props.warnings} warnings</Tag>;
+	if (props.model.auth) return <Tag>Custom auth detected</Tag>;
 	if (policies.length > 0)
 		return (
-			<span className="badge ok">
+			<Tag color="success">
 				{policies.length} {policies.length === 1 ? 'policy' : 'policies'}
-			</span>
+			</Tag>
 		);
-	return <span className="badge">none</span>;
+	return <Tag>none</Tag>;
 }
 
 function parseOptionalYamlMapping(text: string) {
@@ -2026,6 +2063,8 @@ function applyUpstreamMode(
 	customModelExpression: string
 ): LlmModel {
 	const next: LlmModel = structuredClone(model);
+	next.name = next.name.trim();
+	explicitModel = explicitModel.trim();
 	const transformation = { ...(next.transformation ?? {}) };
 	delete transformation.model;
 	const prefixExpression = stripPrefixExpression(stripPrefixCandidate(next.name));

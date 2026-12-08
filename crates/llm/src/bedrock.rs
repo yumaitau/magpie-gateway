@@ -11,10 +11,14 @@ pub struct AwsRegion {
 #[apply(schema_enum!)]
 #[derive(Default)]
 pub enum BedrockEndpointPreference {
+	/// Use Runtime, except for models the catalog lists as available only on Mantle.
 	#[default]
 	RuntimePreferred,
+	/// Use Mantle, except for models the catalog lists as available only on Runtime.
 	MantlePreferred,
+	/// Always use Mantle for chat; unsupported models fail.
 	MantleOnly,
+	/// Always use Runtime for chat; unsupported models fail.
 	RuntimeOnly,
 }
 
@@ -26,6 +30,12 @@ pub enum BedrockEndpoint {
 
 // Mantle signs SigV4 under this name instead of the default "bedrock".
 const MANTLE_SIGNING_SERVICE_NAME: &str = "bedrock-mantle";
+
+// Runtime chat uses the native OpenAI/Anthropic APIs, like Mantle, falling back to Converse where
+// they fall short. AGENTGATEWAY_BEDROCK_RUNTIME_CONVERSE=true uses Converse for all Runtime chat.
+static RUNTIME_CONVERSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+	std::env::var("AGENTGATEWAY_BEDROCK_RUNTIME_CONVERSE").is_ok_and(|v| v == "true")
+});
 
 #[apply(schema!)]
 #[cfg_attr(feature = "schema", schemars(rename = "BedrockProviderConfig"))]
@@ -74,8 +84,8 @@ impl Provider {
 			| RT::Realtime => BedrockEndpoint::Runtime,
 			RT::Models => BedrockEndpoint::Mantle,
 			RT::Detect | RT::Passthrough | RT::GenerateContent => BedrockEndpoint::Runtime,
-			// Chat, and Anthropic count-tokens, follow the model's endpoint: Runtime's Converse /
-			// CountTokens APIs, or Mantle's native OpenAI/Anthropic APIs.
+			// Chat, and Anthropic count-tokens, follow the model's endpoint: Runtime's Converse API
+			// (count-tokens is answered locally), or Mantle's native OpenAI/Anthropic APIs.
 			RT::Completions | RT::Messages | RT::Responses | RT::AnthropicTokenCount => {
 				self.chat_endpoint(model_id, catalog)
 			},
@@ -110,6 +120,90 @@ impl Provider {
 		}
 	}
 
+	/// Whether chat on the endpoint uses the native OpenAI/Anthropic APIs rather than Converse.
+	pub fn native_chat(&self, endpoint: BedrockEndpoint) -> bool {
+		match endpoint {
+			BedrockEndpoint::Mantle => true,
+			BedrockEndpoint::Runtime => !*RUNTIME_CONVERSE,
+		}
+	}
+
+	/// Adjusts the inbound request for what Runtime's native APIs reject:
+	/// * `metadata` values outside the Converse requestMetadata pattern
+	///   `[a-zA-Z0-9\s:_@$#=/+,.-]{0,256}`, unlike InvokeModel and Mantle. Claude Code sends JSON as
+	///   `metadata.user_id`, which also flows into the metadata of a request translated to Responses,
+	///   so strip the disallowed characters. Completions `user` becomes `metadata.user_id` when
+	///   translated to Messages, so it gets the same treatment.
+	/// * Responses `web_search` tools, which Codex sends by default, and Messages `web_search_*`
+	///   server tools, which Claude Code sends. Drop them like other server tools Bedrock cannot
+	///   execute.
+	pub fn sanitize_runtime_request(
+		&self,
+		req: &mut crate::types::ChatRequest,
+		catalog: crate::model_catalog::Catalog<'_>,
+	) {
+		use crate::types::ChatRequest;
+		let (model, rest) = match req {
+			ChatRequest::Messages(r) => (r.model.as_deref(), &mut r.rest),
+			ChatRequest::Completions(r) => (r.model.as_deref(), &mut r.rest),
+			ChatRequest::Responses(r) => (r.model.as_deref(), &mut r.rest),
+			ChatRequest::Gemini(_) => return,
+		};
+		let endpoint = self.resolve_endpoint(super::RouteType::Messages, model, catalog);
+		if endpoint != BedrockEndpoint::Runtime || !self.native_chat(endpoint) {
+			return;
+		}
+		let clean = |s: &mut String| {
+			s.retain(|c| {
+				c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ":_@$#=/+,.-".contains(c)
+			});
+			s.truncate(256);
+		};
+		if let Some(serde_json::Value::Object(metadata)) = rest.get_mut("metadata") {
+			for value in metadata.values_mut() {
+				if let serde_json::Value::String(s) = value {
+					clean(s);
+				}
+			}
+		}
+		if let ChatRequest::Completions(r) = req
+			&& let Some(user) = r.user.as_mut()
+		{
+			clean(user);
+		}
+		let is_web_search = |t: &serde_json::Value| {
+			t.get("type")
+				.and_then(|t| t.as_str())
+				.is_some_and(|t| t.starts_with("web_search"))
+		};
+		if let ChatRequest::Responses(r) = req
+			&& let Some(serde_json::Value::Array(tools)) = r.rest.get_mut("tools")
+		{
+			tools.retain(|t| !is_web_search(t));
+			if tools.is_empty() {
+				r.rest.as_object_mut().map(|o| o.remove("tools"));
+			}
+		}
+		if let ChatRequest::Messages(r) = req
+			&& let Some(tools) = r.tools.take()
+		{
+			let mut kept: Vec<crate::types::messages::Tool> = Vec::with_capacity(tools.len());
+			for tool in tools {
+				if !is_web_search(&tool.rest) {
+					kept.push(tool);
+					continue;
+				}
+				// Keep a dropped tool's cache breakpoint on the preceding tool, like Converse does.
+				if let Some(prev) = kept.last_mut()
+					&& prev.cache_control.is_none()
+				{
+					prev.cache_control = tool.cache_control;
+				}
+			}
+			r.tools = (!kept.is_empty()).then_some(kept);
+		}
+	}
+
 	/// SigV4 signing-service override for the endpoint (`Some` for Mantle, else the default `bedrock`).
 	pub fn signing_service_name(&self, endpoint: BedrockEndpoint) -> Option<&'static str> {
 		match endpoint {
@@ -124,36 +218,54 @@ impl Provider {
 		catalog: crate::model_catalog::Catalog<'_>,
 	) -> Vec<super::ChatFormat> {
 		use super::ChatFormat;
+		// all chat runtime models seem to support converse
+		let endpoint = self.chat_endpoint(Some(request_model), catalog);
+		if !self.native_chat(endpoint) {
+			return vec![ChatFormat::BedrockConverse];
+		}
+		let mut formats = self.native_chat_formats(request_model, catalog, endpoint);
+		// Runtime still serves Converse alongside the native APIs, so it backs translations the native
+		// APIs lack (e.g. Responses to Claude).
+		if endpoint == BedrockEndpoint::Runtime {
+			formats.push(ChatFormat::BedrockConverse);
+		}
+		formats
+	}
+
+	fn native_chat_formats(
+		&self,
+		request_model: &str,
+		catalog: crate::model_catalog::Catalog<'_>,
+		endpoint: BedrockEndpoint,
+	) -> Vec<super::ChatFormat> {
+		use super::ChatFormat;
 		const NATIVE: [ChatFormat; 3] = [
 			ChatFormat::OpenAICompletions,
 			ChatFormat::AnthropicMessages,
 			ChatFormat::OpenAIResponses,
 		];
-		match self.chat_endpoint(Some(request_model), catalog) {
-			// all chat runtime models seem to support converse
-			BedrockEndpoint::Runtime => vec![ChatFormat::BedrockConverse],
-			BedrockEndpoint::Mantle => {
-				// Short circuit tag checks as we should just use the message endpoint
-				if self.is_anthropic_model(request_model) {
-					return vec![ChatFormat::AnthropicMessages];
-				}
-				if let Some(tags) = catalog.and_then(|c| c.get_model_tags(request_model)) {
-					let declared: Vec<ChatFormat> = NATIVE
-						.into_iter()
-						.filter(|f| tags.contains(f.tag()))
-						.collect();
-					if !declared.is_empty() {
-						return declared;
-					}
-				}
-				// fallback for entries that havent gotten into loaded to catalog yet
-				let basemodelname = request_model.to_ascii_lowercase();
-				if basemodelname.contains("openai") || basemodelname.contains("grok") {
-					vec![ChatFormat::OpenAICompletions, ChatFormat::OpenAIResponses]
-				} else {
-					vec![ChatFormat::OpenAICompletions]
-				}
-			},
+		// Short circuit tag checks as we should just use the message endpoint
+		if self.is_anthropic_model(request_model) {
+			return vec![ChatFormat::AnthropicMessages];
+		}
+		if let Some(tags) = catalog.and_then(|c| c.get_model_tags(request_model)) {
+			let declared: Vec<ChatFormat> = NATIVE
+				.into_iter()
+				.filter(|f| tags.contains(f.tag()))
+				.collect();
+			if !declared.is_empty() {
+				return declared;
+			}
+		}
+		// fallback for entries that havent gotten into loaded to catalog yet
+		let basemodelname = request_model.to_ascii_lowercase();
+		if basemodelname.contains("openai") || basemodelname.contains("grok") {
+			vec![ChatFormat::OpenAICompletions, ChatFormat::OpenAIResponses]
+		} else if endpoint == BedrockEndpoint::Runtime {
+			// Most Runtime models (Nova, Llama, Mistral, ...) only serve Converse.
+			vec![]
+		} else {
+			vec![ChatFormat::OpenAICompletions]
 		}
 	}
 
@@ -163,6 +275,7 @@ impl Provider {
 		streaming: bool,
 		model: &str,
 		endpoint: BedrockEndpoint,
+		native_chat: bool,
 	) -> Strng {
 		if matches!(endpoint, BedrockEndpoint::Mantle) {
 			return match route_type {
@@ -176,11 +289,21 @@ impl Provider {
 			};
 		}
 
+		if native_chat {
+			match route_type {
+				super::RouteType::Responses => return strng::literal!("/openai/v1/responses"),
+				super::RouteType::Messages => return strng::literal!("/anthropic/v1/messages"),
+				super::RouteType::Completions => {
+					return strng::literal!("/openai/v1/chat/completions");
+				},
+				_ => {},
+			}
+		}
+
 		const MODEL_SEGMENT: &percent_encoding::AsciiSet =
 			&percent_encoding::CONTROLS.add(b'/').add(b'%');
 		let model = percent_encoding::utf8_percent_encode(model, MODEL_SEGMENT);
 		match route_type {
-			super::RouteType::AnthropicTokenCount => strng::format!("/model/{model}/count-tokens"),
 			super::RouteType::Embeddings => strng::format!("/model/{model}/invoke"),
 			// Rerank uses the agent-runtime Rerank action (model goes in the body as an ARN).
 			super::RouteType::Rerank => strng::literal!("/rerank"),
@@ -203,10 +326,128 @@ impl Provider {
 	}
 }
 
+/// The native-API side of the thinking rewrites Converse applies in `translate_internal`:
+/// adaptive models reject `enabled`, always-on models reject `disabled`, and between-tools models
+/// take `between_tools` in place of `disabled`.
+pub fn rewrite_native_thinking(
+	req: &mut crate::types::messages::Request,
+	catalog: crate::model_catalog::Catalog<'_>,
+) {
+	let Some(model) = req.model.as_deref() else {
+		return;
+	};
+	let capabilities = crate::model_catalog::anthropic_thinking_capabilities(model, catalog);
+	let requested = req.rest.get("thinking");
+	let kind = requested
+		.and_then(|t| t.get("type"))
+		.and_then(|t| t.as_str());
+	let thinking = match kind {
+		Some("enabled") if capabilities.adaptive && !capabilities.legacy => {
+			req
+				.output_config
+				.get_or_insert_with(|| crate::types::messages::RequestOutputConfig {
+					effort: None,
+					rest: serde_json::json!({}),
+				})
+				.effort
+				.get_or_insert_with(|| "high".to_owned());
+			let mut adaptive = serde_json::json!({"type": "adaptive"});
+			if let Some(display) = requested.and_then(|t| t.get("display")) {
+				adaptive["display"] = display.clone();
+			}
+			Some(adaptive)
+		},
+		Some("disabled") if capabilities.always_on => None,
+		Some("disabled") if capabilities.between_tools => {
+			Some(serde_json::json!({"type": "between_tools"}))
+		},
+		_ => return,
+	};
+	let Some(body) = req.rest.as_object_mut() else {
+		return;
+	};
+	match thinking {
+		Some(thinking) => body.insert("thinking".into(), thinking),
+		None => body.remove("thinking"),
+	};
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::{ChatFormat, RouteType};
+
+	#[test]
+	fn native_messages_get_the_converse_thinking_rewrites() {
+		use crate::model_catalog::{TestCatalog, tags};
+		let opus = "anthropic.claude-opus-5-5";
+		let sonnet = "anthropic.claude-sonnet-5-5";
+		let haiku = "anthropic.claude-haiku-4-5";
+		let cat = TestCatalog::new([
+			(
+				opus,
+				&[tags::ADAPTIVE_THINKING, tags::ALWAYS_ON_THINKING][..],
+			),
+			(
+				sonnet,
+				&[tags::ADAPTIVE_THINKING, tags::BETWEEN_TOOLS_THINKING][..],
+			),
+			(haiku, &[tags::LEGACY_THINKING][..]),
+		]);
+		let run = |model: &str, extra: serde_json::Value| {
+			let mut body = serde_json::json!({
+				"model": model,
+				"max_tokens": 64,
+				"messages": [{"role": "user", "content": "hi"}]
+			});
+			body
+				.as_object_mut()
+				.unwrap()
+				.extend(extra.as_object().unwrap().clone());
+			let mut r: crate::types::messages::Request = serde_json::from_value(body).unwrap();
+			rewrite_native_thinking(&mut r, Some(&cat));
+			(
+				r.rest.get("thinking").cloned(),
+				r.output_config.map(|c| serde_json::to_value(c).unwrap()),
+			)
+		};
+		let disabled = serde_json::json!({"thinking": {"type": "disabled"}});
+		let enabled = serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 1024}});
+
+		assert_eq!(run(opus, disabled.clone()), (None, None));
+		assert_eq!(
+			run(sonnet, disabled.clone()).0,
+			Some(serde_json::json!({"type": "between_tools"}))
+		);
+		assert_eq!(
+			run(haiku, disabled.clone()).0,
+			Some(serde_json::json!({"type": "disabled"}))
+		);
+		assert_eq!(
+			run(sonnet, enabled.clone()),
+			(
+				Some(serde_json::json!({"type": "adaptive"})),
+				Some(serde_json::json!({"effort": "high"}))
+			)
+		);
+		assert_eq!(
+			run(
+				opus,
+				serde_json::json!({
+					"thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"},
+					"output_config": {"effort": "low"}
+				})
+			),
+			(
+				Some(serde_json::json!({"type": "adaptive", "display": "summarized"})),
+				Some(serde_json::json!({"effort": "low"}))
+			)
+		);
+		assert_eq!(
+			run(haiku, enabled).0,
+			Some(serde_json::json!({"type": "enabled", "budget_tokens": 1024}))
+		);
+	}
 
 	fn provider(pref: BedrockEndpointPreference) -> Provider {
 		Provider {
@@ -322,17 +563,17 @@ mod tests {
 		);
 		assert_eq!(p.signing_service_name(ep), Some("bedrock-mantle"));
 		assert_eq!(
-			p.get_path_for_route(RouteType::Messages, false, "m", ep)
+			p.get_path_for_route(RouteType::Messages, false, "m", ep, p.native_chat(ep))
 				.as_str(),
 			"/anthropic/v1/messages"
 		);
 		assert_eq!(
-			p.get_path_for_route(RouteType::Responses, false, "m", ep)
+			p.get_path_for_route(RouteType::Responses, false, "m", ep, p.native_chat(ep))
 				.as_str(),
 			"/v1/responses"
 		);
 		assert_eq!(
-			p.get_path_for_route(RouteType::Completions, false, "m", ep)
+			p.get_path_for_route(RouteType::Completions, false, "m", ep, p.native_chat(ep))
 				.as_str(),
 			"/v1/chat/completions"
 		);
@@ -352,10 +593,11 @@ mod tests {
 				RouteType::Messages,
 				false,
 				"anthropic.claude-3-5-haiku-20241022-v1:0",
-				ep
+				ep,
+				p.native_chat(ep)
 			)
 			.as_str(),
-			"/model/anthropic.claude-3-5-haiku-20241022-v1:0/converse"
+			"/anthropic/v1/messages"
 		);
 	}
 
@@ -524,25 +766,15 @@ mod tests {
 			"bedrock-runtime.us-east-1.amazonaws.com"
 		);
 		assert_eq!(
-			p.get_path_for_route(RouteType::Embeddings, false, "m", ep)
+			p.get_path_for_route(RouteType::Embeddings, false, "m", ep, p.native_chat(ep))
 				.as_str(),
 			"/model/m/invoke"
 		);
 	}
 
 	#[test]
-	fn anthropic_count_tokens_follows_the_endpoint() {
-		// Runtime uses the Bedrock CountTokens API; Mantle uses Anthropic's native count_tokens.
-		let runtime = provider(BedrockEndpointPreference::RuntimeOnly);
-		let runtime_ep = runtime.resolve_endpoint(RouteType::AnthropicTokenCount, Some("m"), None);
-		assert_eq!(runtime_ep, BedrockEndpoint::Runtime);
-		assert_eq!(
-			runtime
-				.get_path_for_route(RouteType::AnthropicTokenCount, false, "m", runtime_ep)
-				.as_str(),
-			"/model/m/count-tokens"
-		);
-
+	fn anthropic_count_tokens_uses_mantle_native_api() {
+		// Runtime count_tokens is answered locally; only Mantle forwards upstream.
 		let mantle = provider(BedrockEndpointPreference::MantleOnly);
 		let mantle_ep = mantle.resolve_endpoint(RouteType::AnthropicTokenCount, Some("m"), None);
 		assert_eq!(mantle_ep, BedrockEndpoint::Mantle);
@@ -558,7 +790,13 @@ mod tests {
 		);
 		assert_eq!(
 			mantle
-				.get_path_for_route(RouteType::AnthropicTokenCount, false, "m", mantle_ep)
+				.get_path_for_route(
+					RouteType::AnthropicTokenCount,
+					false,
+					"m",
+					mantle_ep,
+					mantle.native_chat(mantle_ep)
+				)
 				.as_str(),
 			"/anthropic/v1/messages/count_tokens"
 		);

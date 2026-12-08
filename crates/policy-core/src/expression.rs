@@ -101,8 +101,11 @@ flagset::flags! {
 
 		Guardrails,
 
+		UpstreamCalls,
+
 		Extauthz,
 		Extproc,
+		McpGuardrails,
 		Metadata,
 		Proxy,
 	}
@@ -113,16 +116,19 @@ impl Expression {
 		self.attributes
 	}
 
+	/// Drops the response attributes, for expressions whose `response` is not the proxied response
+	/// (such as one from an auxiliary call), so registering them does not buffer the proxied response.
+	pub fn without_response_attributes(mut self) -> Self {
+		self.attributes -= Attributes::Response | Attributes::ResponseBody;
+		self
+	}
+
 	pub fn ast(&self) -> &cel::IdedExpr {
 		self.expression.expression()
 	}
 
 	pub fn needs_llm_request(&self) -> bool {
 		self.attributes.contains(Attributes::LlmRequest)
-	}
-
-	pub fn needs_llm(&self) -> bool {
-		self.attributes.contains(Attributes::Llm)
 	}
 
 	/// new_permissive compiles the expression. If the expression cannot be compiled, its instead replaced
@@ -246,6 +252,9 @@ pub fn attributes_for(expression: &cel::IdedExpr) -> FlagSet<Attributes> {
 			["mcp", ..] => {
 				attributes |= Attributes::Mcp;
 			},
+			["upstreamCalls", ..] => {
+				attributes |= Attributes::UpstreamCalls;
+			},
 			["guardrails", ..] => {
 				attributes |= Attributes::Guardrails;
 			},
@@ -254,6 +263,9 @@ pub fn attributes_for(expression: &cel::IdedExpr) -> FlagSet<Attributes> {
 			},
 			["extproc", ..] => {
 				attributes |= Attributes::Extproc;
+			},
+			["mcpGuardrails", ..] => {
+				attributes |= Attributes::McpGuardrails;
 			},
 			["metadata", ..] => {
 				attributes |= Attributes::Metadata;

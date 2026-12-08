@@ -112,34 +112,17 @@ pub fn timed_start() -> Option<Instant> {
 	is_active().then(Instant::now)
 }
 
-pub fn policy_response_details(pr: &crate::http::PolicyResponse) -> String {
-	match pr.direct_response.as_ref() {
-		Some(resp) => format!("returned direct response with status {}", resp.status()),
-		None => {
-			let len = pr
-				.response_headers
-				.as_ref()
-				.map(|h| h.len())
-				.unwrap_or_default();
-			if len > 0 {
-				format!("queued {} response headers", len)
-			} else {
-				"".to_string()
-			}
-		},
-	}
-}
-
 macro_rules! pol_event {
 	($kind:expr, $severity:expr, details = $details:expr $(,)?) => {{
-		let __details: $crate::proxy::dtrace::PolicyEventDetails = ($details).into();
+		let mut __details: Option<$crate::proxy::dtrace::PolicyEventDetails> = None;
 		tracing::debug!(
 			policy_kind = $kind,
-			details = ?__details,
+			details = ?__details.insert(($details).into()),
 			"policy event"
 		);
 		$crate::proxy::dtrace::trace(|trace| {
-			trace.policy_event($severity, $kind, __details)
+			let details = __details.take().unwrap_or_else(|| ($details).into());
+			trace.policy_event($severity, $kind, details)
 		});
 	}};
 	($severity:expr, $($arg:tt)+) => {{
