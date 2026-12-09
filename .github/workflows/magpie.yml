@@ -125,7 +125,7 @@ jobs:
           toolchain: 1.99.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.17.0
+          node-version: 24.24.0
       - name: Build native UI and portal
         run: |
           npm install -g pnpm@11.20.0

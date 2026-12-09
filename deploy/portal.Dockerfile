@@ -3,7 +3,7 @@
 #
 # The image does not contain agentgateway. Model suggestions sync from models.dev.
 
-FROM node:24.17.0-bookworm-slim AS frontend
+FROM node:24.24.0-bookworm-slim AS frontend
 WORKDIR /src
 COPY ui ui
 COPY schema schema
