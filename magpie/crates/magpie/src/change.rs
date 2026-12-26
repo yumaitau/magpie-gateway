@@ -27,14 +27,20 @@ pub struct Revision {
 	pub approver: Option<String>,
 }
 
+const MAX_DIFF_DEPTH: usize = 32;
+
 pub fn summarise_diff(before: &Value, after: &Value) -> Vec<String> {
 	let mut lines = Vec::new();
-	walk("", before, after, &mut lines);
+	walk("", before, after, 0, &mut lines);
 	lines
 }
 
-fn walk(path: &str, before: &Value, after: &Value, lines: &mut Vec<String>) {
+fn walk(path: &str, before: &Value, after: &Value, depth: usize, lines: &mut Vec<String>) {
 	if before == after {
+		return;
+	}
+	if depth >= MAX_DIFF_DEPTH {
+		lines.push(format!("{path}: {before} -> {after}"));
 		return;
 	}
 	match (before, after) {
@@ -52,6 +58,7 @@ fn walk(path: &str, before: &Value, after: &Value, lines: &mut Vec<String>) {
 					&next,
 					left.get(key).unwrap_or(&Value::Null),
 					right.get(key).unwrap_or(&Value::Null),
+					depth + 1,
 					lines,
 				);
 			}
@@ -169,5 +176,18 @@ mod tests {
 		assert_eq!(revision.status, RevisionStatus::Rejected);
 		assert_eq!(revision.approver.as_deref(), Some("sam"));
 		assert!(reject(&mut revision, "sam").is_err());
+	}
+
+	#[test]
+	fn summarise_diff_caps_nesting_depth() {
+		let mut a = json!(1);
+		let mut b = json!(2);
+		for _ in 0..48 {
+			a = json!({"k": a});
+			b = json!({"k": b});
+		}
+		let diff = summarise_diff(&a, &b);
+		assert_eq!(diff.len(), 1);
+		assert!(diff[0].starts_with("/k/k/"));
 	}
 }

@@ -87,7 +87,14 @@ fn clause_to_cel(clause: &Clause) -> Result<String> {
 		"eq" => Ok(format!("{field} == {}", literal(&clause.value)?)),
 		"in" => Ok(format!("{field} in {}", list(&clause.value)?)),
 		"not_in" => Ok(format!("!({field} in {})", list(&clause.value)?)),
-		"contains" => Ok(format!("{field}.contains({})", literal(&clause.value)?)),
+		"contains" => {
+			if !clause.value.is_string() {
+				return Err(Error::Msg(
+					"The contains operator requires a string value.".into(),
+				));
+			}
+			Ok(format!("{field}.contains({})", literal(&clause.value)?))
+		},
 		other => Err(Error::Msg(format!("Unknown operator '{other}'."))),
 	}
 }
@@ -101,6 +108,7 @@ fn escape_cel_string(text: &str) -> String {
 			'\n' => out.push_str("\\n"),
 			'\r' => out.push_str("\\r"),
 			'\t' => out.push_str("\\t"),
+			c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
 			other => out.push(other),
 		}
 	}
@@ -350,5 +358,23 @@ mod tests {
 		let bad_sample = test_expression("true", &json!(["not-an-object"]));
 		assert!(bad_sample.compiled);
 		assert!(bad_sample.error.is_some());
+
+		let bad_contains = VisualPolicy {
+			name: "bad contains".into(),
+			effect: Effect::Allow,
+			all: vec![Clause {
+				field: "mcp.tool.name".into(),
+				op: "contains".into(),
+				value: json!(42),
+			}],
+		};
+		assert!(generate(&bad_contains).is_err());
+
+		let ctrl_value = "tool\x00name";
+		let expr = tool_allow_list(&[ctrl_value.into()]);
+		assert!(!expr.contains('\0'));
+		let checked = test_expression(&expr, &json!({"mcp": {"tool": {"name": ctrl_value}}}));
+		assert!(checked.compiled, "{checked:?}");
+		assert_eq!(checked.value, Some(json!(true)));
 	}
 }

@@ -28,7 +28,7 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 	let patterns = PATTERNS.get_or_init(|| {
 		[
 			(
-				r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=\r\n :_-]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+				r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=\r\n :,_-]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
 				SecretKind::PrivateKey,
 			),
 			(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", SecretKind::AwsAccessKey),
@@ -37,7 +37,17 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 				SecretKind::GitHubToken,
 			),
 			(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", SecretKind::GitHubToken),
+			(r"\bglpat-[A-Za-z0-9_-]{20,}\b", SecretKind::BearerOrApiKey),
 			(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", SecretKind::SlackToken),
+			(r"\bAIza[0-9A-Za-z_-]{35}\b", SecretKind::BearerOrApiKey),
+			(
+				r"(?i)\b(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/=]{24,}",
+				SecretKind::BearerOrApiKey,
+			),
+			(
+				r"\bmp_(?:pool|scim)_[A-Za-z0-9_-]{20,}\b",
+				SecretKind::BearerOrApiKey,
+			),
 			(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", SecretKind::BearerOrApiKey),
 			(
 				r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b",
@@ -107,6 +117,12 @@ mod tests {
 		for sample in [
 			"ASIAIOSFODNN7EXAMPLE",
 			"gho_1234567890abcdefghijklmnop",
+			"glpat-1234567890abcdefghij",
+			"AIzaSyDummyKeyValueForTesting0123456789",
+			"DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"SharedAccessKey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+			"mp_pool_abcdefghijklmnopqrstuvwxyz012345",
+			"mp_scim_abcdefghijklmnopqrstuvwxyz012345",
 			"sk-ant-api03-1234567890abcdefghijklmnop",
 			"sk-proj-1234567890abcdefghijklmnop",
 			"Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234",
@@ -116,5 +132,13 @@ mod tests {
 				"expected secret hit for: {sample}"
 			);
 		}
+
+		let encrypted_pem = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+		let enc_hits = scan(encrypted_pem);
+		assert_eq!(enc_hits.len(), 1);
+		assert_eq!(
+			&encrypted_pem[enc_hits[0].start..enc_hits[0].end],
+			encrypted_pem
+		);
 	}
 }

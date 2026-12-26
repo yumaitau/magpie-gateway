@@ -116,9 +116,12 @@ impl Store {
 	}
 	pub fn revoke_account_link(&self, id: &str, actor: &str) -> Result<()> {
 		let tx = self.conn.unchecked_transaction()?;
-		self
+		let deleted = self
 			.conn
 			.execute("DELETE FROM account_links WHERE id=?1", params![id])?;
+		if deleted == 0 {
+			return Err(Error::Msg("Account link not found.".into()));
+		}
 		self.append_audit(&AuditEvent::new(
 			"account",
 			actor,
@@ -281,6 +284,7 @@ mod tests {
 		s.issue_account_link(&l, "second", "owner").unwrap();
 		assert!(s.redeem_account_link("first", "hash").is_err());
 		s.revoke_account_link(&l.id, "owner").unwrap();
+		assert!(s.revoke_account_link(&l.id, "owner").is_err());
 		assert!(s.redeem_account_link("second", "hash").is_err());
 		assert!(s.local_login(&l.email).unwrap().is_none());
 	}

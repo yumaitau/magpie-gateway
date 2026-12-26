@@ -50,12 +50,11 @@ impl Marking {
 	}
 
 	pub fn parse(text: &str) -> Option<Self> {
-		match text.trim() {
+		let normalised = text.trim().to_ascii_uppercase();
+		match normalised.as_str() {
 			"UNOFFICIAL" => Some(Self::Unofficial),
 			"OFFICIAL" => Some(Self::Official),
-			"OFFICIAL: Sensitive" | "OFFICIAL:Sensitive" | "OFFICIAL: SENSITIVE" => {
-				Some(Self::OfficialSensitive)
-			},
+			"OFFICIAL: SENSITIVE" | "OFFICIAL:SENSITIVE" => Some(Self::OfficialSensitive),
 			"PROTECTED" => Some(Self::Protected),
 			"SECRET" => Some(Self::Secret),
 			"TOP SECRET" => Some(Self::TopSecret),
@@ -168,16 +167,14 @@ pub fn scan_text(text: &str) -> ProtectiveMarking {
 }
 
 fn boundary_ok(text: &str, start: usize, end: usize) -> bool {
-	let before = if start == 0 {
-		true
-	} else {
-		!text.as_bytes()[start - 1].is_ascii_alphanumeric()
-	};
-	let after = if end >= text.len() {
-		true
-	} else {
-		!text.as_bytes()[end].is_ascii_alphanumeric()
-	};
+	let before = !text[..start]
+		.chars()
+		.next_back()
+		.is_some_and(char::is_alphanumeric);
+	let after = !text[end..]
+		.chars()
+		.next()
+		.is_some_and(char::is_alphanumeric);
 	before && after
 }
 
@@ -234,13 +231,15 @@ pub fn scan_metadata(metadata: &std::collections::BTreeMap<String, String>) -> P
 			|| key_lower.contains("classification")
 			|| key_lower.contains("caveat")
 		{
-			let scanned = scan_text(value);
+			let upper = value.to_ascii_uppercase();
+			let scanned = scan_text(&upper);
+			let info = scan_info_markers(value);
 			if let Some(marking) = Marking::parse(value) {
 				combined.markings.push(MarkingHit {
 					marking,
 					start: 0,
 					end: 0,
-					spacing_variant: value.trim() == "OFFICIAL:Sensitive",
+					spacing_variant: value.trim().eq_ignore_ascii_case("OFFICIAL:Sensitive"),
 				});
 			} else {
 				combined.markings.extend(scanned.markings);
@@ -250,7 +249,7 @@ pub fn scan_metadata(metadata: &std::collections::BTreeMap<String, String>) -> P
 					combined.caveats.push(caveat);
 				}
 			}
-			for marker in scanned.info_markers {
+			for marker in info {
 				if !combined.info_markers.contains(&marker) {
 					combined.info_markers.push(marker);
 				}
@@ -341,6 +340,29 @@ mod tests {
 		assert_eq!(
 			Marking::parse("OFFICIAL: SENSITIVE"),
 			Some(Marking::OfficialSensitive)
+		);
+	}
+
+	#[test]
+	fn metadata_handles_lowercase_markings_and_caveats_without_affecting_free_text() {
+		assert_eq!(Marking::parse("protected"), Some(Marking::Protected));
+		assert_eq!(
+			Marking::parse("official: sensitive"),
+			Some(Marking::OfficialSensitive)
+		);
+		assert_eq!(Marking::parse("top secret"), Some(Marking::TopSecret));
+
+		let mut metadata = std::collections::BTreeMap::new();
+		metadata.insert("classification".into(), "protected//austeo".into());
+		let found = scan_metadata(&metadata);
+		assert_eq!(found.highest(), Some(Marking::Protected));
+		assert_eq!(found.caveats, vec![Caveat::Austeo]);
+
+		// Free text remains case-sensitive so ordinary prose does not false-positive.
+		assert!(
+			scan_text("the secret recipe is protected")
+				.markings
+				.is_empty()
 		);
 	}
 }

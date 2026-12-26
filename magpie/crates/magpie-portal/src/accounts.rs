@@ -389,20 +389,20 @@ async fn revoke(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
-	if state
+	match state
 		.inner
 		.store
 		.lock()
 		.expect("db")
 		.revoke_account_link(&id, &session.subject)
-		.is_err()
 	{
-		return fail(
+		Ok(()) => private(json!({"ok":true})),
+		Err(magpie::Error::Msg(message)) => fail(StatusCode::NOT_FOUND, &message),
+		Err(_) => fail(
 			StatusCode::INTERNAL_SERVER_ERROR,
 			"Could not revoke the link.",
-		);
+		),
 	}
-	private(json!({"ok":true}))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
