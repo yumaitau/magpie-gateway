@@ -89,5 +89,7 @@ cluster (or an existing cluster), the Helm chart, an internal load
 balancer and a CloudFront address in `ap-southeast-2`. Set `shared_ingress`
 and disable `dedicated_edge_enabled` to reuse a cluster's shared ALB with
 your own hostname and no dedicated CloudFront or ALB. See
-`docs/engagement.md`. `terraform/azure` is still a portal-only
-Container App example in `australiaeast`.
+`docs/engagement.md`. `terraform/azure` provisions a dual-container Azure
+Container Apps deployment (`portal` + `proxy`) in `australiaeast` with Azure
+Key Vault, VNet isolation, Azure Files persistence and optional Microsoft
+Sentinel onboarding; see `docs/admin/deployment-guide.md`.

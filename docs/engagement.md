@@ -206,7 +206,9 @@ Fable models have no AU inference profile and are not offered.
 - `engagements/<client>/` holds the secrets, keys and Terraform state.
   It is git-ignored. Back it up somewhere the client has agreed to, and
   hand it over at the end.
-- Only AWS is wired up. Azure Container Apps is the next target.
+- `./magpie.sh` automates AWS EKS engagements. For Microsoft Azure Container
+  Apps deployments in Australian regions, use `deploy/Deploy-MagpieAzure.ps1`
+  and `deploy/terraform/azure/`; see `docs/admin/deployment-guide.md`.
 
 ## Trial before enforcement
 

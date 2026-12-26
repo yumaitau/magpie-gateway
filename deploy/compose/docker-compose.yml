@@ -51,6 +51,10 @@ services:
   notes:
     image: python:3.12-slim
     command: ["python", "/srv/notes.py"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       CALL_LOG: /log/calls.log
       PORT: "3001"
@@ -72,6 +76,13 @@ services:
   proxy:
     image: ghcr.io/agentgateway/agentgateway:v1.6.0
     command: ["-f", "/example/config.yaml"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       EXAMPLE_API_KEY: unused
     volumes:

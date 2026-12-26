@@ -71,6 +71,9 @@ presidio:
   # Community images, uid 1001, port 3000. Pin a digest before production.
   analyzerRepository: ghcr.io/data-privacy-stack/presidio-analyzer
   analyzerTag: latest
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 2Gi}
 
 # The portal image is built for amd64 only. Without this, a cluster with
 # Graviton nodes (EKS Auto Mode picks them freely) can schedule the pod on

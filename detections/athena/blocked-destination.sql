@@ -6,4 +6,5 @@ WHERE from_iso8601_timestamp(timegenerated) > current_timestamp - INTERVAL '1' D
     lower(reason) LIKE '%sovereign mode%'
     OR lower(reason) LIKE '%hosted in australia%'
     OR lower(reason) LIKE '%approved list%'
+    OR lower(reason) LIKE '%not authorised for this gateway%'
   );

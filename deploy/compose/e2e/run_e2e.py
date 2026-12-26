@@ -567,7 +567,7 @@ def main():
     assert_true(dlp_hits >= 1, f"Expected >= 1 DLP hit in evidence, got {ev_json}")
 
     _, _, csv_text, _ = portal.req("GET", "/api/magpie/evidence.csv", expect_status=200)
-    assert_true("ISM-2159" in csv_text and "60" in csv_text or len(csv_text) > 200, "Evidence CSV valid")
+    assert_true("ISM-2159" in csv_text and len(csv_text) > 200, "Evidence CSV valid")
 
     _, _, _, pdf_bytes = portal.req("GET", "/api/magpie/evidence.pdf", expect_status=200)
     assert_true(pdf_bytes.startswith(b"%PDF-"), "Evidence PDF header valid")

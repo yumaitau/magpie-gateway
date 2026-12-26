@@ -8,7 +8,7 @@
 # Start:
 #   docker compose -f deploy/compose/e2e/docker-compose.yml up -d --build
 # Test:
-#   deploy/compose/e2e/run_e2e.sh
+#   python3 deploy/compose/e2e/run_e2e.py
 
 services:
   portal-init:

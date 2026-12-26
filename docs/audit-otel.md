@@ -36,7 +36,7 @@ the batch and log the status.
 | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | Provider usage on pool `complete` events. Input includes cache reads and writes. |
 | `user.id` | Actor |
 | `magpie.event.id`, `magpie.kind`, `magpie.decision` | Magpie audit fields with no convention |
-| `magpie.detail` | Detail keys only, or the full detail when `capturePayloads` is on |
+| `magpie.detail` | Safe governance metadata, sanitised hit kinds/actions (omitting previews and raw values) and detail keys, or the full detail when `capturePayloads` is on |
 
 When the request carried a W3C `traceparent`, the log record's `traceId` and
 `spanId` join the caller's trace. Records have resource `service.name` of

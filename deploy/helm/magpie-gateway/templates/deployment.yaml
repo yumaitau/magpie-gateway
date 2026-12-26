@@ -36,8 +36,15 @@ spec:
       initContainers:
         - name: gateway-config
           image: {{ .Values.portal.image | quote }}
+          imagePullPolicy: {{ .Values.portal.imagePullPolicy }}
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
           command: ["/bin/sh", "-ec"]
           args:
             - |
@@ -128,6 +135,13 @@ spec:
             httpGet:
               path: /healthz/ready
               port: ready
+          livenessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: ready
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 6
           resources:
             {{- toYaml .Values.proxy.resources | nindent 12 }}
         {{- end }}
@@ -145,7 +159,23 @@ spec:
               drop:
                 - ALL
           ports:
-            - containerPort: 3000
+            - name: presidio
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: presidio
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: presidio
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.presidio.resources | nindent 12 }}
         {{- end }}
       volumes:
         - name: data
