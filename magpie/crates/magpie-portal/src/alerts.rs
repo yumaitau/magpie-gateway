@@ -171,10 +171,20 @@ fn validate(d: &Destination) -> Result<(), &'static str> {
 			return Err("Enter valid sender and recipient email addresses.");
 		}
 		if d.smtp_host.is_empty()
-			|| d.smtp_host.contains(['/', ':', ' ', '\n', '\r'])
+			|| d.smtp_host.len() > 253
+			|| d.smtp_host.starts_with('.')
+			|| d.smtp_host.ends_with('.')
+			|| d.smtp_host.contains("..")
+			|| d
+				.smtp_host
+				.chars()
+				.any(|c| c.is_control() || matches!(c, '/' | ':' | ' ' | '\t' | '@' | '?' | '#'))
 			|| d.smtp_port == 0
 		{
 			return Err("Enter an SMTP hostname and port. TLS is required.");
+		}
+		if d.smtp_username.contains(['\r', '\n']) || d.smtp_password.contains(['\r', '\n']) {
+			return Err("SMTP credentials cannot contain line breaks.");
 		}
 	} else {
 		let url = reqwest::Url::parse(&d.url).map_err(|_| "Enter a valid HTTPS webhook URL.")?;
@@ -380,12 +390,19 @@ pub(super) async fn post(
 				.into_response();
 		},
 	};
+	let action = get("action");
+	if !matches!(action, "" | "save" | "test" | "delete") {
+		return (StatusCode::BAD_REQUEST, "Choose save, test or delete.").into_response();
+	}
 	let old = destinations.iter().find(|d| d.id == get("id"));
 	if !get("id").is_empty() && old.is_none() {
 		return (StatusCode::NOT_FOUND, "Destination no longer exists.").into_response();
 	}
-	if get("action") == "delete" {
-		return match store.delete_alert_destination(get("id"), &session.email) {
+	if action == "delete" {
+		if get("id").is_empty() {
+			return (StatusCode::BAD_REQUEST, "Choose a destination to delete.").into_response();
+		}
+		return match store.delete_alert_destination(get("id"), session_actor(&session)) {
 			Ok(()) => Redirect::to("/alerts").into_response(),
 			Err(_) => (
 				StatusCode::INTERNAL_SERVER_ERROR,
@@ -405,6 +422,10 @@ pub(super) async fn post(
 			get(key).to_owned()
 		}
 	};
+	let kind = get("kind");
+	let clear_secrets = get("clear_secrets") == "1";
+	let is_email = kind == "email";
+	let is_webhook = kind == "webhook";
 	let d = Destination {
 		after_event: 0,
 		id: if prior.id.is_empty() {
@@ -413,34 +434,56 @@ pub(super) async fn post(
 			prior.id.clone()
 		},
 		name: get("name").trim().into(),
-		kind: get("kind").into(),
+		kind: kind.into(),
 		trigger: get("trigger").into(),
 		enabled: get("enabled") == "1",
-		url: keep("url", &prior.url),
-		bearer: if get("clear_secrets") == "1" {
+		url: if is_email {
+			String::new()
+		} else {
+			keep("url", &prior.url)
+		},
+		bearer: if !is_webhook || clear_secrets {
 			String::new()
 		} else {
 			keep("bearer", &prior.bearer)
 		},
-		recipient: get("recipient").trim().into(),
-		smtp_host: get("smtp_host").trim().into(),
-		smtp_port: if get("smtp_port").is_empty() {
+		recipient: if is_email {
+			get("recipient").trim().into()
+		} else {
+			String::new()
+		},
+		smtp_host: if is_email {
+			get("smtp_host").trim().into()
+		} else {
+			String::new()
+		},
+		smtp_port: if !is_email {
+			0
+		} else if get("smtp_port").is_empty() {
 			587
 		} else {
 			get("smtp_port").parse().unwrap_or(0)
 		},
-		smtp_username: get("smtp_username").into(),
-		smtp_password: if get("clear_secrets") == "1" {
+		smtp_username: if is_email {
+			get("smtp_username").into()
+		} else {
+			String::new()
+		},
+		smtp_password: if !is_email || clear_secrets {
 			String::new()
 		} else {
 			keep("smtp_password", &prior.smtp_password)
 		},
-		smtp_from: get("smtp_from").trim().into(),
+		smtp_from: if is_email {
+			get("smtp_from").trim().into()
+		} else {
+			String::new()
+		},
 	};
 	if let Err(error) = validate(&d) {
 		return (StatusCode::BAD_REQUEST, error).into_response();
 	}
-	if get("action") == "test" && !d.enabled {
+	if action == "test" && !d.enabled {
 		return (
 			StatusCode::BAD_REQUEST,
 			"Enable the destination before sending a test alert.",
@@ -448,8 +491,8 @@ pub(super) async fn post(
 			.into_response();
 	}
 	let result = (|| -> magpie::Result<()> {
-		store.save_alert_destination(&d, &session.email)?;
-		if get("action") == "test" {
+		store.save_alert_destination(&d, session_actor(&session))?;
+		if action == "test" {
 			store.enqueue_alert(
 				&d.id,
 				&AuditEvent::new("test", "", "", "", "", "test", "", json!({})),
@@ -603,6 +646,32 @@ mod tests {
 			d.url = url.into();
 			assert!(validate(&d).is_err());
 		}
+		let mut mail = Destination {
+			name: "Mail".into(),
+			trigger: "security".into(),
+			kind: "email".into(),
+			recipient: "ops@example.gov.au".into(),
+			smtp_from: "magpie@example.gov.au".into(),
+			smtp_host: "smtp.example.gov.au".into(),
+			smtp_port: 587,
+			..Default::default()
+		};
+		assert!(validate(&mail).is_ok());
+		for bad_host in [
+			"",
+			"smtp..example.com",
+			".example.com",
+			"smtp.example.com.",
+			"a@b.com",
+			"smtp.example.com\t",
+			"smtp.example.com?x",
+		] {
+			mail.smtp_host = bad_host.into();
+			assert!(validate(&mail).is_err(), "host {bad_host:?}");
+		}
+		mail.smtp_host = "smtp.example.gov.au".into();
+		mail.smtp_username = "user\r\nRCPT TO:evil".into();
+		assert!(validate(&mail).is_err());
 	}
 	#[tokio::test]
 	async fn delivery_reports_http_failure_without_leaking_url() {

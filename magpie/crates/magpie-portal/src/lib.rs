@@ -1943,9 +1943,10 @@ async fn approve(
 		)
 			.into_response();
 	}
-	if doc.updated_by.eq_ignore_ascii_case(&session.email)
-		|| approval.business_owner.eq_ignore_ascii_case(&session.email)
-		|| approval.business_owner.eq_ignore_ascii_case(&session.name)
+	let actor = session_actor(&session);
+	if doc.updated_by.eq_ignore_ascii_case(actor)
+		|| (!session.email.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.email))
+		|| (!session.name.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.name))
 	{
 		return (
 			StatusCode::FORBIDDEN,
@@ -1957,7 +1958,7 @@ async fn approve(
 	let mut updated = doc;
 	updated.body = serde_json::to_value(&approval).unwrap_or(json!({}));
 	updated.revision += 1;
-	updated.updated_by = session.email.clone();
+	updated.updated_by = actor.to_string();
 	updated.updated_at = Utc::now().to_rfc3339();
 	if store.put_document(&updated).is_err() {
 		return (
@@ -1973,7 +1974,7 @@ async fn approve(
 			body: json!({"server": "approved", "name": approval.name, "status": "approved", "classification": approval.classification}),
 			revision: 1,
 			updated_at: Utc::now().to_rfc3339(),
-			updated_by: session.email.clone(),
+			updated_by: actor.to_string(),
 			active: true,
 		});
 	}
@@ -1984,11 +1985,11 @@ async fn approve(
 		&state,
 		"policy",
 		"approved-tools",
-		&session.email,
+		actor,
 		json!({"cel": cel}),
 		false,
 	);
-	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "approved");
+	let _ = record_approval_audit(&state, actor, &approval, "allow", "approved");
 	Redirect::to("/approvals").into_response()
 }
 
@@ -2375,6 +2376,24 @@ async fn settings_post(
 		Ok(session) => session,
 		Err(response) => return response,
 	};
+	let presidio = form.presidio.trim().to_string();
+	if !presidio.is_empty()
+		&& let Err(msg) = validate_http_url(&presidio)
+	{
+		return (
+			StatusCode::BAD_REQUEST,
+			format!("Presidio analyser URL is invalid: {msg}"),
+		)
+			.into_response();
+	}
+	if form.retention == 0 || form.retention > 3650 {
+		return (
+			StatusCode::BAD_REQUEST,
+			"Audit retention must be between 1 and 3650 days.",
+		)
+			.into_response();
+	}
+	let actor = session_actor(&session);
 	let agents = form
 		.kill_agent
 		.split(',')
@@ -2386,21 +2405,19 @@ async fn settings_post(
 		global: form.kill_global == "true",
 		agents,
 	};
-	let _ = save_revision(
+	if save_revision(
 		&state,
 		"kill",
 		"global",
-		&session.email,
+		actor,
 		serde_json::to_value(&kill).unwrap_or(json!({})),
 		false,
-	);
-	let presidio = form.presidio.trim().to_string();
-	if !presidio.is_empty()
-		&& let Err(msg) = validate_http_url(&presidio)
+	)
+	.is_err()
 	{
 		return (
-			StatusCode::BAD_REQUEST,
-			format!("Presidio analyser URL is invalid: {msg}"),
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save kill switch settings.",
 		)
 			.into_response();
 	}
@@ -2409,23 +2426,31 @@ async fn settings_post(
 		"sovereignMode": form.sovereign == "true",
 		"telemetryEnabled": form.telemetry == "true",
 		"presidioAnalyzerUrl": presidio,
-		"capturePayloads": false,
+		"capturePayloads": current.capture_payloads,
 		"retentionDays": form.retention,
 		"requireApproval": current.require_approval,
 		"approvedProtected": current.approved_protected
 	});
-	let _ = save_revision(
+	if save_revision(
 		&state,
 		"settings",
 		"global",
-		&session.email,
+		actor,
 		body,
 		current.require_approval,
-	);
+	)
+	.is_err()
+	{
+		return (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save policy settings.",
+		)
+			.into_response();
+	}
 	let _ = record_audit(
 		&state,
 		"policy",
-		&session.email,
+		actor,
 		"",
 		"",
 		"",
@@ -2552,6 +2577,13 @@ async fn import_docs(
 	let Some(items) = body.get("documents").and_then(|value| value.as_array()) else {
 		return (StatusCode::BAD_REQUEST, "expected documents").into_response();
 	};
+	if items.len() > 500 {
+		return (
+			StatusCode::BAD_REQUEST,
+			"Import at most 500 documents per request.",
+		)
+			.into_response();
+	}
 	if items.iter().any(|item| {
 		!matches!(
 			item.get("kind").and_then(Value::as_str),
@@ -2611,6 +2643,40 @@ async fn import_docs(
 			&& serde_json::from_value::<ArgumentRule>(document.body.clone()).is_err()
 		{
 			return (StatusCode::BAD_REQUEST, "Invalid argument rule.").into_response();
+		} else if document.kind == "policy" {
+			let Some(cel) = document.body.get("cel").and_then(Value::as_str) else {
+				return (
+					StatusCode::BAD_REQUEST,
+					"Policy documents must include a CEL string.",
+				)
+					.into_response();
+			};
+			let tested =
+				magpie::policy::test_expression(cel, &json!({"mcp": {"tool": {"name": "example_search"}}}));
+			if !tested.compiled {
+				return (
+					StatusCode::BAD_REQUEST,
+					"Policy document CEL expression did not compile.",
+				)
+					.into_response();
+			}
+		} else if document.kind == "provider"
+			&& (!document
+				.body
+				.get("name")
+				.and_then(Value::as_str)
+				.is_some_and(|name| !name.trim().is_empty())
+				|| !document
+					.body
+					.get("region")
+					.and_then(Value::as_str)
+					.is_some_and(|region| !region.trim().is_empty()))
+		{
+			return (
+				StatusCode::BAD_REQUEST,
+				"Provider documents must include non-empty name and region fields.",
+			)
+				.into_response();
 		}
 		documents.push(document);
 	}
@@ -3288,6 +3354,7 @@ struct Settings {
 	sovereign_mode: bool,
 	telemetry_enabled: bool,
 	presidio_analyzer_url: String,
+	capture_payloads: bool,
 	retention_days: u32,
 	approved_protected: Vec<String>,
 	require_approval: bool,
@@ -3326,6 +3393,10 @@ fn load_settings(state: &AppState) -> Settings {
 			.and_then(|value| value.as_str())
 			.unwrap_or("")
 			.to_string(),
+		capture_payloads: body
+			.get("capturePayloads")
+			.and_then(|value| value.as_bool())
+			.unwrap_or(false),
 		retention_days: body
 			.get("retentionDays")
 			.and_then(|value| value.as_u64())
@@ -3561,6 +3632,14 @@ fn record_approval_audit(
 		}),
 	);
 	state.inner.store.lock().expect("db").append_audit(&event)
+}
+
+pub(crate) fn session_actor(session: &SessionRecord) -> &str {
+	if session.email.trim().is_empty() {
+		&session.subject
+	} else {
+		&session.email
+	}
 }
 
 pub(crate) fn validate_http_url(raw: &str) -> Result<reqwest::Url, &'static str> {

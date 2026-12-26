@@ -106,7 +106,7 @@ pub(super) async fn access_page(State(state): State<AppState>, headers: HeaderMa
 	})) {
 		let new = role.id.is_empty();
 		let owner = role.id == "owner";
-		let key = if new { "new" } else { &role.id };
+		let key = ui::esc(if new { "new" } else { &role.id });
 		body.push_str(&format!(r#"<details><summary>{}</summary><form method="post" action="/access/roles">
 <label for="role-id-{key}">Role ID</label><input id="role-id-{key}" name="id" value="{}" required pattern="[a-z0-9-]+" maxlength="64" {}>
 <label for="role-name-{key}">Role name</label><input id="role-name-{key}" name="name" value="{}" required maxlength="100" {}>
@@ -144,7 +144,7 @@ pub(super) async fn access_page(State(state): State<AppState>, headers: HeaderMa
 		enforcement: Default::default(),
 	})) {
 		let new = group.id.is_empty();
-		let key = if new { "new" } else { &group.id };
+		let key = ui::esc(if new { "new" } else { &group.id });
 		body.push_str(&format!(r#"<details><summary>{}</summary><form method="post" action="/access/groups">
 <label for="group-id-{key}">Group ID</label><input id="group-id-{key}" name="id" value="{}" required pattern="[a-z0-9-]+" maxlength="64" {}>
 <label for="group-name-{key}">Group name</label><input id="group-name-{key}" name="name" value="{}" required maxlength="100">
@@ -273,11 +273,21 @@ fn save(
 		if !access.allows(session, Permission::ManageAccess) {
 			return Err(magpie::Error::Msg("This would remove your own access-management permission. Ask another access administrator to make that change.".into()));
 		}
-		store.set_access_control(&access, &session.email)
+		store.set_access_control(&access, session_actor(session))
 	})();
 	match result {
 		Ok(()) => Redirect::to("/access").into_response(),
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(magpie::Error::Forbidden) => (
+			StatusCode::FORBIDDEN,
+			"Your role cannot manage access controls.",
+		)
+			.into_response(),
+		Err(magpie::Error::Msg(message)) => (StatusCode::BAD_REQUEST, message).into_response(),
+		Err(_) => (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not update access controls.",
+		)
+			.into_response(),
 	}
 }
 
@@ -290,6 +300,10 @@ pub(super) async fn role_post(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
+	let operation = value(&form, "operation");
+	if !matches!(operation, "" | "save" | "delete") {
+		return (StatusCode::BAD_REQUEST, "Choose save or delete.").into_response();
+	}
 	save(&state, &session, |access| {
 		let id = value(&form, "id");
 		if id == "owner" {
@@ -305,7 +319,7 @@ pub(super) async fn role_post(
 			return Err(magpie::Error::Msg("Unknown action.".into()));
 		}
 		access.roles.retain(|role| role.id != id);
-		if value(&form, "operation") != "delete" {
+		if operation != "delete" {
 			access.roles.push(AccessRole {
 				id: id.into(),
 				name: value(&form, "name").into(),
@@ -329,11 +343,15 @@ pub(super) async fn group_post(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
+	let operation = value(&form, "operation");
+	if !matches!(operation, "" | "save" | "delete") {
+		return (StatusCode::BAD_REQUEST, "Choose save or delete.").into_response();
+	}
 	save(&state, &session, |access| {
 		let id = value(&form, "id");
 		let previous = access.groups.iter().find(|group| group.id == id).cloned();
 		access.groups.retain(|group| group.id != id);
-		if value(&form, "operation") != "delete" {
+		if operation != "delete" {
 			let enforcement = match value(&form, "enforcement") {
 				"" => previous
 					.as_ref()
@@ -394,9 +412,26 @@ pub(super) async fn user_post(
 		_ => return StatusCode::BAD_REQUEST.into_response(),
 	};
 	let store = state.inner.store.lock().expect("db");
-	match store.set_user_disabled(subject, disabled, &session.email) {
+	if !store
+		.access_control()
+		.ok()
+		.flatten()
+		.is_some_and(|access| access.allows(&session, Permission::ManageAccess))
+	{
+		return (
+			StatusCode::FORBIDDEN,
+			"Your role cannot manage portal users.",
+		)
+			.into_response();
+	}
+	match store.set_user_disabled(subject, disabled, session_actor(&session)) {
 		Ok(()) => Redirect::to("/access").into_response(),
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(magpie::Error::Msg(message)) => (StatusCode::BAD_REQUEST, message).into_response(),
+		Err(_) => (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not update the user status.",
+		)
+			.into_response(),
 	}
 }
 
@@ -539,6 +574,9 @@ pub(super) async fn group_enforcement_post(
 		let mut access = store
 			.access_control()?
 			.ok_or_else(|| magpie::Error::Msg("Access controls are unavailable.".into()))?;
+		if !access.allows(&session, Permission::ChangeEnforcement) {
+			return Err(magpie::Error::Forbidden);
+		}
 		{
 			let group = access
 				.groups
@@ -550,10 +588,21 @@ pub(super) async fn group_enforcement_post(
 				group.traffic_names = names.clone();
 			}
 		}
-		store.set_access_control(&access, &session.email)
+		access.validate()?;
+		store.set_access_control(&access, session_actor(&session))
 	})();
 	match result {
 		Ok(()) => Redirect::to("/settings").into_response(),
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(magpie::Error::Forbidden) => (
+			StatusCode::FORBIDDEN,
+			"Your role cannot change enforcement mode.",
+		)
+			.into_response(),
+		Err(magpie::Error::Msg(message)) => (StatusCode::BAD_REQUEST, message).into_response(),
+		Err(_) => (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not update group enforcement.",
+		)
+			.into_response(),
 	}
 }

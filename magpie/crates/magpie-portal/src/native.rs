@@ -156,9 +156,29 @@ async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response 
 	response
 }
 
+fn is_safe_proxy_path(path: &str) -> bool {
+	if !path.starts_with('/') || path.contains('\\') || path.contains("//") {
+		return false;
+	}
+	let lower = path.to_ascii_lowercase();
+	if lower.contains("%2e")
+		|| lower.contains("%2f")
+		|| lower.contains("%5c")
+		|| lower.contains("%00")
+	{
+		return false;
+	}
+	!path
+		.split('/')
+		.any(|segment| segment == "." || segment == "..")
+}
+
 /// Exact allowlist, including read-only POST APIs used by logs and CEL.
 fn action(method: &Method, path: &str) -> Option<Permission> {
 	use Permission::*;
+	if !is_safe_proxy_path(path) {
+		return None;
+	}
 	if method == Method::GET
 		&& (path == "/ui"
 			|| path.starts_with("/ui/")
@@ -217,8 +237,10 @@ fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 		if before == after {
 			return;
 		}
-		// Objects can be added/removed as a whole. Walk them too so a new key
-		// cannot bypass a more specific permission by replacing its parent.
+		// Objects can be added/removed as a whole. Walk non-empty key sets so a
+		// new key cannot bypass a more specific permission by replacing its parent;
+		// if an empty object replaces (or is replaced by) a non-object, fall through
+		// so the path itself still requires its edit permission.
 		if before.is_object() || after.is_object() {
 			let keys: std::collections::BTreeSet<_> = before
 				.as_object()
@@ -226,10 +248,12 @@ fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 				.flat_map(|v| v.keys())
 				.chain(after.as_object().into_iter().flat_map(|v| v.keys()))
 				.collect();
-			for key in keys {
-				walk(&before[key], &after[key], &format!("{path}/{key}"), out);
+			if !keys.is_empty() {
+				for key in keys {
+					walk(&before[key], &after[key], &format!("{path}/{key}"), out);
+				}
+				return;
 			}
-			return;
 		}
 		let permission = if path.starts_with("/llm/policies/apiKey") {
 			EditGatewayKeys
@@ -239,7 +263,7 @@ fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 			EditGatewayProviders
 		} else if path.starts_with("/llm/policies") {
 			EditGatewayPolicies
-		} else if path.starts_with("/mcp/") {
+		} else if path == "/mcp" || path.starts_with("/mcp/") {
 			EditGatewayMcp
 		} else if ["/binds", "/gateways", "/routes", "/tcpRoutes", "/policies"]
 			.iter()
@@ -403,7 +427,20 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 					.into_response();
 			}
 		}
-		for p in changed_actions(&before, &after) {
+		let changes = changed_actions(&before, &after);
+		if changes.is_empty() {
+			let can_edit = magpie::rbac::ACTIONS.iter().any(|(p, name, _)| {
+				name.starts_with("editGateway") && access::allows(&state, &session, *p)
+			});
+			if !can_edit {
+				return (
+					StatusCode::FORBIDDEN,
+					"Your role cannot modify gateway configuration.",
+				)
+					.into_response();
+			}
+		}
+		for p in changes {
 			if !access::allows(&state, &session, p) {
 				return (
 					StatusCode::FORBIDDEN,
@@ -413,15 +450,14 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			}
 		}
 	}
-	let upstream = match state
+	let mut upstream_req = state
 		.inner
 		.gateway_client
-		.request(method.clone(), format!("{base}{uri}"))
-		.header(header::CONTENT_TYPE, "application/json")
-		.body(body)
-		.send()
-		.await
-	{
+		.request(method.clone(), format!("{base}{uri}"));
+	if method != Method::GET {
+		upstream_req = upstream_req.header(header::CONTENT_TYPE, "application/json");
+	}
+	let upstream = match upstream_req.body(body).send().await {
 		Ok(r) => r,
 		Err(_) => {
 			return (
@@ -588,6 +624,48 @@ mod tests {
 		assert_eq!(
 			action(&Method::POST, "/api/logs/tail"),
 			Some(Permission::ReadGatewayLogs)
+		);
+		for traversal in [
+			"/api/config/resources/llm.model/../llm.apiKey/prod",
+			"/api/config/resources/llm.model/%2e%2e/llm.apiKey/prod",
+			"/api/config/resources/llm.model/%2E%2E/llm.apiKey/prod",
+			"/api/config/resources/llm.model/a%2fb",
+			"/api/config/resources/llm.model/a\\b",
+			"/api/config/resources/llm.model/a%5cb",
+			"/api/config/resources/llm.model/a%00b",
+			"/ui/../debug/pprof",
+			"/ui//debug/pprof",
+			"/api/config/resources/llm.model/./prod",
+		] {
+			assert_eq!(
+				action(&Method::PUT, traversal),
+				None,
+				"must reject PUT {traversal}"
+			);
+			assert_eq!(
+				action(&Method::GET, traversal),
+				None,
+				"must reject GET {traversal}"
+			);
+		}
+	}
+
+	#[test]
+	fn changed_actions_blocks_empty_object_type_swaps_and_exact_mcp_path() {
+		assert_eq!(
+			changed_actions(&json!({"mcp": {}}), &json!({"mcp": null})),
+			vec![Permission::EditGatewayMcp]
+		);
+		assert_eq!(
+			changed_actions(&json!({}), &json!({"mcp": {}})),
+			vec![Permission::EditGatewayMcp]
+		);
+		assert_eq!(
+			changed_actions(
+				&json!({"llm": {"models": []}}),
+				&json!({"llm": {"models": {}}})
+			),
+			vec![Permission::EditGatewayModels]
 		);
 	}
 }

@@ -115,6 +115,7 @@ impl Store {
 		Ok(())
 	}
 	pub fn revoke_account_link(&self, id: &str, actor: &str) -> Result<()> {
+		let tx = self.conn.unchecked_transaction()?;
 		self
 			.conn
 			.execute("DELETE FROM account_links WHERE id=?1", params![id])?;
@@ -128,6 +129,7 @@ impl Store {
 			"Account link revoked.",
 			serde_json::json!({"id":id}),
 		))?;
+		tx.commit()?;
 		Ok(())
 	}
 	pub fn change_local_password(&self, subject: &str, expected: &str, hash: &str) -> Result<()> {
@@ -214,9 +216,13 @@ impl Store {
 				recovery: false,
 			}
 		} else {
-			self
+			let account = self
 				.local_account(&link.subject)?
-				.ok_or(Error::Unauthorised)?
+				.ok_or(Error::Unauthorised)?;
+			if account.recovery {
+				return Err(Error::Forbidden);
+			}
+			account
 		};
 		account.password_hash = password_hash.into();
 		self.conn.execute("INSERT INTO local_accounts (subject,login,body) VALUES (?1,?2,?3) ON CONFLICT(subject) DO UPDATE SET body=excluded.body",params![account.subject,account.login,serde_json::to_string(&account)?])?;

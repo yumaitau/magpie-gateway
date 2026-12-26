@@ -25,6 +25,16 @@ fn signed_in(state: &AppState, headers: &HeaderMap) -> Result<SessionRecord, Res
 		.map(|s| s.0)
 		.map_err(|_| fail(StatusCode::UNAUTHORIZED, "Sign in to continue."))
 }
+fn normalized_origin(raw: &str) -> Option<(String, String, u16)> {
+	let url = reqwest::Url::parse(raw.trim()).ok()?;
+	if !matches!(url.scheme(), "http" | "https") {
+		return None;
+	}
+	let host = url.host_str()?.to_ascii_lowercase();
+	let port = url.port_or_known_default()?;
+	Some((url.scheme().to_ascii_lowercase(), host, port))
+}
+
 pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
 	if headers
 		.get("sec-fetch-site")
@@ -32,18 +42,31 @@ pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
 	{
 		return false;
 	}
-	let Some(origin) = headers.get(header::ORIGIN) else {
-		return true;
-	};
-	let Ok(origin) = origin.to_str() else {
-		return false;
-	};
-	let expected = if state.inner.config.public_url.is_empty() {
+	let expected_raw = if state.inner.config.public_url.is_empty() {
 		public_base(headers)
 	} else {
 		state.inner.config.public_url.clone()
 	};
-	origin.trim_end_matches('/') == expected.trim_end_matches('/')
+	let expected = normalized_origin(&expected_raw);
+	if let Some(origin) = headers.get(header::ORIGIN) {
+		let Ok(origin) = origin.to_str() else {
+			return false;
+		};
+		return match (normalized_origin(origin), expected) {
+			(Some(actual), Some(want)) => actual == want,
+			_ => false,
+		};
+	}
+	if let Some(referer) = headers.get(header::REFERER) {
+		let Ok(referer) = referer.to_str() else {
+			return false;
+		};
+		return match (normalized_origin(referer), expected) {
+			(Some(actual), Some(want)) => actual == want,
+			_ => false,
+		};
+	}
+	true
 }
 #[allow(clippy::result_large_err)]
 fn mutation_access(
@@ -205,16 +228,22 @@ async fn invite(
 	};
 	let email = form.email.trim().to_lowercase();
 	let name = form.name.trim();
+	let mut email_parts = email.split('@');
+	let local = email_parts.next().unwrap_or("");
+	let domain = email_parts.next().unwrap_or("");
+	let extra_at = email_parts.next().is_some();
 	if email.len() > 254
-		|| email.chars().any(char::is_whitespace)
-		|| email.split('@').count() != 2
-		|| !email
-			.split('@')
-			.next_back()
-			.is_some_and(|d| d.contains('.') && !d.starts_with('.'))
-		|| email.starts_with('@')
+		|| email.chars().any(|c| c.is_whitespace() || c.is_control())
+		|| extra_at
+		|| local.is_empty()
+		|| domain.is_empty()
+		|| !domain.contains('.')
+		|| domain.starts_with('.')
+		|| domain.ends_with('.')
+		|| domain.contains("..")
 		|| name.is_empty()
 		|| name.len() > 100
+		|| name.chars().any(char::is_control)
 	{
 		return fail(
 			StatusCode::BAD_REQUEST,
@@ -240,12 +269,19 @@ async fn invite(
 			"Could not load user groups.",
 		);
 	};
-	if form.groups.is_empty()
-		|| form
-			.groups
-			.iter()
-			.any(|id| !access.groups.iter().any(|g| &g.id == id))
-	{
+	let mut groups = Vec::new();
+	for id in form.groups {
+		if !access.groups.iter().any(|g| g.id == id) {
+			return fail(
+				StatusCode::BAD_REQUEST,
+				"Select at least one existing user group.",
+			);
+		}
+		if !groups.contains(&id) {
+			groups.push(id);
+		}
+	}
+	if groups.is_empty() {
 		return fail(
 			StatusCode::BAD_REQUEST,
 			"Select at least one existing user group.",
@@ -261,7 +297,7 @@ async fn invite(
 			subject: format!("local:{}", identity::start_pkce().state),
 			email,
 			name: name.into(),
-			groups: form.groups,
+			groups,
 			expires_at: (Utc::now() + chrono::Duration::hours(24)).to_rfc3339(),
 		},
 	)
@@ -282,6 +318,9 @@ async fn reset(
 	};
 	let store = state.inner.store.lock().expect("db");
 	let Some(account) = store.local_account(&form.subject).ok().flatten() else {
+		if store.portal_user(&form.subject).ok().flatten().is_none() {
+			return fail(StatusCode::NOT_FOUND, "User not found.");
+		}
 		return fail(StatusCode::BAD_REQUEST, "This account uses single sign-on.");
 	};
 	if account.recovery {
@@ -457,7 +496,17 @@ pub(super) async fn local_login(state: AppState, headers: HeaderMap, form: Glass
 	}
 	let dummy = state.inner.login_dummy_hash.clone();
 	let password = form.password;
+	let break_glass_enabled = state.inner.config.break_glass.enabled;
+	let recovery_disabled = account
+		.as_ref()
+		.is_some_and(|a| a.recovery && !break_glass_enabled);
 	let verified = tokio::task::spawn_blocking(move || {
+		// Never oracle a disabled recovery account's password: run dummy bcrypt for
+		// constant-time rejection and do not expose whether the password matched.
+		if recovery_disabled {
+			let _ = magpie::accounts::verify(&password, &dummy);
+			return None;
+		}
 		let hash = account
 			.as_ref()
 			.map(|a| a.password_hash.as_str())
@@ -480,16 +529,17 @@ pub(super) async fn local_login(state: AppState, headers: HeaderMap, form: Glass
 			"",
 			"",
 			"block",
-			"Local sign-in rejected.",
+			if recovery_disabled {
+				"Disabled administrator recovery sign-in rejected."
+			} else {
+				"Local sign-in rejected."
+			},
 		);
 		return login_error(
 			&state,
 			"The email or username and password were not recognised.",
 		);
 	};
-	if account.recovery && !state.inner.config.break_glass.enabled {
-		return login_error(&state, "Administrator recovery login is disabled.");
-	}
 	let claims = IdClaims {
 		sub: account.subject.clone(),
 		email: Some(account.email.clone()),
@@ -549,4 +599,27 @@ async fn login_json(
 
 async fn login_options(State(state): State<AppState>) -> Response {
 	private(json!({"sso":state.inner.config.oidc_enabled()}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn normalized_origin_handles_ports_case_and_rejects_malformed() {
+		assert_eq!(
+			normalized_origin("HTTPS://Magpie.Example.Gov.Au:443/path"),
+			normalized_origin("https://magpie.example.gov.au")
+		);
+		assert_eq!(
+			normalized_origin("http://localhost:80/foo"),
+			normalized_origin("http://localhost")
+		);
+		assert_ne!(
+			normalized_origin("https://magpie.example.gov.au"),
+			normalized_origin("http://magpie.example.gov.au")
+		);
+		assert!(normalized_origin("null").is_none());
+		assert!(normalized_origin("javascript:alert(1)").is_none());
+	}
 }

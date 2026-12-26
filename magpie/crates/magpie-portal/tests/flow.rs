@@ -3593,3 +3593,125 @@ async fn portal_hardening_mcp_headers_url_validation_csv_filters_and_scim_errors
 	assert_eq!(paged["itemsPerPage"], 1);
 	assert_eq!(paged["startIndex"], 2);
 }
+
+#[tokio::test]
+async fn security_hardening_settings_import_alerts_and_referer_csrf() {
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// 1. Cross-origin Referer without Origin header is refused on authenticated POSTs.
+	assert_eq!(
+		sam
+			.post(format!("{base}/alerts"))
+			.header("Referer", "https://evil.example/csrf")
+			.form(&[("action", "delete"), ("id", "")])
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::FORBIDDEN
+	);
+
+	// 2. Alerts delete rejects empty id and unknown actions cleanly.
+	assert_eq!(
+		sam
+			.post(format!("{base}/alerts"))
+			.form(&[("action", "delete"), ("id", "")])
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+	assert_eq!(
+		sam
+			.post(format!("{base}/alerts"))
+			.form(&[("action", "bogus")])
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+
+	// 3. Invalid Presidio URL or retention fails BEFORE mutating the kill switch.
+	let bad_settings = sam
+		.post(format!("{base}/settings"))
+		.form(&[
+			("sovereign", "true"),
+			("telemetry", "false"),
+			("presidio", "ftp://not-http.invalid"),
+			("retention", "365"),
+			("kill_global", "true"),
+			("kill_agent", "agent-x"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_settings.status(), StatusCode::BAD_REQUEST);
+	// Verify kill switch stayed off.
+	let settings_html = sam
+		.get(format!("{base}/settings"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(!settings_html.contains("agent-x"));
+	assert_eq!(
+		sam
+			.post(format!("{base}/settings"))
+			.form(&[
+				("sovereign", "true"),
+				("telemetry", "false"),
+				("presidio", ""),
+				("retention", "0"),
+				("kill_global", "false"),
+				("kill_agent", ""),
+			])
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+
+	// 4. GitOps /api/import rejects broken CEL policies and incomplete providers.
+	let bad_cel = sam
+		.post(format!("{base}/api/import"))
+		.json(&json!({
+			"documents": [{
+				"kind": "policy",
+				"id": "broken-cel",
+				"body": {"cel": "mcp.tool.name =="},
+				"revision": 1,
+				"updatedAt": "2026-01-01T00:00:00Z",
+				"updatedBy": "ops@example.gov.au",
+				"active": true
+			}]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_cel.status(), StatusCode::BAD_REQUEST);
+
+	let bad_provider = sam
+		.post(format!("{base}/api/import"))
+		.json(&json!({
+			"documents": [{
+				"kind": "provider",
+				"id": "missing-region",
+				"body": {"name": "model-a"},
+				"revision": 1,
+				"updatedAt": "2026-01-01T00:00:00Z",
+				"updatedBy": "ops@example.gov.au",
+				"active": true
+			}]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
+}
