@@ -536,6 +536,9 @@ pub fn admin_password_problem(password: &str) -> Option<&'static str> {
 	if WEAK_ADMIN_PASSWORDS.contains(&password) {
 		return Some("The admin password is a published default.");
 	}
+	if password.len() > 72 {
+		return Some("The admin password must be at most 72 UTF-8 bytes.");
+	}
 	if password.chars().count() < 16 {
 		return Some("The admin password must be at least 16 characters.");
 	}
@@ -543,6 +546,11 @@ pub fn admin_password_problem(password: &str) -> Option<&'static str> {
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
+	if password.len() > 72 {
+		return Err(Error::Msg(
+			"Passwords must be at most 72 UTF-8 bytes.".into(),
+		));
+	}
 	bcrypt::hash(password, bcrypt::DEFAULT_COST).map_err(|error| Error::Msg(error.to_string()))
 }
 
@@ -550,7 +558,7 @@ pub fn verify_break_glass(config: &BreakGlassConfig, username: &str, password: &
 	if !config.enabled {
 		return Err(Error::Msg("Break-glass login is disabled.".into()));
 	}
-	if username != config.username || config.password_hash.is_empty() {
+	if username != config.username || config.password_hash.is_empty() || password.len() > 72 {
 		return Err(Error::Unauthorised);
 	}
 	let ok = bcrypt::verify(password, &config.password_hash)
@@ -804,5 +812,14 @@ mod tests {
 			issuer_for(OidcProviderKind::Google, ""),
 			"https://accounts.google.com"
 		);
+	}
+
+	#[test]
+	fn admin_password_enforces_72_byte_bcrypt_limit() {
+		assert!(admin_password_problem("short").is_some());
+		assert!(admin_password_problem("change-me").is_some());
+		assert!(admin_password_problem(&"a".repeat(72)).is_none());
+		assert!(admin_password_problem(&"a".repeat(73)).is_some());
+		assert!(hash_password(&"a".repeat(73)).is_err());
 	}
 }

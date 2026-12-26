@@ -75,9 +75,41 @@ async fn main() {
 		"Magpie initial guardrail mode (used only when unset): {}",
 		guardrail_mode.as_str()
 	);
+	let gateway_admin_url = env("MAGPIE_GATEWAY_ADMIN_URL").unwrap_or_default();
+	if !gateway_admin_url.is_empty()
+		&& let Err(msg) = magpie_portal::validate_http_url(&gateway_admin_url)
+	{
+		fail(&format!("MAGPIE_GATEWAY_ADMIN_URL is invalid: {msg}"));
+	}
+	let public_url = env("MAGPIE_PUBLIC_URL").unwrap_or_default();
+	if !public_url.is_empty()
+		&& let Err(msg) = magpie_portal::validate_http_url(&public_url)
+	{
+		fail(&format!("MAGPIE_PUBLIC_URL is invalid: {msg}"));
+	}
+	let mut bootstrap_models = Vec::new();
+	for item in env("MAGPIE_BOOTSTRAP_MODELS")
+		.unwrap_or_default()
+		.split(',')
+	{
+		let trimmed = item.trim();
+		if trimmed.is_empty() {
+			continue;
+		}
+		match trimmed.split_once('=') {
+			Some((name, region)) if !name.trim().is_empty() && !region.trim().is_empty() => {
+				bootstrap_models.push((name.trim().to_string(), region.trim().to_string()));
+			},
+			_ => {
+				eprintln!(
+					"warning: ignoring malformed MAGPIE_BOOTSTRAP_MODELS entry (expected name=region): {trimmed}"
+				);
+			},
+		}
+	}
 	let config = magpie_portal::Config {
 		gateway_ui_dir: env("MAGPIE_GATEWAY_UI_DIR").unwrap_or_default(),
-		gateway_admin_url: env("MAGPIE_GATEWAY_ADMIN_URL").unwrap_or_default(),
+		gateway_admin_url,
 		guardrail_mode,
 		database_path: database,
 		cookie_secure: env("MAGPIE_COOKIE_SECURE").as_deref() != Some("0"),
@@ -89,19 +121,11 @@ async fn main() {
 		audience: env("MAGPIE_OIDC_AUDIENCE").unwrap_or_else(|| client_id.clone()),
 		client_id,
 		client_secret: env("MAGPIE_OIDC_CLIENT_SECRET").unwrap_or_default(),
-		public_url: env("MAGPIE_PUBLIC_URL").unwrap_or_default(),
+		public_url,
 		role_map,
 		webhook_token: env("MAGPIE_WEBHOOK_TOKEN").unwrap_or_default(),
 		otlp_token: env("MAGPIE_OTLP_TOKEN").unwrap_or_default(),
-		bootstrap_models: env("MAGPIE_BOOTSTRAP_MODELS")
-			.unwrap_or_default()
-			.split(',')
-			.filter_map(|item| {
-				let (name, region) = item.trim().split_once('=')?;
-				Some((name.trim().to_string(), region.trim().to_string()))
-			})
-			.filter(|(name, _)| !name.is_empty())
-			.collect(),
+		bootstrap_models,
 		bootstrap_protected: env("MAGPIE_APPROVED_PROTECTED")
 			.unwrap_or_default()
 			.split(',')
@@ -134,5 +158,31 @@ async fn main() {
 		"Magpie Gateway portal listening on {}",
 		listener.local_addr().expect("addr")
 	);
-	axum::serve(listener, app).await.expect("serve");
+	axum::serve(listener, app)
+		.with_graceful_shutdown(shutdown_signal())
+		.await
+		.expect("serve");
+}
+
+async fn shutdown_signal() {
+	let ctrl_c = async {
+		let _ = tokio::signal::ctrl_c().await;
+	};
+	#[cfg(unix)]
+	let terminate = async {
+		if let Ok(mut sigterm) =
+			tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+		{
+			sigterm.recv().await;
+		} else {
+			std::future::pending::<()>().await;
+		}
+	};
+	#[cfg(not(unix))]
+	let terminate = std::future::pending::<()>();
+	tokio::select! {
+		() = ctrl_c => {},
+		() = terminate => {},
+	}
+	println!("Magpie Gateway portal shutting down cleanly.");
 }

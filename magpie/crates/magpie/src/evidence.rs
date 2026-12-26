@@ -150,7 +150,8 @@ pub fn to_csv(rows: &[EvidenceRow]) -> String {
 pub fn to_pdf(title: &str, rows: &[EvidenceRow]) -> Vec<u8> {
 	let mut lines = vec![
 		title.to_string(),
-		"Example operational report. Mappings are labelled.".to_string(),
+		"Operational evidence report. Framework mappings are labelled direct or interpretive."
+			.to_string(),
 		String::new(),
 	];
 	for row in rows {
@@ -183,8 +184,8 @@ fn simple_pdf(lines: &[String]) -> Vec<u8> {
 }
 
 fn wrap(line: &str, width: usize) -> Vec<String> {
-	if line.is_empty() {
-		return vec![String::new()];
+	if line.is_empty() || width == 0 {
+		return vec![line.to_string()];
 	}
 	let mut out = Vec::new();
 	let mut rest = line;
@@ -193,10 +194,19 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
 		while cut > 0 && !rest.is_char_boundary(cut) {
 			cut -= 1;
 		}
-		out.push(rest[..cut].to_string());
-		rest = &rest[cut..];
+		if cut == 0 {
+			cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+		} else if let Some(space) = rest[..cut].rfind(' ')
+			&& space > 0
+		{
+			cut = space;
+		}
+		out.push(rest[..cut].trim_end().to_string());
+		rest = rest[cut..].trim_start();
 	}
-	out.push(rest.to_string());
+	if !rest.is_empty() || out.is_empty() {
+		out.push(rest.to_string());
+	}
 	out
 }
 
@@ -210,10 +220,22 @@ fn render_page(lines: &[String]) -> String {
 }
 
 fn pdf_escape(text: &str) -> String {
-	text
-		.replace('\\', "\\\\")
-		.replace('(', "\\(")
-		.replace(')', "\\)")
+	let mut out = String::with_capacity(text.len());
+	for ch in text.chars() {
+		match ch {
+			'\\' => out.push_str("\\\\"),
+			'(' => out.push_str("\\("),
+			')' => out.push_str("\\)"),
+			'\r' | '\n' | '\t' => out.push(' '),
+			'\u{2013}' | '\u{2014}' => out.push('-'),
+			'\u{2018}' | '\u{2019}' => out.push('\''),
+			'\u{201C}' | '\u{201D}' => out.push('"'),
+			'\u{00B7}' => out.push_str(" - "),
+			' '..='~' => out.push(ch),
+			_ => out.push('?'),
+		}
+	}
+	out
 }
 
 fn assemble(pages: &[String]) -> Vec<u8> {
@@ -302,5 +324,24 @@ mod tests {
 		let text = String::from_utf8_lossy(&pdf);
 		assert!(text.contains("%%EOF"));
 		assert!(text.contains("ISM-2159") || text.contains("ISM"));
+	}
+
+	#[test]
+	fn pdf_sanitises_non_ascii_control_chars_and_wraps_words() {
+		let escaped = pdf_escape("Line 1\n(parens) \\ slash \u{2014} \u{2018}quote\u{2019} \u{1F985}");
+		assert!(!escaped.contains('\n'));
+		assert!(escaped.contains("\\(parens\\)"));
+		assert!(escaped.contains("\\\\"));
+		assert!(escaped.contains("- 'quote' ?"));
+		assert!(escaped.is_ascii());
+
+		let wrapped = wrap("Australian Government evidence report line", 20);
+		assert_eq!(wrapped[0], "Australian");
+		assert_eq!(wrapped[1], "Government evidence");
+		assert_eq!(wrapped[2], "report line");
+
+		// Never loops even when a multi-byte character exceeds width.
+		let narrow = wrap("\u{1F985}ok", 2);
+		assert_eq!(narrow, vec!["\u{1F985}", "ok"]);
 	}
 }

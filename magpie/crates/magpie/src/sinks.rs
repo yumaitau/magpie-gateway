@@ -97,6 +97,15 @@ impl Store {
 			 VALUES (?1, ?2, '', '', 0)",
 			params![saved.id, start_pos],
 		)?;
+		if existing
+			.as_ref()
+			.is_some_and(|prev| !prev.enabled && saved.enabled)
+		{
+			self.conn.execute(
+				"UPDATE audit_sink_cursors SET position = ?2, last_error = '' WHERE sink_id = ?1",
+				params![saved.id, start_pos],
+			)?;
+		}
 		self.append_audit(&AuditEvent::new(
 			"sinks",
 			actor,
@@ -219,13 +228,62 @@ impl SinkConfig {
 
 fn detail_for(event: &AuditEvent, capture_payloads: bool) -> Value {
 	if capture_payloads {
-		event.detail.clone()
-	} else {
-		json!({
-			"redacted": true,
-			"keys": event.detail.as_object().map(|map| map.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()
-		})
+		return event.detail.clone();
 	}
+	let Some(map) = event.detail.as_object() else {
+		return json!({ "redacted": true, "keys": [] });
+	};
+	let mut out = serde_json::Map::new();
+	out.insert("redacted".into(), json!(true));
+	out.insert(
+		"keys".into(),
+		json!(map.keys().cloned().collect::<Vec<_>>()),
+	);
+	// Preserve non-payload governance metadata so SIEM analytics rules (such as
+	// Sentinel KQL) work with payload capture left off, without ever forwarding
+	// raw prompt text, secret values, previews or arbitrary detail fields.
+	for safe_key in [
+		"phase",
+		"destination",
+		"region",
+		"mode",
+		"organisationMode",
+		"enforcementSource",
+		"wouldAction",
+		"highestMarking",
+	] {
+		if let Some(val) = map.get(safe_key)
+			&& (val.is_string() || val.is_boolean() || val.is_number())
+		{
+			out.insert(safe_key.into(), val.clone());
+		}
+	}
+	if let Some(hits) = map.get("hits").and_then(Value::as_array) {
+		let sanitised: Vec<Value> = hits
+			.iter()
+			.filter_map(|hit| {
+				let obj = hit.as_object()?;
+				let kind = obj.get("kind")?.as_str()?;
+				let mut clean = serde_json::Map::new();
+				clean.insert("kind".into(), json!(kind));
+				if let Some(action) = obj.get("action").and_then(Value::as_str) {
+					clean.insert("action".into(), json!(action));
+				}
+				if let Some(note) = obj.get("note").and_then(Value::as_str) {
+					clean.insert("note".into(), json!(note));
+				}
+				if let Some(start) = obj.get("start").and_then(Value::as_u64) {
+					clean.insert("start".into(), json!(start));
+				}
+				if let Some(end) = obj.get("end").and_then(Value::as_u64) {
+					clean.insert("end".into(), json!(end));
+				}
+				Some(Value::Object(clean))
+			})
+			.collect();
+		out.insert("hits".into(), Value::Array(sanitised));
+	}
+	Value::Object(out)
 }
 
 /// One OTLP/JSON logs request. Attribute names follow the OpenTelemetry GenAI
@@ -511,5 +569,71 @@ mod tests {
 		assert!(line.contains("actor=\"alex\\\"\\] [forged@0 x=\\\"1\""));
 		assert!(line.contains("tool=\"tool\\\\name next\""));
 		assert!(line.ends_with("line one  <134>1 forged linetail"));
+	}
+
+	#[test]
+	fn redacted_detail_keeps_sanitised_hits_for_sentinel_kql_without_leaking_payloads() {
+		let mut ev = event();
+		ev.detail = json!({
+			"phase": "Request",
+			"destination": "bedrock",
+			"region": "ap-southeast-2",
+			"mode": "enforce",
+			"wouldAction": "block",
+			"highestMarking": "PROTECTED",
+			"payload": "super-secret-prompt-text",
+			"hits": [{
+				"kind": "secret",
+				"action": "block",
+				"start": 0,
+				"end": 20,
+				"preview": "should-never-appear-when-redacted",
+				"note": "AWS access key",
+				"raw": "AKIAIOSFODNN7EXAMPLE"
+			}]
+		});
+		let record = sentinel_record(&ev, false);
+		let raw = record.to_string();
+		assert!(!raw.contains("super-secret-prompt-text"));
+		assert!(!raw.contains("should-never-appear-when-redacted"));
+		assert!(!raw.contains("AKIAIOSFODNN7EXAMPLE"));
+		assert_eq!(record["Detail"]["redacted"], true);
+		assert_eq!(record["Detail"]["highestMarking"], "PROTECTED");
+		assert_eq!(record["Detail"]["hits"][0]["kind"], "secret");
+		assert_eq!(record["Detail"]["hits"][0]["action"], "block");
+		assert_eq!(record["Detail"]["hits"][0]["note"], "AWS access key");
+		assert!(record["Detail"]["hits"][0].get("preview").is_none());
+	}
+
+	#[test]
+	fn reenabling_audit_sink_advances_cursor_past_paused_backlog() {
+		let store = Store::open_memory().unwrap();
+		let mut sink = AuditSink {
+			id: "sink-1".into(),
+			name: "Sentinel".into(),
+			kind: "otlp".into(),
+			enabled: true,
+			endpoint: "https://collector.example.internal/v1/logs".into(),
+			..Default::default()
+		};
+		store.save_audit_sink(&sink, "admin").unwrap();
+		// Disable the sink, then append events while paused.
+		sink.enabled = false;
+		store.save_audit_sink(&sink, "admin").unwrap();
+		for i in 0..3 {
+			let mut ev = event();
+			ev.id = format!("evt-paused-{i}");
+			store.append_audit(&ev).unwrap();
+		}
+		// Re-enable the sink: backlog created while disabled must be skipped.
+		sink.enabled = true;
+		store.save_audit_sink(&sink, "admin").unwrap();
+		let batch = store.audit_sink_batch(&sink.id, 100).unwrap();
+		// Only the audit event from saving the re-enabled sink itself (if after cursor)
+		// or zero historical dlp events should be queued.
+		assert!(
+			batch.iter().all(|(_, ev)| ev.kind != "dlp"),
+			"re-enabled sink replayed paused backlog: {batch:?}"
+		);
 	}
 }

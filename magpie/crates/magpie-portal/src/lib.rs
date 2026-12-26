@@ -3642,7 +3642,7 @@ pub(crate) fn session_actor(session: &SessionRecord) -> &str {
 	}
 }
 
-pub(crate) fn validate_http_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+pub fn validate_http_url(raw: &str) -> Result<reqwest::Url, &'static str> {
 	let trimmed = raw.trim();
 	let url = reqwest::Url::parse(trimmed).map_err(|_| "Enter a valid http:// or https:// URL.")?;
 	if !matches!(url.scheme(), "http" | "https") {

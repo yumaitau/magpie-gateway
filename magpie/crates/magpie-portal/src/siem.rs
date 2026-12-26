@@ -420,20 +420,47 @@ async fn save_sink(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
-	if sink.id.trim().is_empty() {
+	let is_new = sink.id.trim().is_empty();
+	if is_new {
 		sink.id = magpie::new_id();
 	}
-	if sink.kind == "sentinel" && sink.stream_name.trim().is_empty() {
-		sink.stream_name = "Custom-MagpieAudit_CL".into();
-	}
-	if sink.kind == "sentinel" && sink.auth_mode.trim().is_empty() {
-		sink.auth_mode = "managed-identity".into();
+	if sink.kind == "sentinel" {
+		if sink.stream_name.trim().is_empty() {
+			sink.stream_name = "Custom-MagpieAudit_CL".into();
+		}
+		if sink.auth_mode.trim().is_empty() {
+			sink.auth_mode = "managed-identity".into();
+		}
+	} else {
+		sink.dcr_immutable_id.clear();
+		sink.stream_name.clear();
+		sink.auth_mode.clear();
+		sink.tenant_id.clear();
+		sink.client_id.clear();
 	}
 	if let Err(msg) = validate_sink(&sink) {
 		return json_error(StatusCode::BAD_REQUEST, msg);
 	}
 	let store = state.inner.store.lock().expect("db");
-	if store.save_audit_sink(&sink, &session.email).is_err() {
+	let existing = store.audit_sinks().unwrap_or_default();
+	let prior = existing.iter().find(|item| item.id == sink.id);
+	if prior.is_none() && existing.len() >= 20 {
+		return json_error(StatusCode::BAD_REQUEST, "Limit of 20 SIEM sinks reached.");
+	}
+	if sink.kind == "sentinel"
+		&& sink.auth_mode == "client-credentials"
+		&& sink.secret.trim().is_empty()
+		&& prior.is_none_or(|prev| prev.secret.trim().is_empty())
+	{
+		return json_error(
+			StatusCode::BAD_REQUEST,
+			"Client credentials authentication requires a client secret.",
+		);
+	}
+	if store
+		.save_audit_sink(&sink, session_actor(&session))
+		.is_err()
+	{
 		return json_error(
 			StatusCode::INTERNAL_SERVER_ERROR,
 			"Could not save SIEM audit sink.",
@@ -459,12 +486,17 @@ async fn delete_sink(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
-	if state
-		.inner
-		.store
-		.lock()
-		.expect("db")
-		.delete_audit_sink(&id, &session.email)
+	let store = state.inner.store.lock().expect("db");
+	let exists = store
+		.audit_sinks()
+		.unwrap_or_default()
+		.iter()
+		.any(|item| item.id == id);
+	if !exists {
+		return json_error(StatusCode::NOT_FOUND, "Sink not found.");
+	}
+	if store
+		.delete_audit_sink(&id, session_actor(&session))
 		.is_err()
 	{
 		return json_error(
@@ -497,7 +529,7 @@ async fn test_sink(
 	};
 	let sample = AuditEvent::new(
 		"sinks",
-		&session.email,
+		session_actor(&session),
 		"magpie-test",
 		"synthetic_test",
 		"none",
