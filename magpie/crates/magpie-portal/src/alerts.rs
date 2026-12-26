@@ -155,8 +155,8 @@ async fn send(client: &reqwest::Client, d: &Destination, job: &Delivery) -> Resu
 	Ok(())
 }
 fn validate(d: &Destination) -> Result<(), &'static str> {
-	if d.name.trim().is_empty() || d.name.len() > 100 {
-		return Err("Enter a destination name (up to 100 characters).");
+	if d.name.trim().is_empty() || d.name.len() > 100 || d.name.chars().any(char::is_control) {
+		return Err("Enter a destination name (up to 100 characters, no control characters).");
 	}
 	if !matches!(d.trigger.as_str(), "security" | "blocked" | "changes") {
 		return Err("Choose an alert trigger.");
@@ -183,8 +183,10 @@ fn validate(d: &Destination) -> Result<(), &'static str> {
 		{
 			return Err("Enter an SMTP hostname and port. TLS is required.");
 		}
-		if d.smtp_username.contains(['\r', '\n']) || d.smtp_password.contains(['\r', '\n']) {
-			return Err("SMTP credentials cannot contain line breaks.");
+		if d.smtp_username.chars().any(char::is_control)
+			|| d.smtp_password.chars().any(char::is_control)
+		{
+			return Err("SMTP credentials cannot contain control characters.");
 		}
 	} else {
 		let url = reqwest::Url::parse(&d.url).map_err(|_| "Enter a valid HTTPS webhook URL.")?;
@@ -197,8 +199,8 @@ fn validate(d: &Destination) -> Result<(), &'static str> {
 			return Err("Webhook URLs must use HTTPS, with no embedded login or fragment.");
 		}
 	}
-	if d.bearer.contains(['\r', '\n']) {
-		return Err("Bearer tokens cannot contain line breaks.");
+	if d.bearer.chars().any(char::is_control) {
+		return Err("Bearer tokens cannot contain control characters.");
 	}
 	Ok(())
 }
@@ -671,6 +673,11 @@ mod tests {
 		}
 		mail.smtp_host = "smtp.example.gov.au".into();
 		mail.smtp_username = "user\r\nRCPT TO:evil".into();
+		assert!(validate(&mail).is_err());
+		mail.smtp_username = "user\x00null".into();
+		assert!(validate(&mail).is_err());
+		mail.smtp_username = "user".into();
+		mail.name = "Bad\x07Name".into();
 		assert!(validate(&mail).is_err());
 	}
 	#[tokio::test]

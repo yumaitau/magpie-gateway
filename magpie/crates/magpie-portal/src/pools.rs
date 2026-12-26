@@ -564,7 +564,7 @@ fn parse_credential(provider: &str, raw: &str) -> Result<Credentials, &'static s
 					.all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 		})
 		.ok_or("Codex login has no ChatGPT account ID.")?;
-	if access.contains(['\r', '\n']) || refresh.contains(['\r', '\n']) {
+	if !access.bytes().all(|b| b.is_ascii_graphic()) || refresh.chars().any(char::is_control) {
 		return Err("Invalid login tokens.");
 	}
 	Ok(Credentials {
@@ -851,18 +851,30 @@ async fn refresh_at(
 	if !response.status().is_success() {
 		return Err(RefreshError::Temporary);
 	}
-	let body: Value = response.json().await.map_err(|_| RefreshError::Temporary)?;
+	let bytes = crate::read_body_limited(response, 256 * 1024)
+		.await
+		.map_err(|_| RefreshError::Temporary)?;
+	let body: Value = serde_json::from_slice(&bytes).map_err(|_| RefreshError::Temporary)?;
 	credentials.access = body["access_token"]
 		.as_str()
-		.filter(|s| !s.is_empty())
+		.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
 		.ok_or(RefreshError::Temporary)?
 		.into();
-	if let Some(token) = body["refresh_token"].as_str().filter(|s| !s.is_empty()) {
+	if let Some(token) = body["refresh_token"]
+		.as_str()
+		.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+	{
 		credentials.refresh = token.into()
 	}
 	credentials.expires = jwt_payload(&credentials.access)
 		.and_then(|v| v["exp"].as_i64())
-		.unwrap_or(Utc::now().timestamp() + body["expires_in"].as_i64().unwrap_or(3600));
+		.unwrap_or_else(|| {
+			let ttl = body["expires_in"]
+				.as_i64()
+				.unwrap_or(3600)
+				.clamp(60, 86_400 * 30);
+			Utc::now().timestamp().saturating_add(ttl)
+		});
 	let old = subscription.credential.clone();
 	subscription.credential =
 		encrypt(state, &subscription.id, credentials).map_err(|_| RefreshError::Temporary)?;
@@ -1168,8 +1180,11 @@ async fn forward(
 				.headers()
 				.get(header::CONTENT_TYPE)
 				.and_then(|h| h.to_str().ok())
-				.is_some_and(|h| h.starts_with("text/event-stream"))
-		{
+				.is_some_and(|h| {
+					h.split(';')
+						.next()
+						.is_some_and(|mt| mt.trim().eq_ignore_ascii_case("text/event-stream"))
+				}) {
 			return api_error(
 				StatusCode::BAD_GATEWAY,
 				"api_error",
@@ -1300,8 +1315,8 @@ fn add_usage(telemetry: &mut magpie::audit::Telemetry, value: &Value) {
 		// Anthropic reports cache reads and writes apart from input; the convention counts them as input.
 		telemetry.input_tokens = Some(
 			input
-				+ count("cache_creation_input_tokens").unwrap_or(0)
-				+ count("cache_read_input_tokens").unwrap_or(0),
+				.saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
+				.saturating_add(count("cache_read_input_tokens").unwrap_or(0)),
 		);
 	}
 	if let Some(output) = count("output_tokens") {
@@ -1457,7 +1472,7 @@ fn guarded_stream(
 							.await;
 					// Record a repeated streaming decision once, instead of per token.
 					let signature = format!("{}:{}", outcome.audit.detail["wouldAction"], outcome.reason);
-					if p.audited.insert(signature) {
+					if p.audited.len() < 128 && p.audited.insert(signature) {
 						let _ = p
 							.state
 							.inner
@@ -1533,15 +1548,17 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 			.and_then(|s| s.parse::<f64>().ok())
 			.filter(|n| n.is_finite())
 	};
-	let clamp_epoch = |epoch: i64| epoch.clamp(now + 1, now + MAX_COOLDOWN_SECS);
+	let clamp_epoch =
+		|epoch: i64| epoch.clamp(now.saturating_add(1), now.saturating_add(MAX_COOLDOWN_SECS));
 	let mut reset = 0;
 	for window in ["primary", "secondary"] {
 		if number(&format!("x-codex-{window}-used-percent")).is_some_and(|n| n >= 100.) {
 			reset = reset.max(
-				now
-					+ number(&format!("x-codex-{window}-reset-after-seconds"))
+				now.saturating_add(
+					number(&format!("x-codex-{window}-reset-after-seconds"))
 						.unwrap_or(60.)
 						.clamp(1., MAX_COOLDOWN_SECS as f64) as i64,
+				),
 			);
 		}
 	}
@@ -1551,7 +1568,7 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 			reset = reset.max(
 				number(&format!("anthropic-ratelimit-unified-{window}-reset"))
 					.map(|n| clamp_epoch(n as i64))
-					.unwrap_or(now + 60),
+					.unwrap_or_else(|| now.saturating_add(60)),
 			);
 		}
 	}
@@ -1562,7 +1579,7 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 		reset = reset.max(
 			number("anthropic-ratelimit-unified-reset")
 				.map(|n| clamp_epoch(n as i64))
-				.unwrap_or(now + 60),
+				.unwrap_or_else(|| now.saturating_add(60)),
 		);
 	}
 	if limited {
@@ -1572,15 +1589,15 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 			.and_then(|s| {
 				s.parse::<i64>()
 					.ok()
-					.map(|n| now + n.clamp(1, MAX_COOLDOWN_SECS))
+					.map(|n| now.saturating_add(n.clamp(1, MAX_COOLDOWN_SECS)))
 					.or_else(|| {
 						chrono::DateTime::parse_from_rfc2822(s)
 							.ok()
 							.map(|d| clamp_epoch(d.timestamp()))
 					})
 			})
-			.unwrap_or(now + 60);
-		reset = reset.max(retry).max(now + 1);
+			.unwrap_or_else(|| now.saturating_add(60));
+		reset = reset.max(retry).max(now.saturating_add(1));
 	}
 	reset
 }

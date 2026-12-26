@@ -5,6 +5,10 @@ use magpie::sinks::{AuditSink, SinkStatus};
 
 const BATCH: usize = 512;
 
+fn is_retryable_status(code: u16) -> bool {
+	code == 408 || code == 429 || (500..=599).contains(&code)
+}
+
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 	(status, Json(json!({ "error": message.into() }))).into_response()
 }
@@ -98,9 +102,15 @@ async fn acquire_sentinel_token(
 				),
 			));
 		}
-		let body: Value = resp
-			.json()
+		let bytes = crate::read_body_limited(resp, 256 * 1024)
 			.await
+			.map_err(|_| {
+				(
+					true,
+					"Managed Identity token response unreadable.".to_string(),
+				)
+			})?;
+		let body: Value = serde_json::from_slice(&bytes)
 			.map_err(|_| (true, "Invalid Managed Identity token JSON.".to_string()))?;
 		return body["access_token"]
 			.as_str()
@@ -145,17 +155,16 @@ async fn acquire_sentinel_token(
 			)
 		})?;
 	if !resp.status().is_success() {
+		let code = resp.status().as_u16();
 		return Err((
-			matches!(resp.status().as_u16(), 429 | 502 | 503 | 504),
-			format!(
-				"Entra token endpoint returned HTTP {}",
-				resp.status().as_u16()
-			),
+			is_retryable_status(code),
+			format!("Entra token endpoint returned HTTP {code}"),
 		));
 	}
-	let body: Value = resp
-		.json()
+	let bytes = crate::read_body_limited(resp, 256 * 1024)
 		.await
+		.map_err(|_| (true, "Entra token response unreadable.".to_string()))?;
+	let body: Value = serde_json::from_slice(&bytes)
 		.map_err(|_| (true, "Invalid Entra token response.".to_string()))?;
 	body["access_token"]
 		.as_str()
@@ -209,7 +218,7 @@ async fn send_batch(
 				Ok(())
 			} else {
 				Err((
-					matches!(code, 429 | 502 | 503 | 504),
+					is_retryable_status(code),
 					format!("Sentinel Logs Ingestion API returned HTTP {code}"),
 				))
 			}
@@ -231,7 +240,7 @@ async fn send_batch(
 				Ok(())
 			} else {
 				Err((
-					matches!(code, 429 | 502 | 503 | 504),
+					is_retryable_status(code),
 					format!("OTLP endpoint returned HTTP {code}"),
 				))
 			}
@@ -262,7 +271,7 @@ async fn send_batch(
 				Ok(())
 			} else {
 				Err((
-					matches!(code, 429 | 502 | 503 | 504),
+					is_retryable_status(code),
 					format!("Splunk HEC returned HTTP {code}"),
 				))
 			}
@@ -290,7 +299,7 @@ async fn send_batch(
 				Ok(())
 			} else {
 				Err((
-					matches!(code, 429 | 502 | 503 | 504),
+					is_retryable_status(code),
 					format!("Syslog ingest returned HTTP {code}"),
 				))
 			}
@@ -368,8 +377,9 @@ fn is_safe_url_segment(value: &str) -> bool {
 }
 
 fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
-	if sink.name.trim().is_empty() || sink.name.len() > 100 {
-		return Err("Enter a sink name (up to 100 characters).");
+	if sink.name.trim().is_empty() || sink.name.len() > 100 || sink.name.chars().any(char::is_control)
+	{
+		return Err("Enter a sink name (up to 100 characters, no control characters).");
 	}
 	if !matches!(
 		sink.kind.as_str(),
@@ -378,8 +388,8 @@ fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 		return Err("Choose sentinel, otlp, splunk, or syslog.");
 	}
 	validate_http_url(&sink.endpoint)?;
-	if sink.secret.contains('\r') || sink.secret.contains('\n') {
-		return Err("Sink secret must not contain line breaks.");
+	if sink.secret.chars().any(char::is_control) {
+		return Err("Sink secret must not contain control characters.");
 	}
 	if sink.kind == "sentinel" {
 		if !is_safe_url_segment(&sink.dcr_immutable_id) {
@@ -423,6 +433,13 @@ async fn save_sink(
 	let is_new = sink.id.trim().is_empty();
 	if is_new {
 		sink.id = magpie::new_id();
+	} else if !is_safe_url_segment(&sink.id) {
+		return json_error(
+			StatusCode::BAD_REQUEST,
+			"Sink ID contains invalid characters.",
+		);
+	} else {
+		sink.id = sink.id.trim().to_string();
 	}
 	if sink.kind == "sentinel" {
 		if sink.stream_name.trim().is_empty() {
@@ -619,4 +636,38 @@ async fn sentinel_pack(State(state): State<AppState>, headers: HeaderMap) -> Res
 		serde_json::to_string_pretty(&pack).unwrap_or_default(),
 	)
 		.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn retryable_status_covers_timeout_rate_limit_and_5xx() {
+		for code in [408, 429, 500, 502, 503, 504, 599] {
+			assert!(is_retryable_status(code), "expected {code} to retry");
+		}
+		for code in [200, 400, 401, 403, 404, 422] {
+			assert!(!is_retryable_status(code), "expected {code} not to retry");
+		}
+	}
+
+	#[test]
+	fn validate_sink_rejects_control_characters() {
+		let mut sink = AuditSink {
+			id: "sink-1".into(),
+			name: "SIEM".into(),
+			kind: "otlp".into(),
+			enabled: true,
+			endpoint: "https://collector.example.gov.au/v1/logs".into(),
+			secret: "valid-token".into(),
+			..Default::default()
+		};
+		assert!(validate_sink(&sink).is_ok());
+		sink.name = "Bad\x00Name".into();
+		assert!(validate_sink(&sink).is_err());
+		sink.name = "SIEM".into();
+		sink.secret = "tok\x00en".into();
+		assert!(validate_sink(&sink).is_err());
+	}
 }

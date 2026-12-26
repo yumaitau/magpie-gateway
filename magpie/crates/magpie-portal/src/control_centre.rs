@@ -623,10 +623,14 @@ async fn set_kill_switch(
 		.map(|a| a.trim().to_string())
 		.filter(|a| !a.is_empty())
 		.collect();
-	if agents.len() > 64 || agents.iter().any(|a| a.len() > 128) {
+	if agents.len() > 64
+		|| agents
+			.iter()
+			.any(|a| a.len() > 128 || a.chars().any(char::is_control))
+	{
 		return json_error(
 			StatusCode::BAD_REQUEST,
-			"Provide at most 64 agent IDs, each 128 characters or fewer.",
+			"Provide at most 64 agent IDs, each 128 characters or fewer without control characters.",
 		);
 	}
 	agents.sort();
@@ -1226,6 +1230,12 @@ async fn decide_item_approval(
 				);
 			}
 			if approval.kind == ItemKind::Tool {
+				let tool_rev = store
+					.get_document("tool", &approval.name)
+					.ok()
+					.flatten()
+					.map(|d| d.revision + 1)
+					.unwrap_or(1);
 				let _ = store.put_document(&Document {
 					kind: "tool".into(),
 					id: approval.name.clone(),
@@ -1235,7 +1245,7 @@ async fn decide_item_approval(
 						"status": "approved",
 						"classification": approval.classification
 					}),
-					revision: 1,
+					revision: tool_rev,
 					updated_at: Utc::now().to_rfc3339(),
 					updated_by: actor.to_string(),
 					active: true,

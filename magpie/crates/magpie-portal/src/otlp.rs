@@ -128,7 +128,8 @@ pub async fn export_once(state: &AppState, exporter: &Exporter) -> Result<usize,
 		.await
 		.map_err(|_| "collector unreachable".to_string())?
 		.status();
-	let retry = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+	let code = status.as_u16();
+	let retry = code == 408 || code == 429 || (500..=599).contains(&code);
 	if retry {
 		return Err(format!("collector returned {status}; retrying"));
 	}

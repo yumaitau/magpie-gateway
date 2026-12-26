@@ -309,7 +309,11 @@ impl AccessControl {
 	pub fn validate(&self) -> Result<()> {
 		let fail = |message: &str| Error::Msg(message.into());
 		for (index, role) in self.roles.iter().enumerate() {
-			if !valid_id(&role.id) || role.name.trim().is_empty() || role.name.len() > 100 {
+			if !valid_id(&role.id)
+				|| role.name.trim().is_empty()
+				|| role.name.len() > 100
+				|| role.name.chars().any(char::is_control)
+			{
 				return Err(fail(
 					"Roles need a valid ID and a name of 1–100 characters.",
 				));
@@ -338,6 +342,7 @@ impl AccessControl {
 			if !valid_id(&group.id)
 				|| group.name.trim().is_empty()
 				|| group.name.len() > 100
+				|| group.name.chars().any(char::is_control)
 				|| self.groups[..index].iter().any(|g| g.id == group.id)
 			{
 				return Err(fail(
@@ -404,17 +409,23 @@ pub fn traffic_names_from_lines(text: &str) -> Result<Vec<String>> {
 		if name.is_empty() {
 			continue;
 		}
-		if !valid_traffic_name(name) || names.len() >= 40 {
+		if !valid_traffic_name(name) {
 			return Err(crate::Error::Msg(
 				"Gateway key names use letters, numbers and . _ - @, with at most 40 names of up to 100 characters.".into(),
 			));
 		}
-		if !names
+		if names
 			.iter()
 			.any(|existing: &String| existing.eq_ignore_ascii_case(name))
 		{
-			names.push(name.to_string());
+			continue;
 		}
+		if names.len() >= 40 {
+			return Err(crate::Error::Msg(
+				"Gateway key names use letters, numbers and . _ - @, with at most 40 names of up to 100 characters.".into(),
+			));
+		}
+		names.push(name.to_string());
 	}
 	Ok(names)
 }
@@ -522,5 +533,39 @@ mod tests {
 		.unwrap();
 		assert_eq!(stored.enforcement, GroupEnforcement::Follow);
 		assert!(stored.traffic_names.is_empty());
+	}
+
+	#[test]
+	fn rbac_rejects_control_chars_and_deduplicates_traffic_names_before_cap() {
+		let mut access = AccessControl::defaults(&RoleMap::default());
+		access.roles.push(AccessRole {
+			id: "bad-role".into(),
+			name: "Bad\nRole".into(),
+			permissions: vec![],
+		});
+		assert!(access.validate().is_err());
+
+		let mut access = AccessControl::defaults(&RoleMap::default());
+		access.groups.push(UserGroup {
+			id: "bad-group".into(),
+			name: "Bad\x07Group".into(),
+			roles: vec![],
+			members: vec![],
+			identity_groups: vec![],
+			traffic_names: vec![],
+			enforcement: GroupEnforcement::Follow,
+		});
+		assert!(access.validate().is_err());
+
+		// 40 unique names plus a case-insensitive duplicate on line 41 should succeed.
+		let mut lines = (0..40)
+			.map(|i| format!("key-{i}"))
+			.collect::<Vec<_>>()
+			.join("\n");
+		lines.push_str("\nKEY-0\n");
+		let parsed = traffic_names_from_lines(&lines).unwrap();
+		assert_eq!(parsed.len(), 40);
+		lines.push_str("key-40\n");
+		assert!(traffic_names_from_lines(&lines).is_err());
 	}
 }

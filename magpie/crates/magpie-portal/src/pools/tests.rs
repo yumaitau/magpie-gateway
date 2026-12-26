@@ -905,3 +905,36 @@ fn cooldown_clamps_extreme_upstream_headers_and_sanitises_beta_header() {
 	assert!(buf.len() <= 16 * 1024);
 	assert!(buf.ends_with("\u{1F985}tail"));
 }
+
+#[test]
+fn add_usage_saturates_and_codex_credentials_reject_whitespace_or_control_chars() {
+	let mut telemetry = magpie::audit::Telemetry::default();
+	add_usage(
+		&mut telemetry,
+		&json!({"usage": {"input_tokens": u64::MAX, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 100, "output_tokens": 7}}),
+	);
+	assert_eq!(telemetry.input_tokens, Some(u64::MAX));
+	assert_eq!(telemetry.output_tokens, Some(7));
+
+	let bad_space = json!({
+		"auth_mode": "chatgpt",
+		"tokens": {
+			"access_token": "tok with space",
+			"refresh_token": "ref",
+			"account_id": "acct_1"
+		}
+	})
+	.to_string();
+	assert!(parse_credential("codex", &bad_space).is_err());
+
+	let bad_ctrl = json!({
+		"auth_mode": "chatgpt",
+		"tokens": {
+			"access_token": "valid.jwt.token",
+			"refresh_token": "ref\x00bad",
+			"account_id": "acct_1"
+		}
+	})
+	.to_string();
+	assert!(parse_credential("codex", &bad_ctrl).is_err());
+}

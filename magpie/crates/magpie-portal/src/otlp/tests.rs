@@ -165,12 +165,14 @@ async fn exports_new_events_once_and_retries_unavailable_collectors() {
 		.unwrap();
 	*status.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
 	assert!(export_once(&state, &exporter).await.is_err());
+	*status.lock().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+	assert!(export_once(&state, &exporter).await.is_err());
 	*status.lock().unwrap() = StatusCode::OK;
 	assert_eq!(export_once(&state, &exporter).await.unwrap(), 1);
 	assert_eq!(export_once(&state, &exporter).await.unwrap(), 0);
 	let received = received.lock().unwrap();
-	assert_eq!(received.len(), 2);
-	let (auth, body) = &received[1];
+	assert_eq!(received.len(), 3);
+	let (auth, body) = &received[2];
 	assert_eq!(auth.as_deref(), Some("Bearer collector"));
 	let text = body.to_string();
 	assert!(text.contains("gen_ai.provider.name"));
