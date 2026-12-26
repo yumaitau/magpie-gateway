@@ -53,7 +53,9 @@ impl Marking {
 		match text.trim() {
 			"UNOFFICIAL" => Some(Self::Unofficial),
 			"OFFICIAL" => Some(Self::Official),
-			"OFFICIAL: Sensitive" | "OFFICIAL:Sensitive" => Some(Self::OfficialSensitive),
+			"OFFICIAL: Sensitive" | "OFFICIAL:Sensitive" | "OFFICIAL: SENSITIVE" => {
+				Some(Self::OfficialSensitive)
+			},
 			"PROTECTED" => Some(Self::Protected),
 			"SECRET" => Some(Self::Secret),
 			"TOP SECRET" => Some(Self::TopSecret),
@@ -126,6 +128,7 @@ impl ProtectiveMarking {
 
 const MARKING_PATTERNS: &[(&str, Marking, bool)] = &[
 	("OFFICIAL: Sensitive", Marking::OfficialSensitive, false),
+	("OFFICIAL: SENSITIVE", Marking::OfficialSensitive, false),
 	("OFFICIAL:Sensitive", Marking::OfficialSensitive, true),
 	("TOP SECRET", Marking::TopSecret, false),
 	("PROTECTED", Marking::Protected, false),
@@ -179,6 +182,7 @@ fn boundary_ok(text: &str, start: usize, end: usize) -> bool {
 }
 
 fn scan_caveats(text: &str) -> Vec<Caveat> {
+	static REL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let mut found = Vec::new();
 	for (pattern, caveat) in [
 		("EXCLUSIVE FOR", Caveat::ExclusiveFor),
@@ -186,14 +190,19 @@ fn scan_caveats(text: &str) -> Vec<Caveat> {
 		("AUSTEO", Caveat::Austeo),
 		("AGAO", Caveat::Agao),
 	] {
-		if let Some(start) = text.find(pattern) {
+		let mut from = 0;
+		while let Some(offset) = text[from..].find(pattern) {
+			let start = from + offset;
 			let end = start + pattern.len();
 			if boundary_ok(text, start, end) {
 				found.push(caveat);
+				break;
 			}
+			from = end;
 		}
 	}
-	if regex::Regex::new(r"\bREL\b").expect("rel").is_match(text) {
+	let rel = REL.get_or_init(|| regex::Regex::new(r"\bREL\b").expect("rel"));
+	if rel.is_match(text) {
 		found.push(Caveat::Rel);
 	}
 	found
@@ -225,19 +234,26 @@ pub fn scan_metadata(metadata: &std::collections::BTreeMap<String, String>) -> P
 			|| key_lower.contains("classification")
 			|| key_lower.contains("caveat")
 		{
+			let scanned = scan_text(value);
 			if let Some(marking) = Marking::parse(value) {
 				combined.markings.push(MarkingHit {
 					marking,
 					start: 0,
 					end: 0,
-					spacing_variant: value == "OFFICIAL:Sensitive",
+					spacing_variant: value.trim() == "OFFICIAL:Sensitive",
 				});
-			}
-			let scanned = scan_text(value);
-			combined.caveats.extend(scanned.caveats);
-			combined.info_markers.extend(scanned.info_markers);
-			if combined.markings.is_empty() {
+			} else {
 				combined.markings.extend(scanned.markings);
+			}
+			for caveat in scanned.caveats {
+				if !combined.caveats.contains(&caveat) {
+					combined.caveats.push(caveat);
+				}
+			}
+			for marker in scanned.info_markers {
+				if !combined.info_markers.contains(&marker) {
+					combined.info_markers.push(marker);
+				}
 			}
 		}
 	}
@@ -292,5 +308,39 @@ mod tests {
 		let found = scan_text("Personal Privacy");
 		assert!(found.markings.is_empty());
 		assert_eq!(found.info_markers, vec![InfoMarker::PersonalPrivacy]);
+	}
+
+	#[test]
+	fn caveat_scan_continues_past_non_boundary_prefix() {
+		let found = scan_text("CABINETRY supplier reviewed CABINET papers and AGAO notes");
+		assert!(found.caveats.contains(&Caveat::Cabinet));
+		assert!(found.caveats.contains(&Caveat::Agao));
+		let none = scan_text("CABINETRY workshop");
+		assert!(none.caveats.is_empty());
+	}
+
+	#[test]
+	fn metadata_reads_highest_marking_across_multiple_headers() {
+		let mut metadata = std::collections::BTreeMap::new();
+		metadata.insert("classification".to_string(), "OFFICIAL".to_string());
+		metadata.insert(
+			"x-protective-marking".to_string(),
+			"PROTECTED//AUSTEO".to_string(),
+		);
+		metadata.insert("x-caveat".to_string(), "AUSTEO".to_string());
+		let found = scan_metadata(&metadata);
+		assert_eq!(found.highest(), Some(Marking::Protected));
+		assert_eq!(found.caveats, vec![Caveat::Austeo]);
+	}
+
+	#[test]
+	fn all_caps_official_sensitive_is_recognised() {
+		let found = scan_text("OFFICIAL: SENSITIVE briefing note");
+		assert_eq!(found.markings.len(), 1);
+		assert_eq!(found.highest(), Some(Marking::OfficialSensitive));
+		assert_eq!(
+			Marking::parse("OFFICIAL: SENSITIVE"),
+			Some(Marking::OfficialSensitive)
+		);
 	}
 }

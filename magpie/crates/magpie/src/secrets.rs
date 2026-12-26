@@ -23,27 +23,45 @@ pub struct SecretHit {
 }
 
 pub fn scan(text: &str) -> Vec<SecretHit> {
-	let patterns: &[(&str, SecretKind)] = &[
-		(
-			r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-			SecretKind::PrivateKey,
-		),
-		(r"\bAKIA[0-9A-Z]{16}\b", SecretKind::AwsAccessKey),
-		(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", SecretKind::GitHubToken),
-		(r"\bghp_[A-Za-z0-9]{20,}\b", SecretKind::GitHubToken),
-		(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", SecretKind::SlackToken),
-		(
-			r#"(?i)\b(?:api[_-]?key|token|secret)\b\s*[:=]\s*['"]?[A-Za-z0-9_-]{16,}"#,
-			SecretKind::BearerOrApiKey,
-		),
-		(
-			r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-			SecretKind::Jwt,
-		),
-	];
+	static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, SecretKind)>> =
+		std::sync::OnceLock::new();
+	let patterns = PATTERNS.get_or_init(|| {
+		[
+			(
+				r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=\r\n :_-]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?",
+				SecretKind::PrivateKey,
+			),
+			(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", SecretKind::AwsAccessKey),
+			(
+				r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+				SecretKind::GitHubToken,
+			),
+			(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", SecretKind::GitHubToken),
+			(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b", SecretKind::SlackToken),
+			(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b", SecretKind::BearerOrApiKey),
+			(
+				r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b",
+				SecretKind::BearerOrApiKey,
+			),
+			(
+				r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b",
+				SecretKind::BearerOrApiKey,
+			),
+			(
+				r#"(?i)\b(?:api[_-]?key|token|secret)\b\s*[:=]\s*['"]?[A-Za-z0-9_-]{16,}"#,
+				SecretKind::BearerOrApiKey,
+			),
+			(
+				r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+				SecretKind::Jwt,
+			),
+		]
+		.into_iter()
+		.map(|(pattern, kind)| (regex::Regex::new(pattern).expect("secret pattern"), kind))
+		.collect()
+	});
 	let mut hits = Vec::new();
-	for (pattern, kind) in patterns {
-		let expression = regex::Regex::new(pattern).expect("secret pattern");
+	for (expression, kind) in patterns {
 		for found in expression.find_iter(text) {
 			hits.push(SecretHit {
 				kind: *kind,
@@ -73,5 +91,30 @@ mod tests {
 		);
 		assert!(hits.iter().any(|hit| hit.kind == SecretKind::Jwt));
 		assert!(scan("the secret of good tea").is_empty());
+	}
+
+	#[test]
+	fn pem_private_key_covers_entire_block_and_matches_provider_keys() {
+		let pem = "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0000000000000000000000\n-----END RSA PRIVATE KEY-----\nsuffix";
+		let hits = scan(pem);
+		assert_eq!(hits.len(), 1);
+		assert_eq!(hits[0].kind, SecretKind::PrivateKey);
+		let matched = &pem[hits[0].start..hits[0].end];
+		assert!(matched.contains("MIIEpAIBAAKCAQEA"));
+		assert!(matched.ends_with("-----END RSA PRIVATE KEY-----"));
+		assert!(!matched.contains("suffix"));
+
+		for sample in [
+			"ASIAIOSFODNN7EXAMPLE",
+			"gho_1234567890abcdefghijklmnop",
+			"sk-ant-api03-1234567890abcdefghijklmnop",
+			"sk-proj-1234567890abcdefghijklmnop",
+			"Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234",
+		] {
+			assert!(
+				!scan(sample).is_empty(),
+				"expected secret hit for: {sample}"
+			);
+		}
 	}
 }

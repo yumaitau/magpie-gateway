@@ -356,6 +356,24 @@ fn contains_any(window: &str, words: &[&str]) -> bool {
 	words.iter().any(|word| window.contains(word))
 }
 
+fn contains_word(window: &str, words: &[&str]) -> bool {
+	let bytes = window.as_bytes();
+	words.iter().any(|word| {
+		let mut from = 0;
+		while let Some(offset) = window[from..].find(word) {
+			let start = from + offset;
+			let end = start + word.len();
+			let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+			let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+			if before_ok && after_ok {
+				return true;
+			}
+			from = end;
+		}
+		false
+	})
+}
+
 fn push_hit(
 	hits: &mut Vec<AuHit>,
 	kind: IdentifierKind,
@@ -487,7 +505,8 @@ fn scan_passport(text: &str, hits: &mut Vec<AuHit>) {
 	let bytes = text.as_bytes();
 	let mut index = 0;
 	while index < bytes.len() {
-		if bytes[index].is_ascii_alphabetic() && index + 9 <= bytes.len() {
+		let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+		if before_ok && bytes[index].is_ascii_alphabetic() && index + 8 <= bytes.len() {
 			let letters = if index + 1 < bytes.len() && bytes[index + 1].is_ascii_alphabetic() {
 				2
 			} else {
@@ -500,8 +519,9 @@ fn scan_passport(text: &str, hits: &mut Vec<AuHit>) {
 					.all(|b| b.is_ascii_digit())
 			{
 				let number_end = digit_at + 7;
+				let after_ok = number_end == bytes.len() || !bytes[number_end].is_ascii_alphanumeric();
 				let around = window(text, index, number_end);
-				if contains_any(&around, &["passport"]) {
+				if after_ok && contains_any(&around, &["passport"]) {
 					hits.push(AuHit {
 						kind: IdentifierKind::Passport,
 						start: index,
@@ -586,13 +606,12 @@ fn scan_licence(text: &str, hits: &mut Vec<AuHit>) {
 	if !lower.contains("licence") && !lower.contains("license") {
 		return;
 	}
-	let vic = lower.contains("victoria") || lower.contains("vic");
 	for run in digit_runs(text) {
 		let around = window(text, run.start, run.end);
 		if !contains_any(&around, &["licence", "license"]) {
 			continue;
 		}
-		if vic && run.digits.len() == 9 {
+		if contains_word(&around, &["victoria", "vic"]) && run.digits.len() == 9 {
 			push_hit(
 				hits,
 				IdentifierKind::DriverLicence,
@@ -600,7 +619,7 @@ fn scan_licence(text: &str, hits: &mut Vec<AuHit>) {
 				Confidence::Format,
 				"Victoria usually uses nine digits. No official checksum was found.",
 			);
-		} else if contains_any(
+		} else if contains_word(
 			&around,
 			&[
 				"nsw",
@@ -612,6 +631,11 @@ fn scan_licence(text: &str, hits: &mut Vec<AuHit>) {
 				"act",
 				"new south wales",
 				"queensland",
+				"south australia",
+				"western australia",
+				"tasmania",
+				"northern territory",
+				"australian capital territory",
 			],
 		) {
 			push_hit(
@@ -626,21 +650,29 @@ fn scan_licence(text: &str, hits: &mut Vec<AuHit>) {
 }
 
 fn scan_phone(text: &str, hits: &mut Vec<AuHit>) {
-	// ACMA numbering plan patterns. Require a separator or a +61 prefix so a
-	// bare digit string is not treated as a phone number.
-	let pattern = regex::Regex::new(
-		r"(?x)
-		(?:\+61[\s-]?\(?0?\)?[\s-]?[2-4789](?:[\s-]?\d){8})
+	// ACMA numbering plan patterns. Require a separator, area-code brackets or
+	// +61 prefix for landlines and 13/180 numbers so bare digit strings are not
+	// treated as phone numbers.
+	static PHONE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+	let pattern = PHONE.get_or_init(|| {
+		regex::Regex::new(
+			r"(?x)
+		(?:\+61[\s-]?\(?0?\)?[\s-]?[2-4789](?:[\s-]?\d){8}\b)
+		| (?:\(0[2378]\)[\s-]?\d{4}[\s-]?\d{4}\b)
+		| (?:\b0[2378][\s-]\d{4}[\s-]?\d{4}\b)
 		| (?:\b0[2378](?:[\s-]\d){8}\b)
 		| (?:\b04(?:[\s-]?\d){8}\b)
 		| (?:\b09(?:[\s-]?\d){8}\b)
 		| (?:\b1300(?:[\s-]?\d){6}\b)
 		| (?:\b1800(?:[\s-]?\d){6}\b)
+		| (?:\b13[\s-]\d{2}[\s-]?\d{2}\b)
 		| (?:\b13(?:[\s-]\d){4}\b)
+		| (?:\b180[\s-]\d{4}\b)
 		| (?:\b180(?:[\s-]\d){4}\b)
 		",
-	)
-	.expect("phone pattern");
+		)
+		.expect("phone pattern")
+	});
 	for found in pattern.find_iter(text) {
 		hits.push(AuHit {
 			kind: IdentifierKind::Phone,
@@ -653,10 +685,13 @@ fn scan_phone(text: &str, hits: &mut Vec<AuHit>) {
 }
 
 fn scan_address(text: &str, hits: &mut Vec<AuHit>) {
-	let pattern = regex::Regex::new(
-		r"(?i)\b(?:street|st|road|rd|avenue|ave|drive|dr|court|ct|parade|crescent|lane|place|terrace|highway|way)\b.{0,40}\b(?:NSW|VIC|QLD|SA|WA|TAS|NT|ACT)\b\s+\d{4}\b",
-	)
-	.expect("address pattern");
+	static ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+	let pattern = ADDRESS.get_or_init(|| {
+		regex::Regex::new(
+			r"(?i)\b(?:street|st|road|rd|avenue|ave|drive|dr|court|ct|parade|crescent|lane|place|terrace|highway|way)\b.{0,40}\b(?:NSW|VIC|QLD|SA|WA|TAS|NT|ACT)\b\s+\d{4}\b",
+		)
+		.expect("address pattern")
+	});
 	for found in pattern.find_iter(text) {
 		hits.push(AuHit {
 			kind: IdentifierKind::Address,
@@ -669,13 +704,20 @@ fn scan_address(text: &str, hits: &mut Vec<AuHit>) {
 }
 
 fn scan_account(text: &str, hits: &mut Vec<AuHit>) {
-	if !text.to_ascii_lowercase().contains("account") {
+	let lower = text.to_ascii_lowercase();
+	if !lower.contains("account") && !lower.contains("acct") {
 		return;
 	}
 	for run in digit_runs(text) {
 		if (6..=10).contains(&run.digits.len()) {
+			let already_bsb = hits
+				.iter()
+				.any(|hit| hit.kind == IdentifierKind::Bsb && hit.start == run.start && hit.end == run.end);
+			if already_bsb {
+				continue;
+			}
 			let around = window(text, run.start, run.end);
-			if contains_any(&around, &["account"]) && !contains_any(&around, &["bsb"]) {
+			if contains_any(&around, &["account", "acct"]) {
 				push_hit(
 					hits,
 					IdentifierKind::AccountNumber,
@@ -865,5 +907,96 @@ mod australian_privacy_tests {
 		] {
 			assert!(hits.iter().any(|h| h.kind == kind), "{kind:?}");
 		}
+	}
+
+	#[test]
+	fn bsb_and_account_number_together_are_both_detected_without_double_tagging_bsb() {
+		let text = "Please pay BSB 062-000 Account 12345678 today.";
+		let hits = scan(text);
+		let bsb: Vec<_> = hits
+			.iter()
+			.filter(|h| h.kind == IdentifierKind::Bsb)
+			.collect();
+		let acct: Vec<_> = hits
+			.iter()
+			.filter(|h| h.kind == IdentifierKind::AccountNumber)
+			.collect();
+		assert_eq!(bsb.len(), 1);
+		assert_eq!(&text[bsb[0].start..bsb[0].end], "062-000");
+		assert_eq!(acct.len(), 1);
+		assert_eq!(&text[acct[0].start..acct[0].end], "12345678");
+	}
+
+	#[test]
+	fn landlines_parenthesised_area_codes_and_short_numbers_match_without_bare_digits() {
+		for sample in [
+			"Call 02 9123 4567",
+			"Call (02) 9123 4567",
+			"Call 03-9000-1234",
+			"Call +61 2 9123 4567",
+			"Call +61 412 345 678",
+			"Call 13 11 14",
+			"Call 1300 123 456",
+			"Call 1800 123 456",
+			"Call 180 1234",
+		] {
+			assert!(
+				scan(sample).iter().any(|h| h.kind == IdentifierKind::Phone),
+				"expected phone hit for: {sample}"
+			);
+		}
+		assert!(
+			!scan("Reference 0212345678")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Phone)
+		);
+		assert!(
+			!scan("Code 131114")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Phone)
+		);
+	}
+
+	#[test]
+	fn passport_matches_at_end_of_string_and_respects_boundaries() {
+		let end_of_str = "My passport is N1234567";
+		let hits = scan(end_of_str);
+		assert!(hits.iter().any(|h| {
+			h.kind == IdentifierKind::Passport && &end_of_str[h.start..h.end] == "N1234567"
+		}));
+		let two_letter = "Passport PA1234567";
+		let hits = scan(two_letter);
+		assert!(hits.iter().any(|h| {
+			h.kind == IdentifierKind::Passport && &two_letter[h.start..h.end] == "PA1234567"
+		}));
+		// Should not match inside a longer token.
+		assert!(
+			!scan("Passport REFPA123456789")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Passport)
+		);
+	}
+
+	#[test]
+	fn driver_licence_jurisdictions_use_word_boundaries() {
+		// "service", "was", "account", "message" must not falsely trigger VIC/WA/ACT/SA.
+		let prose = "This software licence was granted for service account 123456789.";
+		assert!(
+			!scan(prose)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::DriverLicence)
+		);
+		let nsw = "NSW driver licence 12345678";
+		assert!(
+			scan(nsw)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::DriverLicence)
+		);
+		let vic = "VIC licence 123456789";
+		assert!(
+			scan(vic)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::DriverLicence && h.confidence == Confidence::Format)
+		);
 	}
 }

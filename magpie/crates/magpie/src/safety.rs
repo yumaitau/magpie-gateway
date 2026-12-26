@@ -116,8 +116,19 @@ impl RateLimiter {
 			return Ok(());
 		};
 		let key = format!("{agent_id}:{tool}");
-		let mut windows = self.windows.lock().expect("rate limit lock");
+		let mut windows = self
+			.windows
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		let now = Instant::now();
+		if windows.len() > 1024 {
+			windows.retain(|existing_key, window| {
+				let tool_name = existing_key.rsplit_once(':').map(|(_, t)| t).unwrap_or("");
+				self.limits.get(tool_name).is_some_and(|l| {
+					now.duration_since(window.started) <= Duration::from_secs(l.window_seconds)
+				})
+			});
+		}
 		let window = windows.entry(key).or_insert(Window {
 			started: now,
 			count: 0,
@@ -220,6 +231,21 @@ fn check_schema(schema: &Value, value: &Value) -> crate::Result<()> {
 				return Err(crate::Error::Msg("Expected a number.".into()));
 			}
 		},
+		"integer" => {
+			if !(value.is_i64() || value.is_u64()) {
+				return Err(crate::Error::Msg("Expected an integer.".into()));
+			}
+		},
+		"array" => {
+			let items = value
+				.as_array()
+				.ok_or_else(|| crate::Error::Msg("Expected an array.".into()))?;
+			if let Some(item_schema) = schema.get("items") {
+				for item in items {
+					check_schema(item_schema, item)?;
+				}
+			}
+		},
 		"boolean" => {
 			if !value.is_boolean() {
 				return Err(crate::Error::Msg("Expected a boolean.".into()));
@@ -302,5 +328,42 @@ mod tests {
 		assert!(switches.tripped("agent-a").is_some());
 		switches.global = true;
 		assert!(switches.tripped("agent-b").unwrap().contains("global"));
+	}
+
+	#[test]
+	fn schema_validates_integers_arrays_and_enums() {
+		let rule = ArgumentRule {
+			tool: "query_records".into(),
+			allowed_keys: vec!["limit".into(), "tags".into(), "env".into()],
+			schema: Some(json!({
+				"type": "object",
+				"required": ["limit", "tags"],
+				"additionalProperties": false,
+				"properties": {
+					"limit": { "type": "integer" },
+					"tags": { "type": "array", "items": { "type": "string" } },
+					"env": { "type": "string", "enum": ["dev", "prod"] }
+				}
+			})),
+		};
+		assert!(check_arguments(&rule, &json!({"limit": 10, "tags": ["au"], "env": "dev"})).is_ok());
+		assert!(check_arguments(&rule, &json!({"limit": 1.5, "tags": ["au"]})).is_err());
+		assert!(check_arguments(&rule, &json!({"limit": 10, "tags": [123]})).is_err());
+		assert!(check_arguments(&rule, &json!({"limit": 10, "tags": [], "env": "staging"})).is_err());
+	}
+
+	#[test]
+	fn scanner_response_parses_flagged_and_clean_payloads() {
+		assert!(
+			parse_scanner_response(r#"{"flagged":false}"#)
+				.unwrap()
+				.is_none()
+		);
+		let hit = parse_scanner_response(r#"{"flagged":true,"reason":"prompt override"}"#)
+			.unwrap()
+			.unwrap();
+		assert_eq!(hit.source, InjectionFinding::Webhook);
+		assert_eq!(hit.detail, "prompt override");
+		assert!(parse_scanner_response("not json").is_err());
 	}
 }

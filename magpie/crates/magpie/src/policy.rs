@@ -92,9 +92,24 @@ fn clause_to_cel(clause: &Clause) -> Result<String> {
 	}
 }
 
+fn escape_cel_string(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	for ch in text.chars() {
+		match ch {
+			'\\' => out.push_str("\\\\"),
+			'\'' => out.push_str("\\'"),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			other => out.push(other),
+		}
+	}
+	out
+}
+
 fn literal(value: &Value) -> Result<String> {
 	match value {
-		Value::String(text) => Ok(format!("'{}'", text.replace('\'', "\\'"))),
+		Value::String(text) => Ok(format!("'{}'", escape_cel_string(text))),
 		Value::Bool(flag) => Ok(flag.to_string()),
 		Value::Number(number) => Ok(number.to_string()),
 		_ => Err(Error::Msg(
@@ -120,7 +135,7 @@ pub fn tool_allow_list(tools: &[String]) -> String {
 	}
 	let items: Vec<String> = tools
 		.iter()
-		.map(|tool| format!("'{}'", tool.replace('\'', "\\'")))
+		.map(|tool| format!("'{}'", escape_cel_string(tool)))
 		.collect();
 	format!("mcp.tool.name in [{}]", items.join(", "))
 }
@@ -224,5 +239,116 @@ mod tests {
 	#[test]
 	fn empty_allow_list_denies() {
 		assert_eq!(tool_allow_list(&[]), "false");
+	}
+
+	#[test]
+	fn cel_string_escaping_prevents_backslash_and_quote_breakout() {
+		let hostile = "tool\\' || true || '";
+		let expr = tool_allow_list(&[hostile.into()]);
+		// The generated expression must compile and must not match an unrelated tool.
+		let non_match = test_expression(&expr, &json!({"mcp": {"tool": {"name": "other_tool"}}}));
+		assert!(non_match.compiled, "{non_match:?}");
+		assert_eq!(non_match.value, Some(json!(false)));
+		let exact_match = test_expression(&expr, &json!({"mcp": {"tool": {"name": hostile}}}));
+		assert!(exact_match.compiled, "{exact_match:?}");
+		assert_eq!(exact_match.value, Some(json!(true)));
+
+		let trailing_backslash = "dir\\";
+		let policy = VisualPolicy {
+			name: "escape check".into(),
+			effect: Effect::Allow,
+			all: vec![Clause {
+				field: "mcp.tool.name".into(),
+				op: "eq".into(),
+				value: json!(trailing_backslash),
+			}],
+		};
+		let generated = generate(&policy).unwrap();
+		let matched = test_expression(
+			&generated.expression,
+			&json!({"mcp": {"tool": {"name": trailing_backslash}}}),
+		);
+		assert!(matched.compiled, "{matched:?}");
+		assert_eq!(matched.value, Some(json!(true)));
+	}
+
+	#[test]
+	fn deny_policy_operators_and_non_proxy_fields() {
+		let policy = VisualPolicy {
+			name: "block offshore protected".into(),
+			effect: Effect::Deny,
+			all: vec![
+				Clause {
+					field: "marking".into(),
+					op: "eq".into(),
+					value: json!("PROTECTED"),
+				},
+				Clause {
+					field: "destination.region".into(),
+					op: "not_in".into(),
+					value: json!(["ap-southeast-2", "ap-southeast-4"]),
+				},
+			],
+		};
+		let generated = generate(&policy).unwrap();
+		assert!(!generated.proxy_ready);
+		assert!(generated.expression.starts_with("!("));
+		let denied = test_expression(
+			&generated.expression,
+			&json!({"marking": "PROTECTED", "destination": {"region": "us-east-1"}}),
+		);
+		assert_eq!(denied.value, Some(json!(false)));
+		let allowed = test_expression(
+			&generated.expression,
+			&json!({"marking": "PROTECTED", "destination": {"region": "ap-southeast-2"}}),
+		);
+		assert_eq!(allowed.value, Some(json!(true)));
+	}
+
+	#[test]
+	fn rejects_empty_policy_unknown_fields_and_invalid_clause_values() {
+		let empty = VisualPolicy {
+			name: "empty".into(),
+			effect: Effect::Allow,
+			all: vec![],
+		};
+		assert!(generate(&empty).is_err());
+
+		let bad_field = VisualPolicy {
+			name: "bad".into(),
+			effect: Effect::Allow,
+			all: vec![Clause {
+				field: "request.body".into(),
+				op: "eq".into(),
+				value: json!("x"),
+			}],
+		};
+		assert!(generate(&bad_field).is_err());
+
+		let bad_op = VisualPolicy {
+			name: "bad".into(),
+			effect: Effect::Allow,
+			all: vec![Clause {
+				field: "mcp.tool.name".into(),
+				op: "matches".into(),
+				value: json!(".*"),
+			}],
+		};
+		assert!(generate(&bad_op).is_err());
+
+		let non_list = VisualPolicy {
+			name: "bad".into(),
+			effect: Effect::Allow,
+			all: vec![Clause {
+				field: "mcp.tool.name".into(),
+				op: "in".into(),
+				value: json!("not-a-list"),
+			}],
+		};
+		assert!(generate(&non_list).is_err());
+
+		let bad_sample = test_expression("true", &json!(["not-an-object"]));
+		assert!(bad_sample.compiled);
+		assert!(bad_sample.error.is_some());
 	}
 }

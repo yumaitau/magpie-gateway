@@ -313,8 +313,11 @@ pub fn inspect(
 		});
 	}
 	for entity in presidio {
-		let end = entity.end.min(text.len());
-		let start = entity.start.min(end);
+		// Presidio reports Unicode codepoint offsets; convert to UTF-8 byte offsets.
+		let start_char = entity.start.min(entity.end);
+		let end_char = entity.end;
+		let start = char_offset_to_byte(text, start_char);
+		let end = char_offset_to_byte(text, end_char);
 		let action = action_for(&rules, HitKind::Presidio);
 		spans.push(span_from_slice(
 			text,
@@ -377,6 +380,14 @@ pub fn inspect(
 		hits,
 		highest_marking: highest,
 	}
+}
+
+fn char_offset_to_byte(text: &str, char_index: usize) -> usize {
+	text
+		.char_indices()
+		.nth(char_index)
+		.map(|(byte_index, _)| byte_index)
+		.unwrap_or(text.len())
 }
 
 fn preview(replacement: &str, action: Action) -> String {
@@ -757,5 +768,51 @@ mod overlap_privacy_tests {
 			),
 		];
 		assert_eq!(apply_replacements("abcdefghij", &spans), "[redacted]");
+	}
+
+	#[test]
+	fn presidio_unicode_character_offsets_redact_exact_span() {
+		let text = "Café — Jordan Smith visited";
+		// Character indices of "Jordan Smith" in `text`:
+		// "Café — " is 7 Unicode scalar values (10 UTF-8 bytes).
+		let start_chars = "Café — ".chars().count();
+		let end_chars = start_chars + "Jordan Smith".chars().count();
+		let entity = PresidioEntity {
+			entity_type: "PERSON".into(),
+			start: start_chars,
+			end: end_chars,
+			score: 0.9,
+		};
+		let outcome = inspect(text, &Default::default(), &default_rules(), &[entity], b"k");
+		assert_eq!(outcome.action, Action::Redact);
+		assert_eq!(outcome.output, "Café — [redacted] visited");
+		assert!(!outcome.output.contains("Jordan"));
+	}
+
+	#[test]
+	fn mask_action_preserves_only_final_two_characters() {
+		let mut rules = default_rules();
+		rules
+			.iter_mut()
+			.find(|r| r.kind == HitKind::Abn)
+			.unwrap()
+			.action = Action::Mask;
+		let outcome = inspect("ABN 12 000 000 041", &Default::default(), &rules, &[], b"k");
+		assert_eq!(outcome.action, Action::Mask);
+		assert!(
+			outcome.output.contains("************41"),
+			"{}",
+			outcome.output
+		);
+		assert!(!outcome.output.contains("12 000"));
+	}
+
+	#[test]
+	fn pem_private_key_redaction_strips_key_material_from_output() {
+		let text = "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----\ndone";
+		let outcome = inspect(text, &Default::default(), &default_rules(), &[], b"k");
+		assert_eq!(outcome.action, Action::Redact);
+		assert!(!outcome.output.contains("MIIEvQIBADANBgkqhkiG9w0"));
+		assert!(outcome.output.contains("done"));
 	}
 }
