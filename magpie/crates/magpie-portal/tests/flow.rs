@@ -3715,3 +3715,170 @@ async fn security_hardening_settings_import_alerts_and_referer_csrf() {
 		.unwrap();
 	assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn mcp_check_hardening_scim_put_group_filter_use_cases_and_security_headers() {
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// 1. Security headers protect HTML governance pages against clickjacking and caching.
+	let dash = sam.get(format!("{base}/dashboard")).send().await.unwrap();
+	assert_eq!(dash.status(), StatusCode::OK);
+	assert_eq!(dash.headers()["x-frame-options"], "DENY");
+	assert_eq!(
+		dash.headers()["content-security-policy"],
+		"frame-ancestors 'none'"
+	);
+	assert_eq!(dash.headers()["cache-control"], "no-store");
+
+	// 2. /mcp/check rejects control characters in tool/model names (never silently drops approval checks).
+	let bad_tool = sam
+		.post(format!("{base}/mcp/check"))
+		.json(&json!({
+			"method": "tools/call",
+			"tool": "unapproved\ntool",
+			"arguments": {"q": "hello"},
+			"agentId": "agent-1",
+			"model": "example-au-model",
+			"destinationRegion": "ap-southeast-2",
+			"destinationName": "example-au-model",
+			"phase": "request",
+			"actor": "sam@example.gov.au"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_tool.status(), StatusCode::BAD_REQUEST);
+
+	// 3. /mcp/check on request phase scans arguments even when benign resultText is also sent.
+	let arg_scan = sam
+		.post(format!("{base}/mcp/check"))
+		.json(&json!({
+			"method": "tools/call",
+			"tool": null,
+			"arguments": {"q": "ABN 12 000 000 041"},
+			"resultText": "benign",
+			"agentId": "agent-1",
+			"model": "example-au-model",
+			"destinationRegion": "ap-southeast-2",
+			"destinationName": "example-au-model",
+			"phase": "request",
+			"actor": "sam@example.gov.au"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(arg_scan.status(), StatusCode::OK);
+	let arg_body: serde_json::Value = arg_scan.json().await.unwrap();
+	assert_eq!(arg_body["decision"], "mutated", "{arg_body}");
+	assert!(
+		!arg_body["text"].as_str().unwrap_or("").contains("12 000"),
+		"{arg_body}"
+	);
+
+	// 4. SCIM PUT /Users/{id} replaces user with Entra-style string active, and Groups?filter= filters cleanly.
+	let u1: serde_json::Value = sam
+		.post(format!("{base}/scim/v2/Users"))
+		.bearer_auth("example-token")
+		.json(&json!({"userName": "riley@example.gov.au", "displayName": "Riley"}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let u1_id = u1["id"].as_str().unwrap();
+	let u2_resp = sam
+		.post(format!("{base}/scim/v2/Users"))
+		.bearer_auth("example-token")
+		.json(&json!({"userName": "taylor@example.gov.au", "displayName": "Taylor"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(u2_resp.status(), StatusCode::CREATED);
+
+	// PATCH to duplicate userName returns 409 Conflict.
+	assert_eq!(
+		sam
+			.patch(format!("{base}/scim/v2/Users/{u1_id}"))
+			.bearer_auth("example-token")
+			.json(&json!({"Operations": [{"op": "replace", "path": "userName", "value": "TAYLOR@example.gov.au"}]}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::CONFLICT
+	);
+
+	// PUT replaces user and coerces "False" string to false boolean.
+	let replaced: serde_json::Value = sam
+		.put(format!("{base}/scim/v2/Users/{u1_id}"))
+		.bearer_auth("example-token")
+		.json(
+			&json!({"userName": "riley@example.gov.au", "displayName": "Riley Updated", "active": "False"}),
+		)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(replaced["displayName"], "Riley Updated");
+	assert_eq!(replaced["active"], false);
+
+	// SCIM Groups supports filter=displayName eq "...".
+	for name in ["Alpha Cohort", "Beta Cohort"] {
+		assert_eq!(
+			sam
+				.post(format!("{base}/scim/v2/Groups"))
+				.bearer_auth("example-token")
+				.json(&json!({"displayName": name}))
+				.send()
+				.await
+				.unwrap()
+				.status(),
+			StatusCode::CREATED
+		);
+	}
+	let filtered: serde_json::Value = sam
+		.get(format!(
+			"{base}/scim/v2/Groups?filter=displayName%20eq%20%22alpha%20cohort%22"
+		))
+		.bearer_auth("example-token")
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(filtered["totalResults"], 1);
+	assert_eq!(filtered["Resources"][0]["displayName"], "Alpha Cohort");
+
+	// 5. /use-cases.csv rejects invalid rows with 400 and imports valid CSV cleanly.
+	let bad_csv = format!(
+		"{}\n,,,,,,,,,,,,,,,\n",
+		magpie::register::CSV_HEADERS.join(",")
+	);
+	assert_eq!(
+		sam
+			.post(format!("{base}/use-cases.csv"))
+			.body(bad_csv)
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+	let good_csv = magpie::register::to_csv(&[magpie::register::UseCase::example()]);
+	assert_eq!(
+		sam
+			.post(format!("{base}/use-cases.csv"))
+			.body(good_csv)
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::NO_CONTENT
+	);
+}

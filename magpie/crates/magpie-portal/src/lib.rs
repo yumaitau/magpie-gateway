@@ -316,6 +316,7 @@ pub fn router(state: AppState) -> Router {
 		.route(
 			"/scim/v2/Users/{id}",
 			get(scim_get_user)
+				.put(scim_replace_user)
 				.patch(scim_patch_user)
 				.delete(scim_delete_user),
 		)
@@ -366,7 +367,25 @@ async fn browser_security(
 	response
 		.headers_mut()
 		.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-	if (path.starts_with("/api/")
+	response
+		.headers_mut()
+		.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+	if !response
+		.headers()
+		.contains_key(header::CONTENT_SECURITY_POLICY)
+	{
+		response.headers_mut().insert(
+			header::CONTENT_SECURITY_POLICY,
+			"frame-ancestors 'none'".parse().unwrap(),
+		);
+	}
+	let is_html = response
+		.headers()
+		.get(header::CONTENT_TYPE)
+		.and_then(|v| v.to_str().ok())
+		.is_some_and(|ct| ct.starts_with("text/html"));
+	if (is_html
+		|| path.starts_with("/api/")
 		|| path.starts_with("/scim/")
 		|| path == "/audit.csv"
 		|| path == "/use-cases.csv")
@@ -2504,6 +2523,14 @@ async fn use_cases_import(
 		Ok(cases) => cases,
 		Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
 	};
+	if cases.is_empty() || cases.len() > 500 {
+		return (
+			StatusCode::BAD_REQUEST,
+			"Import between 1 and 500 use-case rows per request.",
+		)
+			.into_response();
+	}
+	let mut approvals = Vec::with_capacity(cases.len());
 	for case in cases {
 		let approval = Approval {
 			id: magpie::new_id(),
@@ -2520,22 +2547,35 @@ async fn use_cases_import(
 			status: ApprovalStatus::Pending,
 			use_case: case,
 		};
-		if magpie::approvals::validate(&approval).is_ok() {
-			let id = approval.id.clone();
-			let _ = save_revision(
-				&state,
-				"approval",
-				&id,
-				&session.email,
-				serde_json::to_value(&approval).unwrap_or(json!({})),
-				false,
-			);
+		if let Err(error) = magpie::approvals::validate(&approval) {
+			return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+		}
+		approvals.push(approval);
+	}
+	let actor = session_actor(&session);
+	for approval in approvals {
+		let id = approval.id.clone();
+		if save_revision(
+			&state,
+			"approval",
+			&id,
+			actor,
+			serde_json::to_value(&approval).unwrap_or(json!({})),
+			false,
+		)
+		.is_err()
+		{
+			return (
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"Could not save imported use-case approval.",
+			)
+				.into_response();
 		}
 	}
 	let _ = record_audit(
 		&state,
 		"approval",
-		&session.email,
+		actor,
 		"",
 		"",
 		"",
@@ -2702,13 +2742,14 @@ async fn import_docs(
 			Ok(current) => current,
 			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
 		};
+		let actor = session_actor(&session);
 		document.revision = current.as_ref().map(|d| d.revision + 1).unwrap_or(1);
-		document.updated_by = session.email.clone();
+		document.updated_by = actor.to_string();
 		document.updated_at = Utc::now().to_rfc3339();
 		let revision = magpie::change::propose(
 			&document.kind,
 			&document.id,
-			&session.email,
+			actor,
 			current.map(|d| d.body).unwrap_or(json!({})),
 			document.body.clone(),
 			approval_required && document.kind != "approval",
@@ -2728,7 +2769,7 @@ async fn import_docs(
 	let _ = record_audit(
 		&state,
 		"policy",
-		&session.email,
+		session_actor(&session),
 		"",
 		"",
 		"",
@@ -2769,46 +2810,74 @@ async fn guard_response(
 	Json(guardrail::webhook_response(&outcome, &messages, true)).into_response()
 }
 
+fn parse_mcp_header(field: &str, value: &str) -> Result<header::HeaderValue, (StatusCode, String)> {
+	if value.chars().any(|c| c.is_control()) {
+		return Err((
+			StatusCode::BAD_REQUEST,
+			format!("Invalid control character in {field}."),
+		));
+	}
+	header::HeaderValue::from_str(value).map_err(|_| {
+		(
+			StatusCode::BAD_REQUEST,
+			format!("Invalid header characters in {field}."),
+		)
+	})
+}
+
 async fn mcp_check(
 	State(state): State<AppState>,
 	headers: HeaderMap,
 	Json(body): Json<McpCheckRequest>,
 ) -> Response {
-	let text = body
-		.result_text
-		.clone()
-		.unwrap_or_else(|| body.arguments.clone().unwrap_or(json!({})).to_string());
 	let phase = if body.phase == "response" {
 		Phase::Response
 	} else {
 		Phase::Request
 	};
+	let text = body
+		.result_text
+		.clone()
+		.unwrap_or_else(|| body.arguments.clone().unwrap_or(json!({})).to_string());
 	let mut extra = HeaderMap::new();
-	extra.insert(
-		"x-magpie-agent",
-		body
-			.agent_id
-			.parse()
-			.unwrap_or(header::HeaderValue::from_static("agent")),
-	);
-	if let Some(tool) = &body.tool
-		&& let Ok(value) = tool.parse()
-	{
-		extra.insert("x-magpie-tool", value);
+	let agent_hdr = match parse_mcp_header("agentId", &body.agent_id) {
+		Ok(value) => value,
+		Err(err) => return err.into_response(),
+	};
+	extra.insert("x-magpie-agent", agent_hdr);
+	if let Some(tool) = &body.tool {
+		match parse_mcp_header("tool", tool) {
+			Ok(value) => {
+				extra.insert("x-magpie-tool", value);
+			},
+			Err(err) => return err.into_response(),
+		}
 	}
-	if let Some(model) = &body.model
-		&& let Ok(value) = model.parse()
-	{
-		extra.insert("x-magpie-model", value);
+	if let Some(model) = &body.model {
+		match parse_mcp_header("model", model) {
+			Ok(value) => {
+				extra.insert("x-magpie-model", value);
+			},
+			Err(err) => return err.into_response(),
+		}
 	}
-	if let Ok(value) = body.destination_region.parse() {
-		extra.insert("x-magpie-region", value);
+	match parse_mcp_header("destinationRegion", &body.destination_region) {
+		Ok(value) => {
+			extra.insert("x-magpie-region", value);
+		},
+		Err(err) => return err.into_response(),
 	}
-	if let Ok(value) = body.destination_name.parse() {
-		extra.insert("x-magpie-destination", value);
+	match parse_mcp_header("destinationName", &body.destination_name) {
+		Ok(value) => {
+			extra.insert("x-magpie-destination", value);
+		},
+		Err(err) => return err.into_response(),
 	}
-	if let Ok(value) = body.actor.parse() {
-		extra.insert("x-magpie-actor", value);
+	match parse_mcp_header("actor", &body.actor) {
+		Ok(value) => {
+			extra.insert("x-magpie-actor", value);
+		},
+		Err(err) => return err.into_response(),
 	}
 	if let Some(value) = headers.get("x-magpie-marking") {
 		extra.insert("x-magpie-marking", value.clone());
@@ -3111,6 +3180,45 @@ async fn scim_get_user(
 	}
 }
 
+async fn scim_replace_user(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(id): Path<String>,
+	Json(body): Json<Value>,
+) -> Response {
+	if let Err(response) = scim_auth(&state, &headers) {
+		return response;
+	}
+	let mut dir = state.inner.directory.lock().expect("scim");
+	match dir.replace_user(&id, body) {
+		Ok(user) => {
+			let store = state.inner.store.lock().expect("db");
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM user replacement.",
+				);
+			}
+			let _ = store.sync_scim_user_lifecycle(&user, false);
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM user replaced.",
+				json!({"scimUserId": user["id"], "userName": user["userName"], "active": user["active"]}),
+			));
+			Json(user).into_response()
+		},
+		Err(error) => scim_err_response(error),
+	}
+}
+
 async fn scim_patch_user(
 	State(state): State<AppState>,
 	headers: HeaderMap,
@@ -3199,6 +3307,14 @@ async fn scim_list_groups(
 	if let Err(response) = scim_auth(&state, &headers) {
 		return response;
 	}
+	let filter = if query.filter.is_empty() {
+		headers
+			.get("x-scim-filter")
+			.and_then(|value| value.to_str().ok())
+			.map(str::to_string)
+	} else {
+		Some(query.filter)
+	};
 	let start = if query.start_index == 0 {
 		1
 	} else {
@@ -3211,7 +3327,7 @@ async fn scim_list_groups(
 			.directory
 			.lock()
 			.expect("scim")
-			.list_groups(start, count),
+			.list_groups_filtered(filter.as_deref(), start, count),
 	)
 	.into_response()
 }

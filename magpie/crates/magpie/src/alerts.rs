@@ -131,9 +131,12 @@ impl Store {
 	}
 	pub fn delete_alert_destination(&self, id: &str, actor: &str) -> Result<()> {
 		let tx = self.conn.unchecked_transaction()?;
-		self
+		let deleted = self
 			.conn
 			.execute("DELETE FROM alert_destinations WHERE id=?1", [id])?;
+		if deleted == 0 {
+			return Err(crate::Error::Msg("Alert destination not found.".into()));
+		}
 		self.conn.execute("UPDATE alert_deliveries SET status='cancelled',result='Destination removed' WHERE destination=?1 AND status='pending'",[id])?;
 		self.append_audit(&AuditEvent::new(
 			"alerts",
@@ -212,7 +215,11 @@ impl Store {
 		} else {
 			"pending"
 		};
-		self.conn.execute("UPDATE alert_deliveries SET status=?2,attempts=?3,result=?4,next_attempt=unixepoch()+?5 WHERE id=?1 AND status='pending'",params![id,status,attempt,error.unwrap_or("Delivered"),30_i64*2_i64.pow(attempt.min(5) as u32)])?;
+		let backoff = 30_i64 * 2_i64.pow(attempt.clamp(0, 5) as u32);
+		self.conn.execute(
+			"UPDATE alert_deliveries SET status=?2,attempts=?3,result=?4,next_attempt=unixepoch()+?5 WHERE id=?1 AND status='pending'",
+			params![id, status, attempt, error.unwrap_or("Delivered"), backoff],
+		)?;
 		Ok(())
 	}
 }
@@ -376,5 +383,11 @@ mod tests {
 		s.save_alert_destination(&d, "admin").unwrap();
 		assert!(s.alert_deliveries(true).unwrap().is_empty());
 		assert_eq!(s.alert_deliveries(false).unwrap()[0].status, "cancelled");
+		assert!(
+			s.delete_alert_destination("does-not-exist", "admin")
+				.is_err()
+		);
+		// Negative attempt count must never panic when computing exponential backoff.
+		s.finish_alert("does-not-exist", -1, Some("err")).unwrap();
 	}
 }
