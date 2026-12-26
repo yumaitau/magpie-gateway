@@ -1,8 +1,8 @@
 //! Destination region tags and sovereign mode.
 //!
-//! Australian region names below are the ones operators asked for, plus the
-//! current Azure Australia region names. An empty or unknown region is not
-//! treated as Australian.
+//! Australian region names below cover AWS, Azure and Google Cloud Australia
+//! regions plus explicit on-premises and `au` tags. An empty or unknown region
+//! is not treated as Australian.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,8 @@ const AUSTRALIAN_REGIONS: &[&str] = &[
 	"australiasoutheast",
 	"australiacentral",
 	"australiacentral2",
+	"australia-southeast1",
+	"australia-southeast2",
 	"on-prem-au",
 	"au",
 ];
@@ -87,8 +89,11 @@ pub fn check_route(
 				),
 			};
 		}
+		let dest = destination.trim();
 		if marking.at_least(crate::pspf::Marking::Protected)
-			&& !approved_protected.iter().any(|name| name == destination)
+			&& !approved_protected
+				.iter()
+				.any(|name| name.trim() == dest && !dest.is_empty())
 		{
 			return RouteCheck {
 				allowed: false,
@@ -117,7 +122,12 @@ mod tests {
 			"ap-southeast-4",
 			"australiaeast",
 			"australiasoutheast",
+			"australiacentral",
+			"australiacentral2",
+			"australia-southeast1",
+			"australia-southeast2",
 			"on-prem-au",
+			"au",
 		] {
 			assert_eq!(residency(region), Residency::Australia, "{region}");
 		}
@@ -169,6 +179,26 @@ mod tests {
 	fn sovereign_mode_blocks_unknown_regions() {
 		let blocked = check_route(None, "", "mystery", &[], true);
 		assert!(!blocked.allowed);
+	}
+
+	#[test]
+	fn protected_matches_trimmed_approved_names_and_gcp_au_regions() {
+		let allowed = check_route(
+			Some(Marking::Protected),
+			"australia-southeast1",
+			"vertex-sydney",
+			&[" vertex-sydney ".to_string()],
+			true,
+		);
+		assert!(allowed.allowed);
+		let blank = check_route(
+			Some(Marking::Protected),
+			"australia-southeast2",
+			"   ",
+			&["   ".to_string()],
+			true,
+		);
+		assert!(!blank.allowed);
 	}
 }
 

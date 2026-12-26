@@ -245,7 +245,8 @@ no outbound DLP call.
 
 Each provider and route has a region tag. Known Australian regions
 include `ap-southeast-2`, `ap-southeast-4`, `australiaeast`,
-`australiasoutheast`, `australiacentral`, `australiacentral2` and an
+`australiasoutheast`, `australiacentral`, `australiacentral2`,
+`australia-southeast1`, `australia-southeast2` and an
 explicit `on-prem-au` label. Sovereign mode denies anything that does
 not resolve to Australia. The portal shows the residency of each
 provider. Telemetry, Presidio and audit sinks are off unless the

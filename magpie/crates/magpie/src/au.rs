@@ -488,6 +488,9 @@ fn scan_crn(text: &str, hits: &mut Vec<AuHit>) {
 			continue;
 		}
 		let end = run.end + 1;
+		if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+			continue;
+		}
 		let around = window(text, run.start, end);
 		if contains_any(&around, &["crn", "centrelink", "customer reference"]) {
 			hits.push(AuHit {
@@ -997,6 +1000,20 @@ mod australian_privacy_tests {
 			scan(vic)
 				.iter()
 				.any(|h| h.kind == IdentifierKind::DriverLicence && h.confidence == Confidence::Format)
+		);
+	}
+
+	#[test]
+	fn crn_requires_trailing_boundary_after_letter() {
+		assert!(
+			scan("Centrelink CRN 123 456 789A.")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Crn)
+		);
+		assert!(
+			!scan("Centrelink reference 123456789ABC")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Crn)
 		);
 	}
 }

@@ -130,20 +130,56 @@ pub fn to_csv(events: &[AuditEvent]) -> String {
 		])
 		.expect("header");
 	for event in events {
+		let at = event.at.to_rfc3339();
+		let detail = event.detail.to_string();
+		let fields = [
+			crate::csv_cell(&event.id),
+			crate::csv_cell(&at),
+			crate::csv_cell(&event.kind),
+			crate::csv_cell(&event.actor),
+			crate::csv_cell(&event.agent_id),
+			crate::csv_cell(&event.tool),
+			crate::csv_cell(&event.model),
+			crate::csv_cell(&event.decision),
+			crate::csv_cell(&event.reason),
+			crate::csv_cell(&detail),
+		];
 		writer
-			.write_record([
-				event.id.as_str(),
-				&event.at.to_rfc3339(),
-				event.kind.as_str(),
-				event.actor.as_str(),
-				event.agent_id.as_str(),
-				event.tool.as_str(),
-				event.model.as_str(),
-				event.decision.as_str(),
-				event.reason.as_str(),
-				&event.detail.to_string(),
-			])
+			.write_record(fields.iter().map(std::borrow::Cow::as_ref))
 			.expect("row");
 	}
 	String::from_utf8(writer.into_inner().expect("csv")).expect("utf8")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn csv_export_neutralises_formula_injection_cells() {
+		let event = AuditEvent::new(
+			"decision",
+			"=HYPERLINK(\"https://example.invalid\",\"click\")",
+			"+cmd|' /C calc'!A0",
+			"-2+3",
+			"@SUM(A1:A2)",
+			"block",
+			"\t=1+1",
+			json!({"note": "ok"}),
+		);
+		let csv = to_csv(&[event]);
+		let mut reader = csv::Reader::from_reader(csv.as_bytes());
+		let row = reader.records().next().unwrap().unwrap();
+		assert_eq!(
+			&row[3],
+			"'=HYPERLINK(\"https://example.invalid\",\"click\")"
+		);
+		assert_eq!(&row[4], "'+cmd|' /C calc'!A0");
+		assert_eq!(&row[5], "'-2+3");
+		assert_eq!(&row[6], "'@SUM(A1:A2)");
+		assert_eq!(&row[7], "block");
+		assert_eq!(&row[8], "'\t=1+1");
+		assert_eq!(&row[9], r#"{"note":"ok"}"#);
+	}
 }

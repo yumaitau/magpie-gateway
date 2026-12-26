@@ -312,22 +312,32 @@ pub fn inspect(
 			replacement: caveat.as_str().to_string(),
 		});
 	}
-	for entity in presidio {
-		// Presidio reports Unicode codepoint offsets; convert to UTF-8 byte offsets.
-		let start_char = entity.start.min(entity.end);
-		let end_char = entity.end;
-		let start = char_offset_to_byte(text, start_char);
-		let end = char_offset_to_byte(text, end_char);
+	if !presidio.is_empty() {
+		let char_bytes: Vec<usize> = text
+			.char_indices()
+			.map(|(byte_index, _)| byte_index)
+			.collect();
 		let action = action_for(&rules, HitKind::Presidio);
-		spans.push(span_from_slice(
-			text,
-			start,
-			end,
-			HitKind::Presidio,
-			action,
-			&format!("presidio:{}", entity.entity_type),
-			token_key,
-		));
+		for entity in presidio {
+			if entity.start >= entity.end {
+				continue;
+			}
+			// Presidio reports Unicode codepoint offsets; convert to UTF-8 byte offsets.
+			let start = char_bytes.get(entity.start).copied().unwrap_or(text.len());
+			let end = char_bytes.get(entity.end).copied().unwrap_or(text.len());
+			if start >= end {
+				continue;
+			}
+			spans.push(span_from_slice(
+				text,
+				start,
+				end,
+				HitKind::Presidio,
+				action,
+				&format!("presidio:{}", entity.entity_type),
+				token_key,
+			));
+		}
 	}
 	// Keep every finding for policy precedence and evidence. A broad allow
 	// match must never hide a narrower block/redact match over the same text.
@@ -380,14 +390,6 @@ pub fn inspect(
 		hits,
 		highest_marking: highest,
 	}
-}
-
-fn char_offset_to_byte(text: &str, char_index: usize) -> usize {
-	text
-		.char_indices()
-		.nth(char_index)
-		.map(|(byte_index, _)| byte_index)
-		.unwrap_or(text.len())
 }
 
 fn preview(replacement: &str, action: Action) -> String {
@@ -814,5 +816,39 @@ mod overlap_privacy_tests {
 		assert_eq!(outcome.action, Action::Redact);
 		assert!(!outcome.output.contains("MIIEvQIBADANBgkqhkiG9w0"));
 		assert!(outcome.output.contains("done"));
+	}
+
+	#[test]
+	fn out_of_range_or_empty_presidio_entities_do_not_create_ghost_hits() {
+		let entities = vec![
+			PresidioEntity {
+				entity_type: "PERSON".into(),
+				start: 500,
+				end: 510,
+				score: 0.9,
+			},
+			PresidioEntity {
+				entity_type: "PERSON".into(),
+				start: 3,
+				end: 3,
+				score: 0.9,
+			},
+			PresidioEntity {
+				entity_type: "PERSON".into(),
+				start: 8,
+				end: 4,
+				score: 0.9,
+			},
+		];
+		let outcome = inspect(
+			"hello world",
+			&Default::default(),
+			&default_rules(),
+			&entities,
+			b"k",
+		);
+		assert_eq!(outcome.action, Action::Allow);
+		assert!(outcome.hits.is_empty());
+		assert_eq!(outcome.output, "hello world");
 	}
 }

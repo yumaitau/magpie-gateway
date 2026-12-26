@@ -75,25 +75,26 @@ pub fn to_csv(cases: &[UseCase]) -> String {
 	let mut writer = csv::Writer::from_writer(vec![]);
 	writer.write_record(CSV_HEADERS).expect("header");
 	for case in cases {
+		let fields = [
+			crate::csv_cell(&case.name),
+			crate::csv_cell(&case.reference),
+			crate::csv_cell(&case.description),
+			crate::csv_cell(&case.technology),
+			crate::csv_cell(&case.lifecycle),
+			crate::csv_cell(&case.technical_standard),
+			crate::csv_cell(&case.domains),
+			crate::csv_cell(&case.usage_patterns),
+			crate::csv_cell(&case.owner_name),
+			crate::csv_cell(&case.owner_email),
+			crate::csv_cell(&case.criteria),
+			crate::csv_cell(&case.inherent_risk),
+			crate::csv_cell(&case.residual_risk),
+			crate::csv_cell(&case.impact_assessment_date),
+			crate::csv_cell(&case.last_review),
+			crate::csv_cell(&case.next_review),
+		];
 		writer
-			.write_record([
-				case.name.as_str(),
-				case.reference.as_str(),
-				case.description.as_str(),
-				case.technology.as_str(),
-				case.lifecycle.as_str(),
-				case.technical_standard.as_str(),
-				case.domains.as_str(),
-				case.usage_patterns.as_str(),
-				case.owner_name.as_str(),
-				case.owner_email.as_str(),
-				case.criteria.as_str(),
-				case.inherent_risk.as_str(),
-				case.residual_risk.as_str(),
-				case.impact_assessment_date.as_str(),
-				case.last_review.as_str(),
-				case.next_review.as_str(),
-			])
+			.write_record(fields.iter().map(std::borrow::Cow::as_ref))
 			.expect("row");
 	}
 	String::from_utf8(writer.into_inner().expect("csv")).expect("utf8")
@@ -159,5 +160,19 @@ mod tests {
 		}
 		let parsed = from_csv(&exported).unwrap();
 		assert_eq!(parsed[0], UseCase::example());
+	}
+
+	#[test]
+	fn csv_export_neutralises_formula_cells() {
+		let mut hostile = UseCase::example();
+		hostile.name = "=1+1".into();
+		hostile.description = "@SUM(A1:A2)".into();
+		hostile.owner_name = "+cmd|test".into();
+		let exported = to_csv(&[hostile]);
+		let parsed = from_csv(&exported).unwrap();
+		assert_eq!(parsed[0].name, "'=1+1");
+		assert_eq!(parsed[0].description, "'@SUM(A1:A2)");
+		assert_eq!(parsed[0].owner_name, "'+cmd|test");
+		assert_eq!(parsed[0].owner_email, "alex.nguyen@example.gov.au");
 	}
 }

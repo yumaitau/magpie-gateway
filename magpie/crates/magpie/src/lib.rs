@@ -79,6 +79,15 @@ pub fn new_id() -> String {
 	uuid::Uuid::new_v4().to_string()
 }
 
+/// Neutralise leading spreadsheet formula characters in exported CSV cells.
+pub(crate) fn csv_cell(value: &str) -> std::borrow::Cow<'_, str> {
+	if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+		std::borrow::Cow::Owned(format!("'{value}"))
+	} else {
+		std::borrow::Cow::Borrowed(value)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

@@ -719,6 +719,7 @@ fn finish_login(
 				"Your portal account is disabled. Contact an access administrator.",
 			);
 		}
+		let _ = store.prune_expired_sessions(Utc::now());
 		if store
 			.put_session(
 				&record.session_id,
@@ -734,7 +735,7 @@ fn finish_login(
 	let _ = record_audit(
 		state,
 		"login",
-		&record.email,
+		session_actor(&record),
 		"",
 		"",
 		"",

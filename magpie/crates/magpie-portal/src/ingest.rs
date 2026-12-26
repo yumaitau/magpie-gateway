@@ -17,6 +17,8 @@ use super::*;
 const MAX_BODY: usize = 16 << 20;
 /// Longer attribute values are treated as content and dropped.
 const MAX_VALUE: usize = 1024;
+/// Maximum spans or log records accepted in a single OTLP request.
+const MAX_RECORDS: usize = 5_000;
 
 pub(super) fn routes() -> Router<AppState> {
 	Router::new()
@@ -192,16 +194,21 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 		Ok(records) => records,
 		Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
 	};
+	if records.len() > MAX_RECORDS {
+		return (
+			StatusCode::PAYLOAD_TOO_LARGE,
+			"Too many OTLP records in one request",
+		)
+			.into_response();
+	}
 	let events: Vec<AuditEvent> = records
 		.iter()
 		.filter_map(|record| event(record, signal))
 		.collect();
 	{
 		let store = state.inner.store.lock().expect("db");
-		for event in &events {
-			if store.append_audit(event).is_err() {
-				return (StatusCode::SERVICE_UNAVAILABLE, "Audit store unavailable").into_response();
-			}
+		if store.append_audit_batch(&events).is_err() {
+			return (StatusCode::SERVICE_UNAVAILABLE, "Audit store unavailable").into_response();
 		}
 	}
 	// An empty Export*ServiceResponse is a full success in either encoding.
@@ -295,8 +302,8 @@ fn input_tokens(record: &Record, source: Source) -> Option<u64> {
 	if source == Source::ClaudeCode && !record.attributes.contains_key("gen_ai.usage.input_tokens") {
 		return Some(
 			base
-				+ number(record, &["cache_read_tokens"]).unwrap_or(0)
-				+ number(record, &["cache_creation_tokens"]).unwrap_or(0),
+				.saturating_add(number(record, &["cache_read_tokens"]).unwrap_or(0))
+				.saturating_add(number(record, &["cache_creation_tokens"]).unwrap_or(0)),
 		);
 	}
 	Some(base)
@@ -403,17 +410,19 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 		"resource": resource,
 	});
 	if signal == Signal::Trace {
+		let span_kinds = [
+			"unspecified",
+			"internal",
+			"server",
+			"client",
+			"producer",
+			"consumer",
+		];
 		detail["spanKind"] = json!(
-			[
-				"unspecified",
-				"internal",
-				"server",
-				"client",
-				"producer",
-				"consumer"
-			]
-			.get(record.kind as usize)
-			.unwrap_or(&"unspecified")
+			usize::try_from(record.kind)
+				.ok()
+				.and_then(|idx| span_kinds.get(idx))
+				.unwrap_or(&"unspecified")
 		);
 		if record.end_ns >= record.start_ns && record.start_ns > 0 {
 			detail["durationMs"] = json!((record.end_ns - record.start_ns) / 1_000_000);
@@ -478,7 +487,8 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 	Some(event)
 }
 
-/// Metadata attributes only. Content keys, secret-named keys, and long values go to `omitted`.
+/// Metadata attributes only. Content keys, secret-named keys, values matching
+/// secret patterns and long values go to `omitted`.
 fn keep(map: &BTreeMap<String, Value>, omitted: &mut Vec<String>) -> Value {
 	let mut kept = serde_json::Map::new();
 	for (key, value) in map {
@@ -487,13 +497,33 @@ fn keep(map: &BTreeMap<String, Value>, omitted: &mut Vec<String>) -> Value {
 			Value::Array(_) | Value::Object(_) => value.to_string().len() > MAX_VALUE,
 			_ => false,
 		};
-		if long || CONTENT.contains(&key.as_str()) || is_sensitive_key(key) {
+		if long
+			|| CONTENT.iter().any(|c| key.eq_ignore_ascii_case(c))
+			|| is_sensitive_key(key)
+			|| value_contains_secret(value, 0)
+		{
 			omitted.push(key.clone());
 		} else {
 			kept.insert(key.clone(), value.clone());
 		}
 	}
 	Value::Object(kept)
+}
+
+fn value_contains_secret(value: &Value, depth: usize) -> bool {
+	if depth > 8 {
+		return true;
+	}
+	match value {
+		Value::String(text) => !magpie::secrets::scan(text).is_empty(),
+		Value::Array(items) => items
+			.iter()
+			.any(|item| value_contains_secret(item, depth + 1)),
+		Value::Object(map) => map
+			.iter()
+			.any(|(k, v)| is_sensitive_key(k) || value_contains_secret(v, depth + 1)),
+		_ => false,
+	}
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -543,6 +573,13 @@ fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn hex_id(bytes: &[u8]) -> String {
+	if bytes.len() > 32 {
+		return String::new();
+	}
+	hex(bytes)
+}
+
 /// OTLP/JSON: lowerCamelCase fields, hex IDs, 64-bit integers as strings.
 fn from_json(value: &Value, signal: Signal) -> Vec<Record> {
 	let (resources, scopes, items) = match signal {
@@ -557,7 +594,8 @@ fn from_json(value: &Value, signal: Signal) -> Vec<Record> {
 	};
 	let id = |value: &Value| {
 		let id = value.as_str().unwrap_or("").to_ascii_lowercase();
-		if id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0') {
+		if id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
+		{
 			id
 		} else {
 			String::new()
@@ -908,8 +946,8 @@ mod proto {
 							kind: span.kind,
 							start_ns: span.start_time_unix_nano,
 							end_ns: span.end_time_unix_nano,
-							trace_id: hex(&span.trace_id),
-							span_id: hex(&span.span_id),
+							trace_id: hex_id(&span.trace_id),
+							span_id: hex_id(&span.span_id),
 							status: status.code,
 							status_message: status.message,
 							attributes: attributes(&span.attributes),
@@ -941,8 +979,8 @@ mod proto {
 							} else {
 								log.observed_time_unix_nano
 							},
-							trace_id: hex(&log.trace_id),
-							span_id: hex(&log.span_id),
+							trace_id: hex_id(&log.trace_id),
+							span_id: hex_id(&log.span_id),
 							attributes,
 							body,
 							..Record::default()

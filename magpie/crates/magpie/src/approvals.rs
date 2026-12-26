@@ -91,6 +91,8 @@ pub fn cel_for_approved_tools(items: &[Approval], today: NaiveDate) -> String {
 			item.kind == ItemKind::Tool && effective_status(item, today) == ApprovalStatus::Approved
 		})
 		.map(|item| item.name.clone())
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
 		.collect();
 	tool_allow_list(&names)
 }
@@ -139,6 +141,21 @@ mod tests {
 		assert_eq!(
 			cel_for_approved_tools(&items, today),
 			"mcp.tool.name in ['example_search']"
+		);
+	}
+
+	#[test]
+	fn approved_tools_allow_list_is_sorted_and_deduplicated() {
+		let today = NaiveDate::from_ymd_opt(2026, 10, 9).unwrap();
+		let mut zebra = sample(ApprovalStatus::Approved, "2027-01-01");
+		zebra.name = "zebra_tool".into();
+		let mut alpha = sample(ApprovalStatus::Approved, "2027-01-01");
+		alpha.name = "alpha_tool".into();
+		let mut dup = sample(ApprovalStatus::Approved, "2028-01-01");
+		dup.name = "zebra_tool".into();
+		assert_eq!(
+			cel_for_approved_tools(&[zebra, alpha, dup], today),
+			"mcp.tool.name in ['alpha_tool', 'zebra_tool']"
 		);
 	}
 }

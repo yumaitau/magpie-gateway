@@ -133,15 +133,16 @@ pub fn to_csv(rows: &[EvidenceRow]) -> String {
 		])
 		.expect("header");
 	for row in rows {
+		let fields = [
+			crate::csv_cell(&row.framework),
+			crate::csv_cell(&row.reference),
+			crate::csv_cell(&row.source),
+			crate::csv_cell(&row.magpie_control),
+			crate::csv_cell(&row.observation),
+			crate::csv_cell(&row.relationship),
+		];
 		writer
-			.write_record([
-				row.framework.as_str(),
-				row.reference.as_str(),
-				row.source.as_str(),
-				row.magpie_control.as_str(),
-				row.observation.as_str(),
-				row.relationship.as_str(),
-			])
+			.write_record(fields.iter().map(std::borrow::Cow::as_ref))
 			.expect("row");
 	}
 	String::from_utf8(writer.into_inner().expect("csv")).expect("utf8")
@@ -343,5 +344,26 @@ mod tests {
 		// Never loops even when a multi-byte character exceeds width.
 		let narrow = wrap("\u{1F985}ok", 2);
 		assert_eq!(narrow, vec!["\u{1F985}", "ok"]);
+	}
+
+	#[test]
+	fn csv_export_neutralises_formula_cells() {
+		let row = EvidenceRow {
+			framework: "=ISM".into(),
+			reference: "+ISM-2159".into(),
+			source: "https://example.gov.au".into(),
+			magpie_control: "-control".into(),
+			observation: "@obs".into(),
+			relationship: "Direct".into(),
+		};
+		let exported = to_csv(&[row]);
+		let mut reader = csv::Reader::from_reader(exported.as_bytes());
+		let record = reader.records().next().unwrap().unwrap();
+		assert_eq!(&record[0], "'=ISM");
+		assert_eq!(&record[1], "'+ISM-2159");
+		assert_eq!(&record[2], "https://example.gov.au");
+		assert_eq!(&record[3], "'-control");
+		assert_eq!(&record[4], "'@obs");
+		assert_eq!(&record[5], "Direct");
 	}
 }

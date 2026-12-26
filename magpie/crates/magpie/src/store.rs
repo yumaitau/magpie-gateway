@@ -164,6 +164,11 @@ impl Store {
 
 	pub fn open_path(path: &str) -> Result<Self> {
 		let conn = Connection::open(path)?;
+		conn.execute_batch(
+			"PRAGMA busy_timeout = 5000;
+			 PRAGMA journal_mode = WAL;
+			 PRAGMA synchronous = NORMAL;",
+		)?;
 		let store = Self { conn };
 		store.migrate()?;
 		Ok(store)
@@ -514,6 +519,18 @@ impl Store {
 		Ok(())
 	}
 
+	pub fn append_audit_batch(&self, events: &[AuditEvent]) -> Result<()> {
+		if events.is_empty() {
+			return Ok(());
+		}
+		let transaction = self.conn.unchecked_transaction()?;
+		for event in events {
+			self.append_audit(event)?;
+		}
+		transaction.commit()?;
+		Ok(())
+	}
+
 	/// Audit events appended after the export cursor, oldest first, with each row's position.
 	/// A new cursor starts at the newest event, so enabling export does not replay history.
 	pub fn audit_export_batch(&self, limit: usize) -> Result<Vec<(i64, AuditEvent)>> {
@@ -616,6 +633,35 @@ impl Store {
 			.conn
 			.execute("DELETE FROM sessions WHERE subject = ?1", params![subject])?;
 		Ok(count)
+	}
+
+	pub fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<usize> {
+		let mut statement = self
+			.conn
+			.prepare("SELECT id, absolute_expiry FROM sessions")?;
+		let mut rows = statement.query([])?;
+		let mut expired = Vec::new();
+		while let Some(row) = rows.next()? {
+			let id: String = row.get(0)?;
+			let expiry: String = row.get(1)?;
+			if DateTime::parse_from_rfc3339(&expiry).is_ok_and(|dt| dt.with_timezone(&Utc) < now) {
+				expired.push(id);
+			}
+		}
+		drop(rows);
+		drop(statement);
+		if expired.is_empty() {
+			return Ok(0);
+		}
+		let tx = self.conn.unchecked_transaction()?;
+		let mut deleted = 0;
+		for id in expired {
+			deleted += self
+				.conn
+				.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+		}
+		tx.commit()?;
+		Ok(deleted)
 	}
 
 	pub fn export_documents(&self) -> Result<Vec<Document>> {
@@ -1035,5 +1081,35 @@ mod tests {
 		assert_eq!(stats.dlp_hits, 1);
 		assert_eq!(stats.sovereign_denies, 1);
 		assert_eq!(stats.logins, 1);
+	}
+
+	#[test]
+	fn append_audit_batch_is_atomic_and_expired_sessions_are_pruned() {
+		let store = Store::open_memory().unwrap();
+		let mut first = AuditEvent::new("telemetry", "a", "b", "", "", "log", "ok", json!({}));
+		first.id = "dup-id".into();
+		let mut second = AuditEvent::new("telemetry", "a", "b", "", "", "log", "ok", json!({}));
+		second.id = "dup-id".into();
+		// Duplicate ID in second event must roll back the first event too.
+		assert!(store.append_audit_batch(&[first, second]).is_err());
+		assert!(
+			store
+				.search_audit(&AuditQuery::default())
+				.unwrap()
+				.is_empty()
+		);
+
+		let now = DateTime::parse_from_rfc3339("2026-10-10T12:00:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		store
+			.put_session("expired", "u1", "{}", "2026-10-10T11:59:59+00:00")
+			.unwrap();
+		store
+			.put_session("active", "u2", "{}", "2026-10-10T12:00:01Z")
+			.unwrap();
+		assert_eq!(store.prune_expired_sessions(now).unwrap(), 1);
+		assert!(store.get_session("expired").unwrap().is_none());
+		assert!(store.get_session("active").unwrap().is_some());
 	}
 }

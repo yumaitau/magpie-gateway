@@ -45,6 +45,9 @@ pub fn anonymizer_request(text: &str, entities: &[PresidioEntity]) -> serde_json
 	})
 }
 
+/// Cap entities parsed from a single Presidio response to bound CPU and memory.
+const MAX_ENTITIES: usize = 1000;
+
 pub fn parse_analyzer_response(body: &str) -> crate::Result<Vec<PresidioEntity>> {
 	let value: serde_json::Value = serde_json::from_str(body)?;
 	let items = value
@@ -52,29 +55,48 @@ pub fn parse_analyzer_response(body: &str) -> crate::Result<Vec<PresidioEntity>>
 		.ok_or_else(|| crate::Error::Msg("Presidio analyzer response was not a list".into()))?;
 	let mut entities = Vec::new();
 	for item in items {
+		let Some(start) = item
+			.get("start")
+			.and_then(|value| value.as_u64())
+			.and_then(|v| usize::try_from(v).ok())
+		else {
+			continue;
+		};
+		let Some(end) = item
+			.get("end")
+			.and_then(|value| value.as_u64())
+			.and_then(|v| usize::try_from(v).ok())
+		else {
+			continue;
+		};
+		if start >= end {
+			continue;
+		}
 		let entity_type = item
 			.get("entity_type")
 			.and_then(|value| value.as_str())
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
 			.unwrap_or("UNKNOWN")
 			.to_string();
-		let start = item
-			.get("start")
-			.and_then(|value| value.as_u64())
-			.unwrap_or(0) as usize;
-		let end = item
-			.get("end")
-			.and_then(|value| value.as_u64())
-			.unwrap_or(0) as usize;
-		let score = item
+		let raw_score = item
 			.get("score")
 			.and_then(|value| value.as_f64())
-			.unwrap_or(0.0) as f32;
+			.unwrap_or(0.0);
+		let score = if raw_score.is_finite() {
+			raw_score as f32
+		} else {
+			0.0
+		};
 		entities.push(PresidioEntity {
 			entity_type,
 			start,
 			end,
 			score,
 		});
+		if entities.len() >= MAX_ENTITIES {
+			break;
+		}
 	}
 	Ok(entities)
 }
@@ -99,5 +121,24 @@ mod tests {
 		assert!(ANALYZER_IMAGE.starts_with("ghcr.io/data-privacy-stack/"));
 		assert!(!ANALYZER_IMAGE.contains("mcr.microsoft.com"));
 		assert!(!ANONYMIZER_IMAGE.contains("mcr.microsoft.com"));
+	}
+
+	#[test]
+	fn ignores_malformed_or_inverted_spans_and_caps_entity_count() {
+		let body = r#"[
+			{"entity_type":"BAD_EMPTY","start":5,"end":5,"score":0.9},
+			{"entity_type":"BAD_INVERTED","start":9,"end":2,"score":0.9},
+			{"entity_type":"BAD_MISSING","score":0.9},
+			{"entity_type":"PERSON","start":1,"end":6,"score":0.85}
+		]"#;
+		let entities = parse_analyzer_response(body).unwrap();
+		assert_eq!(entities.len(), 1);
+		assert_eq!(entities[0].entity_type, "PERSON");
+
+		let many: Vec<_> = (0..1500)
+			.map(|i| serde_json::json!({"entity_type":"PERSON","start":i,"end":i+1,"score":0.5}))
+			.collect();
+		let capped = parse_analyzer_response(&serde_json::to_string(&many).unwrap()).unwrap();
+		assert_eq!(capped.len(), MAX_ENTITIES);
 	}
 }

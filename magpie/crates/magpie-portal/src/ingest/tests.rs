@@ -532,3 +532,65 @@ fn telemetry_omits_secret_attributes_and_secret_status_messages_while_keeping_to
 	assert!(omitted.iter().any(|v| v == "x-api-key"));
 	assert!(omitted.iter().any(|v| v == "statusMessage"));
 }
+
+#[test]
+fn telemetry_handles_overflow_case_insensitive_content_secret_values_and_oversized_ids() {
+	let state = state(TOKEN);
+	let huge_hex = "a".repeat(200);
+	let body = json_logs(
+		"claude-code",
+		json!([{
+			"timeUnixNano": "1790000000000000000",
+			"traceId": huge_hex,
+			"spanId": huge_hex,
+			"attributes": [
+				{ "key": "event.name", "value": { "stringValue": "api_request" } },
+				{ "key": "input_tokens", "value": { "stringValue": "18446744073709551615" } },
+				{ "key": "cache_read_tokens", "value": { "intValue": "50" } },
+				{ "key": "PROMPT", "value": { "stringValue": "top secret prompt" } },
+				{ "key": "cli.flag", "value": { "stringValue": "using AKIAIOSFODNN7EXAMPLE in flag" } },
+				{ "key": "nested.meta", "value": { "kvlistValue": { "values": [
+					{ "key": "note", "value": { "stringValue": "sk-ant-api03-1234567890abcdefghijklmnop" } }
+				] } } }
+			]
+		}]),
+	);
+	let response = receive(
+		&state,
+		&headers(TOKEN, "application/json"),
+		body.to_string().as_bytes(),
+		Signal::Log,
+	);
+	assert_eq!(response.status(), StatusCode::OK);
+	let events = telemetry(&state);
+	assert_eq!(events.len(), 1);
+	let ev = &events[0];
+	assert_eq!(ev.telemetry.input_tokens, Some(u64::MAX));
+	assert!(ev.telemetry.trace_id.is_empty());
+	assert!(ev.telemetry.span_id.is_empty());
+	let stored = serde_json::to_string(ev).unwrap();
+	assert!(!stored.contains("top secret prompt"));
+	assert!(!stored.contains("AKIAIOSFODNN7EXAMPLE"));
+	assert!(!stored.contains("sk-ant-api03"));
+	let omitted = ev.detail["contentOmitted"].as_array().unwrap();
+	assert!(omitted.iter().any(|v| v == "PROMPT"));
+	assert!(omitted.iter().any(|v| v == "cli.flag"));
+	assert!(omitted.iter().any(|v| v == "nested.meta"));
+}
+
+#[test]
+fn telemetry_rejects_batches_exceeding_record_limit() {
+	let state = state(TOKEN);
+	let records: Vec<Value> = (0..=MAX_RECORDS)
+		.map(|_| json!({ "timeUnixNano": "1790000000000000000" }))
+		.collect();
+	let body = json_logs("claude-code", Value::Array(records));
+	let response = receive(
+		&state,
+		&headers(TOKEN, "application/json"),
+		body.to_string().as_bytes(),
+		Signal::Log,
+	);
+	assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+	assert!(telemetry(&state).is_empty());
+}
