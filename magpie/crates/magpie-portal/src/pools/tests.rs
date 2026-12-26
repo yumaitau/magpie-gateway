@@ -865,3 +865,43 @@ async fn pool_names_are_unique_and_only_owners_delete_pools() {
 	);
 	save(&outsider, None, "Team").unwrap();
 }
+
+#[test]
+fn cooldown_clamps_extreme_upstream_headers_and_sanitises_beta_header() {
+	let now = 1_700_000_000i64;
+	let mut headers = HeaderMap::new();
+	headers.insert(
+		"anthropic-ratelimit-unified-status",
+		"rejected".parse().unwrap(),
+	);
+	headers.insert(
+		"anthropic-ratelimit-unified-reset",
+		"9999999999999".parse().unwrap(),
+	);
+	assert_eq!(cooldown(&headers, now, false), now + 604_800);
+
+	headers.insert("anthropic-ratelimit-unified-reset", "NaN".parse().unwrap());
+	assert_eq!(cooldown(&headers, now, false), now + 60);
+
+	let mut retry = HeaderMap::new();
+	retry.insert(
+		header::RETRY_AFTER,
+		"Wed, 21 Oct 2099 07:28:00 GMT".parse().unwrap(),
+	);
+	assert_eq!(cooldown(&retry, now, true), now + 604_800);
+
+	assert_eq!(
+		sanitised_anthropic_beta(Some(
+			&"prompt-caching-2024-07-31, bad token!, fine_beta"
+				.parse()
+				.unwrap()
+		)),
+		"prompt-caching-2024-07-31,fine_beta"
+	);
+
+	let mut buf = "a".repeat(40_000);
+	buf.push_str("\u{1F985}tail");
+	trim_rolling_window(&mut buf, 32 * 1024, 16 * 1024);
+	assert!(buf.len() <= 16 * 1024);
+	assert!(buf.ends_with("\u{1F985}tail"));
+}

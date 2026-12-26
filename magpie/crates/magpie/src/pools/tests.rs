@@ -351,3 +351,29 @@ fn deleting_a_pool_waits_for_leases_and_removes_members_and_keys() {
 			.is_none()
 	);
 }
+#[test]
+fn removing_subscription_waits_for_leases_and_rejects_missing_id() {
+	let store = setup();
+	store
+		.save_pool_subscription(&member("a", "claude", 1), "a", "owner")
+		.unwrap();
+	let now = chrono::Utc::now().timestamp();
+	let (_, lease) = store
+		.claim_pool_subscription("pool", "claude", "model", &[], now)
+		.unwrap()
+		.unwrap();
+	assert!(
+		store
+			.remove_pool_subscription("a", "pool", "owner")
+			.is_err()
+	);
+	store.release_pool_lease(&lease).unwrap();
+	store
+		.remove_pool_subscription("a", "pool", "owner")
+		.unwrap();
+	assert!(
+		store
+			.remove_pool_subscription("a", "pool", "owner")
+			.is_err()
+	);
+}

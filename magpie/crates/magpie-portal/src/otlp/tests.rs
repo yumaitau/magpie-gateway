@@ -62,6 +62,20 @@ fn configuration_follows_the_standard_exporter_variables() {
 		.unwrap(),
 		None
 	);
+	assert!(
+		configure(env(&[(
+			"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+			"file:///etc/passwd"
+		)]))
+		.is_err()
+	);
+	assert!(
+		configure(env(&[
+			("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example"),
+			("OTEL_EXPORTER_OTLP_HEADERS", "x-bad=one%0d%0ainjected"),
+		]))
+		.is_err()
+	);
 }
 
 #[test]

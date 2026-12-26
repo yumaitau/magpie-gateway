@@ -226,9 +226,29 @@ impl Store {
 	pub fn remove_pool_subscription(&self, id: &str, pool_id: &str, actor: &str) -> Result<()> {
 		let tx = self.conn.unchecked_transaction()?;
 		self.conn.execute(
+			"DELETE FROM pool_leases WHERE expires_at<=?1",
+			[chrono::Utc::now().timestamp()],
+		)?;
+		if self.conn.query_row(
+			"SELECT COUNT(*) FROM pool_leases WHERE subscription_id=?1",
+			[id],
+			|r| r.get::<_, i64>(0),
+		)? > 0
+		{
+			return Err(crate::Error::Msg(
+				"Wait for active requests before removing this subscription.".into(),
+			));
+		}
+		let deleted = self.conn.execute(
 			"DELETE FROM pool_subscriptions WHERE id=?1 AND pool_id=?2",
 			params![id, pool_id],
 		)?;
+		if deleted == 0 {
+			return Err(crate::Error::Msg("Subscription not found.".into()));
+		}
+		self
+			.conn
+			.execute("DELETE FROM pool_leases WHERE subscription_id=?1", [id])?;
 		self.pool_audit(actor, "subscription removed", id)?;
 		tx.commit()?;
 		Ok(())

@@ -517,7 +517,7 @@ async fn set_mode(
 		.store
 		.lock()
 		.expect("db")
-		.set_guardrail_mode(mode, &session.email)
+		.set_guardrail_mode(mode, session_actor(&session))
 	{
 		Ok(()) => Json(json!({ "mode": mode })).into_response(),
 		Err(_) => json_error(
@@ -562,6 +562,9 @@ async fn set_cohort_enforcement(
 		let mut access = store
 			.access_control()?
 			.ok_or_else(|| magpie::Error::Msg("Access controls are unavailable.".into()))?;
+		if !access.allows(&session, Permission::ChangeEnforcement) {
+			return Err(magpie::Error::Forbidden);
+		}
 		let updated = {
 			let group = access
 				.groups
@@ -579,12 +582,21 @@ async fn set_cohort_enforcement(
 				"trafficNames": group.traffic_names,
 			})
 		};
-		store.set_access_control(&access, &session.email)?;
+		access.validate()?;
+		store.set_access_control(&access, session_actor(&session))?;
 		Ok(updated)
 	})();
 	match result {
 		Ok(updated) => Json(updated).into_response(),
-		Err(error) => json_error(StatusCode::BAD_REQUEST, error.to_string()),
+		Err(magpie::Error::Forbidden) => json_error(
+			StatusCode::FORBIDDEN,
+			"Your role cannot change enforcement mode.",
+		),
+		Err(magpie::Error::Msg(message)) => json_error(StatusCode::BAD_REQUEST, message),
+		Err(_) => json_error(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not update group enforcement.",
+		),
 	}
 }
 
@@ -623,11 +635,12 @@ async fn set_kill_switch(
 		global: body.global,
 		agents: agents.clone(),
 	};
+	let actor = session_actor(&session);
 	if save_revision(
 		&state,
 		"kill",
 		"global",
-		&session.email,
+		actor,
 		serde_json::to_value(&kill).unwrap_or(json!({})),
 		false,
 	)
@@ -645,16 +658,7 @@ async fn set_kill_switch(
 	} else {
 		"Kill switches cleared"
 	};
-	let _ = record_audit(
-		&state,
-		"policy",
-		&session.email,
-		"",
-		"",
-		"",
-		"allow",
-		reason,
-	);
+	let _ = record_audit(&state, "policy", actor, "", "", "", "allow", reason);
 	Json(json!({ "global": kill.global, "agents": kill.agents })).into_response()
 }
 
@@ -696,11 +700,12 @@ async fn update_settings(
 			format!("Presidio analyser URL is invalid: {msg}"),
 		);
 	}
+	let actor = session_actor(&session);
 	let next_body = json!({
 		"sovereignMode": body.sovereign_mode,
 		"telemetryEnabled": body.telemetry_enabled,
 		"presidioAnalyzerUrl": presidio,
-		"capturePayloads": false,
+		"capturePayloads": current.capture_payloads,
 		"retentionDays": body.retention_days,
 		"requireApproval": current.require_approval,
 		"approvedProtected": current.approved_protected,
@@ -709,7 +714,7 @@ async fn update_settings(
 		&state,
 		"settings",
 		"global",
-		&session.email,
+		actor,
 		next_body,
 		current.require_approval,
 	) {
@@ -718,7 +723,7 @@ async fn update_settings(
 			let _ = record_audit(
 				&state,
 				"policy",
-				&session.email,
+				actor,
 				"",
 				"",
 				"",
@@ -785,6 +790,7 @@ async fn apply_preset(
 	let mut pending_approval: Vec<String> = Vec::new();
 	let mut skipped_pending: Vec<String> = Vec::new();
 
+	let actor = session_actor(&session);
 	// 1. Guardrail mode (runtime setting, takes effect immediately and is audited atomically).
 	if settings.guardrail_mode != preset.mode {
 		if state
@@ -792,7 +798,7 @@ async fn apply_preset(
 			.store
 			.lock()
 			.expect("db")
-			.set_guardrail_mode(preset.mode, &session.email)
+			.set_guardrail_mode(preset.mode, actor)
 			.is_err()
 		{
 			return json_error(
@@ -832,7 +838,7 @@ async fn apply_preset(
 				"sovereignMode": preset.sovereign_mode,
 				"telemetryEnabled": preset.telemetry_enabled,
 				"presidioAnalyzerUrl": settings.presidio_analyzer_url,
-				"capturePayloads": false,
+				"capturePayloads": settings.capture_payloads,
 				"retentionDays": preset.retention_days,
 				"requireApproval": settings.require_approval,
 				"approvedProtected": settings.approved_protected,
@@ -841,7 +847,7 @@ async fn apply_preset(
 				&store,
 				"settings",
 				"global",
-				&session.email,
+				actor,
 				next_body,
 				settings.require_approval,
 			) {
@@ -886,7 +892,7 @@ async fn apply_preset(
 			&store,
 			"dlp_rule",
 			&updated.id,
-			&session.email,
+			actor,
 			json!(updated),
 			settings.require_approval,
 		) {
@@ -911,7 +917,7 @@ async fn apply_preset(
 
 	let _ = store.append_audit(&AuditEvent::new(
 		"policy",
-		&session.email,
+		actor,
 		"",
 		"",
 		"",
@@ -953,10 +959,11 @@ async fn list_approvals(State(state): State<AppState>, headers: HeaderMap) -> Re
 	let approval_docs = store.list_documents("approval").unwrap_or_default();
 	drop(store);
 
+	let actor = session_actor(&session);
 	let revisions: Vec<Value> = pending_revisions
 		.into_iter()
 		.map(|rev| {
-			let is_own = session.email.trim().eq_ignore_ascii_case(rev.actor.trim());
+			let is_own = actor.trim().eq_ignore_ascii_case(rev.actor.trim());
 			let cannot_reason = if !can_approve {
 				Some("Requires the Approve permission.")
 			} else if is_own {
@@ -990,9 +997,11 @@ async fn list_approvals(State(state): State<AppState>, headers: HeaderMap) -> Re
 			let is_pending = approval.status == ApprovalStatus::Pending;
 			let is_expired = chrono::NaiveDate::parse_from_str(&approval.expires_on, "%Y-%m-%d")
 				.is_ok_and(|expiry| expiry < today);
-			let is_own = doc.updated_by.eq_ignore_ascii_case(&session.email)
-				|| approval.business_owner.eq_ignore_ascii_case(&session.email)
-				|| approval.business_owner.eq_ignore_ascii_case(&session.name);
+			let is_own = doc.updated_by.eq_ignore_ascii_case(actor)
+				|| (!session.email.is_empty()
+					&& approval.business_owner.eq_ignore_ascii_case(&session.email))
+				|| (!session.name.is_empty()
+					&& approval.business_owner.eq_ignore_ascii_case(&session.name));
 			let cannot_reason = if !is_pending {
 				None
 			} else if !can_approve {
@@ -1052,9 +1061,16 @@ async fn decide_revision(
 	let Some(mut revision) = store.get_revision(&id).ok().flatten() else {
 		return json_error(StatusCode::NOT_FOUND, "No such pending revision.");
 	};
+	let actor = session_actor(&session);
 	match body.decision.as_str() {
 		"approve" => {
-			if let Err(error) = magpie::change::approve(&mut revision, &session.email) {
+			if revision.status != magpie::change::RevisionStatus::Pending {
+				return json_error(
+					StatusCode::CONFLICT,
+					"Only a pending revision can be approved.",
+				);
+			}
+			if let Err(error) = magpie::change::approve(&mut revision, actor) {
 				return json_error(StatusCode::FORBIDDEN, error.to_string());
 			}
 			let current = match store.get_document(&revision.kind, &revision.doc_id) {
@@ -1080,7 +1096,7 @@ async fn decide_revision(
 				}
 				let _ = store.append_audit(&AuditEvent::new(
 					"policy",
-					&session.email,
+					actor,
 					"",
 					"",
 					"",
@@ -1100,7 +1116,7 @@ async fn decide_revision(
 				body: revision.after.clone(),
 				revision: next_revision,
 				updated_at: Utc::now().to_rfc3339(),
-				updated_by: session.email.clone(),
+				updated_by: actor.to_string(),
 				active: true,
 			};
 			if store
@@ -1116,7 +1132,7 @@ async fn decide_revision(
 			let _ = record_audit(
 				&state,
 				"policy",
-				&session.email,
+				actor,
 				"",
 				&revision.doc_id,
 				"",
@@ -1126,7 +1142,7 @@ async fn decide_revision(
 			Json(json!({ "id": revision.id, "status": "active" })).into_response()
 		},
 		"reject" => {
-			if let Err(error) = magpie::change::reject(&mut revision, &session.email) {
+			if let Err(error) = magpie::change::reject(&mut revision, actor) {
 				return json_error(StatusCode::CONFLICT, error.to_string());
 			}
 			if store.update_revision(&revision).is_err() {
@@ -1139,7 +1155,7 @@ async fn decide_revision(
 			let _ = record_audit(
 				&state,
 				"policy",
-				&session.email,
+				actor,
 				"",
 				&revision.doc_id,
 				"",
@@ -1175,6 +1191,7 @@ async fn decide_item_approval(
 			"Only an active pending request can be decided.",
 		);
 	}
+	let actor = session_actor(&session);
 	match body.decision.as_str() {
 		"approve" => {
 			if magpie::approvals::validate(&approval).is_err()
@@ -1186,9 +1203,10 @@ async fn decide_item_approval(
 					"Correct the request and expiry before approving it.",
 				);
 			}
-			if doc.updated_by.eq_ignore_ascii_case(&session.email)
-				|| approval.business_owner.eq_ignore_ascii_case(&session.email)
-				|| approval.business_owner.eq_ignore_ascii_case(&session.name)
+			if doc.updated_by.eq_ignore_ascii_case(actor)
+				|| (!session.email.is_empty()
+					&& approval.business_owner.eq_ignore_ascii_case(&session.email))
+				|| (!session.name.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.name))
 			{
 				return json_error(
 					StatusCode::FORBIDDEN,
@@ -1199,7 +1217,7 @@ async fn decide_item_approval(
 			let mut updated = doc;
 			updated.body = serde_json::to_value(&approval).unwrap_or(json!({}));
 			updated.revision += 1;
-			updated.updated_by = session.email.clone();
+			updated.updated_by = actor.to_string();
 			updated.updated_at = Utc::now().to_rfc3339();
 			if store.put_document(&updated).is_err() {
 				return json_error(
@@ -1219,7 +1237,7 @@ async fn decide_item_approval(
 					}),
 					revision: 1,
 					updated_at: Utc::now().to_rfc3339(),
-					updated_by: session.email.clone(),
+					updated_by: actor.to_string(),
 					active: true,
 				});
 			}
@@ -1230,11 +1248,11 @@ async fn decide_item_approval(
 				&state,
 				"policy",
 				"approved-tools",
-				&session.email,
+				actor,
 				json!({ "cel": cel }),
 				false,
 			);
-			let _ = record_approval_audit(&state, &session.email, &approval, "allow", "approved");
+			let _ = record_approval_audit(&state, actor, &approval, "allow", "approved");
 			Json(json!({ "id": id, "status": "approved" })).into_response()
 		},
 		"reject" => {
@@ -1242,7 +1260,7 @@ async fn decide_item_approval(
 			let mut updated = doc;
 			updated.body = serde_json::to_value(&approval).unwrap_or(json!({}));
 			updated.revision += 1;
-			updated.updated_by = session.email.clone();
+			updated.updated_by = actor.to_string();
 			updated.updated_at = Utc::now().to_rfc3339();
 			if store.put_document(&updated).is_err() {
 				return json_error(
@@ -1251,13 +1269,7 @@ async fn decide_item_approval(
 				);
 			}
 			drop(store);
-			let _ = record_approval_audit(
-				&state,
-				&session.email,
-				&approval,
-				"reject",
-				"approval rejected",
-			);
+			let _ = record_approval_audit(&state, actor, &approval, "reject", "approval rejected");
 			Json(json!({ "id": id, "status": "rejected" })).into_response()
 		},
 		_ => json_error(StatusCode::BAD_REQUEST, "Choose approve or reject."),
@@ -1312,11 +1324,12 @@ async fn submit_approval(
 		return json_error(StatusCode::BAD_REQUEST, error.to_string());
 	}
 	let id = approval.id.clone();
+	let actor = session_actor(&session);
 	if save_revision(
 		&state,
 		"approval",
 		&id,
-		&session.email,
+		actor,
 		serde_json::to_value(&approval).unwrap_or(json!({})),
 		false,
 	)
@@ -1327,6 +1340,6 @@ async fn submit_approval(
 			"Could not save approval request.",
 		);
 	}
-	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "queued");
+	let _ = record_approval_audit(&state, actor, &approval, "allow", "queued");
 	Json(json!({ "id": id, "status": "pending" })).into_response()
 }

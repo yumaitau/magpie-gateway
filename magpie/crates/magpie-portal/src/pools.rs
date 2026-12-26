@@ -364,7 +364,13 @@ fn mutate(
 			owned_pool(&pool_id)?;
 			store
 				.remove_pool_subscription(&id, &pool_id, &session.subject)
-				.map_err(db_error)?;
+				.map_err(|error| match error {
+					magpie::Error::Msg(message) if message == "Subscription not found." => {
+						fail(StatusCode::NOT_FOUND, &message)
+					},
+					magpie::Error::Msg(message) => fail(StatusCode::BAD_REQUEST, &message),
+					other => db_error(other),
+				})?;
 			Ok(json!({"ok":true}))
 		},
 		Change::IssueKey {
@@ -455,8 +461,8 @@ fn mutate(
 }
 
 fn valid_name(name: &str) -> Result<(), &'static str> {
-	if name.trim().is_empty() || name.len() > 100 {
-		Err("Use a name of 1–100 bytes.")
+	if name.trim().is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+		Err("Use a name of 1–100 bytes without control characters.")
 	} else {
 		Ok(())
 	}
@@ -1080,10 +1086,7 @@ async fn forward(
 				.json(&body);
 			if provider == "claude" {
 				request = request.header("anthropic-version", "2023-06-01");
-				let beta = headers
-					.get("anthropic-beta")
-					.and_then(|h| h.to_str().ok())
-					.unwrap_or("");
+				let beta = sanitised_anthropic_beta(headers.get("anthropic-beta"));
 				request = request.header(
 					"anthropic-beta",
 					format!(
@@ -1344,14 +1347,49 @@ fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
 	};
 	Some(buffer.drain(..end).collect())
 }
-fn sse_value(frame: &[u8]) -> Option<Value> {
-	let data = frame
+fn sse_data_text(frame: &[u8]) -> String {
+	frame
 		.split(|b| *b == b'\n')
 		.filter_map(|line| line.strip_prefix(b"data:"))
 		.map(|line| String::from_utf8_lossy(line).trim().to_string())
 		.collect::<Vec<_>>()
-		.join("\n");
-	serde_json::from_str(&data).ok()
+		.join("\n")
+}
+fn sse_value(frame: &[u8]) -> Option<Value> {
+	serde_json::from_str(&sse_data_text(frame)).ok()
+}
+
+fn sanitised_anthropic_beta(value: Option<&header::HeaderValue>) -> String {
+	let Some(raw) = value.and_then(|h| h.to_str().ok()) else {
+		return String::new();
+	};
+	raw
+		.split(',')
+		.map(str::trim)
+		.filter(|token| {
+			!token.is_empty()
+				&& token.len() <= 64
+				&& token
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+		})
+		.take(16)
+		.collect::<Vec<_>>()
+		.join(",")
+}
+
+/// Keep a bounded UTF-8 suffix window for streaming DLP inspection so very long
+/// streams cannot trigger quadratic re-scanning while still catching tokens split
+/// across adjacent chunks.
+fn trim_rolling_window(text: &mut String, max_bytes: usize, keep_bytes: usize) {
+	if text.len() <= max_bytes {
+		return;
+	}
+	let mut start = text.len().saturating_sub(keep_bytes);
+	while start < text.len() && !text.is_char_boundary(start) {
+		start += 1;
+	}
+	text.drain(..start);
 }
 
 /// Check complete SSE frames and accumulated deltas before forwarding them.
@@ -1389,7 +1427,7 @@ fn guarded_stream(
 				return None;
 			}
 			if let Some(frame) = take_sse_frame(&mut p.buffer) {
-				if let Some(event) = sse_value(&frame) {
+				let inspect = if let Some(event) = sse_value(&frame) {
 					add_usage(&mut p.completion.telemetry, &event);
 					let delta = event["delta"]
 						.as_str()
@@ -1398,32 +1436,40 @@ fn guarded_stream(
 						.or_else(|| event["delta"]["thinking"].as_str());
 					if let Some(delta) = delta {
 						p.text.push_str(delta);
+						trim_rolling_window(&mut p.text, 32 * 1024, 16 * 1024);
 					}
-					let text = if delta.is_some() {
+					if delta.is_some() {
 						p.text.clone()
 					} else {
 						inspection_text(&event)
-					};
-					if !text.is_empty() {
-						let outcome =
-							run_decision_recorded(&p.state, &p.headers, &text, Phase::Response, None, false)
-								.await;
-						// Record a repeated streaming decision once, instead of per token.
-						let signature = format!("{}:{}", outcome.audit.detail["wouldAction"], outcome.reason);
-						if p.audited.insert(signature) {
-							let _ = p
-								.state
-								.inner
-								.store
-								.lock()
-								.expect("db")
-								.append_audit(&outcome.audit);
-						}
-						if !matches!(outcome.action, Action::Allow | Action::Log) {
-							p.ended = true;
-							let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"code\":\"permission_error\",\"message\":\"Magpie governance blocked the provider response.\"}}\n\n";
-							return Some((Ok(axum::body::Bytes::from(error)), p));
-						}
+					}
+				} else {
+					let raw = sse_data_text(&frame);
+					if raw.is_empty() || raw == "[DONE]" {
+						String::new()
+					} else {
+						raw
+					}
+				};
+				if !inspect.is_empty() {
+					let outcome =
+						run_decision_recorded(&p.state, &p.headers, &inspect, Phase::Response, None, false)
+							.await;
+					// Record a repeated streaming decision once, instead of per token.
+					let signature = format!("{}:{}", outcome.audit.detail["wouldAction"], outcome.reason);
+					if p.audited.insert(signature) {
+						let _ = p
+							.state
+							.inner
+							.store
+							.lock()
+							.expect("db")
+							.append_audit(&outcome.audit);
+					}
+					if !matches!(outcome.action, Action::Allow | Action::Log) {
+						p.ended = true;
+						let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"code\":\"permission_error\",\"message\":\"Magpie governance blocked the provider response.\"}}\n\n";
+						return Some((Ok(axum::body::Bytes::from(error)), p));
 					}
 				}
 				return Some((Ok(axum::body::Bytes::from(frame)), p));
@@ -1479,12 +1525,15 @@ fn refresh_failed(state: &AppState, id: &str, error: RefreshError) {
 }
 
 fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
+	const MAX_COOLDOWN_SECS: i64 = 604_800;
 	let number = |name: &str| {
 		headers
 			.get(name)
 			.and_then(|v| v.to_str().ok())
 			.and_then(|s| s.parse::<f64>().ok())
+			.filter(|n| n.is_finite())
 	};
+	let clamp_epoch = |epoch: i64| epoch.clamp(now + 1, now + MAX_COOLDOWN_SECS);
 	let mut reset = 0;
 	for window in ["primary", "secondary"] {
 		if number(&format!("x-codex-{window}-used-percent")).is_some_and(|n| n >= 100.) {
@@ -1492,7 +1541,7 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 				now
 					+ number(&format!("x-codex-{window}-reset-after-seconds"))
 						.unwrap_or(60.)
-						.clamp(1., 604800.) as i64,
+						.clamp(1., MAX_COOLDOWN_SECS as f64) as i64,
 			);
 		}
 	}
@@ -1501,7 +1550,7 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 		if headers.get(status).is_some_and(|h| h == "rejected") {
 			reset = reset.max(
 				number(&format!("anthropic-ratelimit-unified-{window}-reset"))
-					.map(|n| n as i64)
+					.map(|n| clamp_epoch(n as i64))
 					.unwrap_or(now + 60),
 			);
 		}
@@ -1512,7 +1561,7 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 	{
 		reset = reset.max(
 			number("anthropic-ratelimit-unified-reset")
-				.map(|n| n as i64)
+				.map(|n| clamp_epoch(n as i64))
 				.unwrap_or(now + 60),
 		);
 	}
@@ -1523,11 +1572,11 @@ fn cooldown(headers: &HeaderMap, now: i64, limited: bool) -> i64 {
 			.and_then(|s| {
 				s.parse::<i64>()
 					.ok()
-					.map(|n| now + n.clamp(1, 604800))
+					.map(|n| now + n.clamp(1, MAX_COOLDOWN_SECS))
 					.or_else(|| {
 						chrono::DateTime::parse_from_rfc2822(s)
 							.ok()
-							.map(|d| d.timestamp())
+							.map(|d| clamp_epoch(d.timestamp()))
 					})
 			})
 			.unwrap_or(now + 60);

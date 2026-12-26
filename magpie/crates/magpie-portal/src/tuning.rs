@@ -124,7 +124,11 @@ fn apply_draft(state: &AppState, mut rule: DlpRule, draft: &Draft) -> Result<Dlp
 		.exceptions
 		.retain(|e| !draft.remove_exceptions.contains(&e.id));
 	if !draft.exact_value.is_empty() {
-		if draft.exception_label.trim().is_empty() || draft.exception_label.contains(&draft.exact_value)
+		if draft.exception_label.trim().is_empty()
+			|| draft
+				.exception_label
+				.to_lowercase()
+				.contains(&draft.exact_value.to_lowercase())
 		{
 			return Err(error(
 				StatusCode::BAD_REQUEST,
@@ -263,19 +267,13 @@ pub(super) async fn save(
 			"The active rule changed. Reload it and try again.",
 		);
 	}
-	match save_revision_in_store(
-		&store,
-		"dlp_rule",
-		&after.id,
-		&session.email,
-		json!(after),
-		approval,
-	) {
+	let actor = session_actor(&session);
+	match save_revision_in_store(&store, "dlp_rule", &after.id, actor, json!(after), approval) {
 		Ok(status) => {
 			let pending = status == magpie::change::RevisionStatus::Pending;
 			let _ = store.append_audit(&AuditEvent::new(
 				"policy",
-				&session.email,
+				actor,
 				"",
 				"",
 				"",

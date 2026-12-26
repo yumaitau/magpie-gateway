@@ -186,7 +186,7 @@ async fn rotate_scim_token(State(state): State<AppState>, headers: HeaderMap) ->
 		.store
 		.lock()
 		.expect("db")
-		.set_scim_token_override(&token, &session.email)
+		.set_scim_token_override(&token, session_actor(&session))
 		.is_err()
 	{
 		return json_error(
@@ -296,12 +296,16 @@ async fn map_scim_group(
 	let Some(scim_group) = scim_group else {
 		return json_error(StatusCode::NOT_FOUND, "Synced SCIM group not found.");
 	};
-	let display = scim_group
+	let display_raw = scim_group
 		.get("displayName")
 		.and_then(Value::as_str)
 		.unwrap_or("Entra group")
-		.trim()
-		.to_string();
+		.trim();
+	let display: String = if display_raw.is_empty() {
+		"Entra group".into()
+	} else {
+		display_raw.chars().take(100).collect()
+	};
 	let external_id = scim_group
 		.get("externalId")
 		.and_then(Value::as_str)
@@ -327,8 +331,9 @@ async fn map_scim_group(
 	let group_id = if slug.is_empty() {
 		let fallback: String = body
 			.scim_group_id
+			.to_ascii_lowercase()
 			.chars()
-			.filter(|c| c.is_ascii_alphanumeric())
+			.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 			.take(8)
 			.collect();
 		if fallback.is_empty() {
@@ -345,6 +350,9 @@ async fn map_scim_group(
 		let mut access = store
 			.access_control()?
 			.ok_or_else(|| magpie::Error::Msg("Access controls unavailable.".into()))?;
+		if !access.allows(&session, Permission::ManageAccess) {
+			return Err(magpie::Error::Forbidden);
+		}
 		if !access.roles.iter().any(|r| r.id == body.role_id) {
 			return Err(magpie::Error::Msg("Choose an existing role.".into()));
 		}
@@ -377,12 +385,21 @@ async fn map_scim_group(
 				enforcement: eff_enforcement,
 			});
 		}
-		store.set_access_control(&access, &session.email)?;
+		access.validate()?;
+		store.set_access_control(&access, session_actor(&session))?;
 		Ok(json!({ "id": group_id, "name": display, "identityGroups": claim_ids }))
 	})();
 	match result {
 		Ok(v) => Json(v).into_response(),
-		Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+		Err(magpie::Error::Forbidden) => json_error(
+			StatusCode::FORBIDDEN,
+			"Your role cannot manage access controls.",
+		),
+		Err(magpie::Error::Msg(message)) => json_error(StatusCode::BAD_REQUEST, message),
+		Err(_) => json_error(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not map SCIM group.",
+		),
 	}
 }
 
@@ -413,7 +430,7 @@ fn parse_range(q: &EvidenceQuery) -> Result<ParsedRange, String> {
 	} else {
 		let d = NaiveDate::parse_from_str(q.to.trim(), "%Y-%m-%d")
 			.map_err(|_| "To date must use YYYY-MM-DD format.".to_string())?;
-		Some(Utc.from_utc_datetime(&d.and_hms_opt(23, 59, 59).unwrap()))
+		Some(Utc.from_utc_datetime(&d.and_hms_nano_opt(23, 59, 59, 999_999_999).unwrap()))
 	};
 	if let (Some(a), Some(b)) = (from, to)
 		&& a > b
@@ -530,7 +547,7 @@ async fn evidence_csv(
 	let _ = record_audit(
 		&state,
 		"audit",
-		&session.email,
+		session_actor(&session),
 		"",
 		"",
 		"",
@@ -583,7 +600,7 @@ async fn evidence_pdf(
 	let _ = record_audit(
 		&state,
 		"audit",
-		&session.email,
+		session_actor(&session),
 		"",
 		"",
 		"",
@@ -645,7 +662,7 @@ async fn evidence_pack_json(
 	let payload = json!({
 		"schema": "magpie.assurance-pack.v1",
 		"generatedAt": Utc::now().to_rfc3339(),
-		"generatedBy": session.email,
+		"generatedBy": session_actor(&session),
 		"period": { "label": period_label, "from": query.from, "to": query.to },
 		"disclaimer": "Every framework mapping is labelled direct or interpretive. A gateway alone does not satisfy ISM, Essential Eight, or agency accountability obligations.",
 		"posture": {
@@ -691,7 +708,7 @@ async fn evidence_pack_json(
 	let _ = record_audit(
 		&state,
 		"audit",
-		&session.email,
+		session_actor(&session),
 		"",
 		"",
 		"",
@@ -716,4 +733,31 @@ async fn evidence_pack_json(
 		serde_json::to_string_pretty(&envelope).unwrap_or_default(),
 	)
 		.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parse_range_includes_subsecond_end_of_day_and_rejects_inverted_dates() {
+		let (_, to, label) = parse_range(&EvidenceQuery {
+			from: "2026-10-01".into(),
+			to: "2026-10-31".into(),
+		})
+		.unwrap();
+		assert_eq!(label, "2026-10-01 to 2026-10-31");
+		let end = to.unwrap();
+		let late = chrono::DateTime::parse_from_rfc3339("2026-10-31T23:59:59.500Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		assert!(late <= end);
+		assert!(
+			parse_range(&EvidenceQuery {
+				from: "2026-11-01".into(),
+				to: "2026-10-31".into(),
+			})
+			.is_err()
+		);
+	}
 }

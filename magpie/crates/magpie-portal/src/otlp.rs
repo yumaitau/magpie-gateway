@@ -24,6 +24,7 @@ pub fn configure(env: impl Fn(&str) -> Option<String>) -> Result<Option<Exporter
 		(None, Some(base)) => format!("{}/v1/logs", base.trim().trim_end_matches('/')),
 		(None, None) => return Ok(None),
 	};
+	validate_http_url(&endpoint).map_err(|msg| format!("OTLP endpoint is invalid: {msg}"))?;
 	let protocol =
 		var("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL").or_else(|| var("OTEL_EXPORTER_OTLP_PROTOCOL"));
 	if protocol.is_some_and(|p| p.trim() != "http/json") {
@@ -39,7 +40,13 @@ pub fn configure(env: impl Fn(&str) -> Option<String>) -> Result<Option<Exporter
 			let (name, value) = pair
 				.split_once('=')
 				.ok_or("OTLP headers must be name=value pairs.")?;
-			Ok((name.trim().to_string(), percent_decode(value.trim())?))
+			let name = name.trim();
+			let decoded = percent_decode(value.trim())?;
+			header::HeaderName::from_bytes(name.as_bytes())
+				.map_err(|_| "OTLP header names must be valid HTTP header names.")?;
+			header::HeaderValue::from_str(&decoded)
+				.map_err(|_| "OTLP header values must not contain control characters.")?;
+			Ok((name.to_string(), decoded))
 		})
 		.collect::<Result<_, &str>>()?;
 	Ok(Some(Exporter { endpoint, headers }))
