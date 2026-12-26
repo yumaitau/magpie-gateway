@@ -464,3 +464,71 @@ fn a_free_text_body_never_names_the_event() {
 	assert_eq!(name("a..b"), "log");
 	assert_eq!(name("rm -rf /tmp/x"), "log");
 }
+
+#[test]
+fn telemetry_omits_secret_attributes_and_secret_status_messages_while_keeping_token_counts() {
+	let state = state(TOKEN);
+	let mut s1 = span(
+		"anthropic.messages.create",
+		2,
+		vec![
+			s("gen_ai.provider.name", "anthropic"),
+			s("gen_ai.request.model", "claude-opus-5-5"),
+			kv("gen_ai.usage.input_tokens", Any::Int(150)),
+			kv("gen_ai.usage.output_tokens", Any::Int(25)),
+			s(
+				"http.request.header.authorization",
+				"Bearer sk-ant-secretvalue1234567890",
+			),
+			s("http.request.header.cookie", "magpie_session=rawcookie"),
+			s("client_secret", "never-log-me"),
+			s("x-api-key", "sk-live-secret"),
+		],
+	);
+	s1.status = Some(Status {
+		code: 2,
+		message: "upstream rejected Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890.sig".into(),
+	});
+	let body = Traces {
+		resource_spans: vec![ResourceSpans {
+			resource: Some(Resource {
+				attributes: vec![s("service.name", "claude-platform")],
+			}),
+			scope_spans: vec![ScopeSpans {
+				scope: Some(Scope {
+					name: "com.anthropic.claude-platform".into(),
+				}),
+				spans: vec![s1],
+			}],
+		}],
+	}
+	.encode_to_vec();
+	let response = receive(
+		&state,
+		&headers(TOKEN, "application/x-protobuf"),
+		&body,
+		Signal::Trace,
+	);
+	assert_eq!(response.status(), StatusCode::OK);
+	let events = telemetry(&state);
+	assert_eq!(events.len(), 1);
+	let ev = &events[0];
+	assert_eq!(ev.telemetry.input_tokens, Some(150));
+	assert_eq!(ev.telemetry.output_tokens, Some(25));
+	let stored = serde_json::to_string(ev).unwrap();
+	assert!(!stored.contains("sk-ant-secretvalue"));
+	assert!(!stored.contains("rawcookie"));
+	assert!(!stored.contains("never-log-me"));
+	assert!(!stored.contains("sk-live-secret"));
+	assert!(!stored.contains("eyJhbGciOiJIUzI1NiJ9"));
+	let omitted = ev.detail["contentOmitted"].as_array().unwrap();
+	assert!(
+		omitted
+			.iter()
+			.any(|v| v == "http.request.header.authorization")
+	);
+	assert!(omitted.iter().any(|v| v == "http.request.header.cookie"));
+	assert!(omitted.iter().any(|v| v == "client_secret"));
+	assert!(omitted.iter().any(|v| v == "x-api-key"));
+	assert!(omitted.iter().any(|v| v == "statusMessage"));
+}

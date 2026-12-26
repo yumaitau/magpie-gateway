@@ -19,9 +19,9 @@ pub(super) async fn overview(State(state): State<AppState>, headers: HeaderMap) 
 		})
 		.count();
 	let posture = if settings.guardrail_mode == guardrail::Mode::LogOnly {
-		"Trial — findings are logged; prompts and responses pass unchanged. No DLP redaction or residency blocking is being enforced."
+		"Trial: findings are logged; prompts and responses pass unchanged. No DLP redaction or residency blocking is being enforced."
 	} else {
-		"Enforcement — configured actions apply to traffic connected to Magpie guardrails."
+		"Enforcement: configured actions apply to traffic connected to Magpie guardrails."
 	};
 	let coverage = table(&["Identifier", "Detection and limits"], &[
         vec!["TFN".into(), "8/9-digit labelled candidates; Bower-compatible mod-11 heuristic for unlabelled candidates. Not ATO verification. Labelled candidates remain protected when a checksum fails.".into()],
@@ -34,7 +34,7 @@ pub(super) async fn overview(State(state): State<AppState>, headers: HeaderMap) 
     ]);
 	let mapping = table(&["Framework", "Magpie contribution", "Organisation responsibility"], &[
         vec!["Privacy Act / APPs 1, 3, 6".into(), "Per-detector actions, approvals and metadata-only decision audit support minimisation and accountable use.".into(), "Privacy impact assessment, lawful purpose, collection notices, consent where required, and privacy policy. Detector coverage is not a legal determination.".into()],
-        vec!["APP 8 — overseas disclosure".into(), "Australian region restrictions and destination approval can reduce unintended transfers when enforced.".into(), "Assess provider contracts, support access, subprocessors, training use and actual processing locations. An Australian region tag alone does not establish compliance.".into()],
+        vec!["APP 8: overseas disclosure".into(), "Australian region restrictions and destination approval can reduce unintended transfers when enforced.".into(), "Assess provider contracts, support access, subprocessors, training use and actual processing locations. An Australian region tag alone does not establish compliance.".into()],
         vec!["APPs 9 and 11 / TFN Rule".into(), "Identifier redaction or keyed pseudonyms, role restrictions and withheld raw values in decision findings.".into(), "Determine permitted handling of government identifiers; protect all storage, set justified retention, verify disposal and backups, and manage breach response. Pseudonyms can remain personal information.".into()],
         vec!["ISM 2159, 0585, 1959".into(), "Structured gateway decision records identify time, actor, model/tool, action and findings without copying prompt text.".into(), "Centralise required events, verify delivery and coverage, monitor incidents and evaluate the full system. Native MCP does not automatically call the separate Magpie MCP check API.".into()],
         vec!["ISM 1985, 1815, 1988".into(), "Audit permissions, application-level append-only records and a configurable retention setting.".into(), "Protect logs and backups from administrators, prove searchable retention and operating collection. A retention setting is not proof of 12 months of retained evidence.".into()],
@@ -49,11 +49,11 @@ pub(super) async fn overview(State(state): State<AppState>, headers: HeaderMap) 
 <h2>Control alignment</h2><p>These are interpretive mappings to support an assessment. They are not certification, legal advice or a claim that the deployment meets every requirement. PSPF obligations apply according to the entity and its contracts; they are not universal obligations for every Australian business.</p>{}
 <h2>Trial and rollout</h2><ol><li>Use synthetic test cases to confirm detector coverage and false positives.</li><li>Run a log-only trial with an approved cohort and monitor would-action findings. Sensitive data still reaches the configured destination in this mode.</li><li>Set actions per detector, review approvals and configure access groups.</li><li>Enforce one group in Settings and verify that group's traffic. Leave everyone else on trial until the results look right, then change the organisation default if the fallback itself should enforce.</li><li>Retain test evidence and review privacy, hosting, access and incident procedures with the organisation's privacy and security owners.</li></ol>
 <h2>Reference sources</h2><ul>
-<li><a href="https://www.oaic.gov.au/privacy/australian-privacy-principles/read-the-australian-privacy-principles">OAIC — Australian Privacy Principles</a></li>
-<li><a href="https://www.oaic.gov.au/privacy/privacy-guidance-for-organisations-and-government-agencies/handling-personal-information/the-privacy-tax-file-number-rule-2015-and-the-protection-of-tax-file-number-information">OAIC — Privacy (Tax File Number) Rule 2015</a></li>
-<li><a href="https://www.cyber.gov.au/ism/2026-09/guidelines-for-security-assurance">ASD — ISM September 2026, security assurance</a></li>
+<li><a href="https://www.oaic.gov.au/privacy/australian-privacy-principles/read-the-australian-privacy-principles">OAIC: Australian Privacy Principles</a></li>
+<li><a href="https://www.oaic.gov.au/privacy/privacy-guidance-for-organisations-and-government-agencies/handling-personal-information/the-privacy-tax-file-number-rule-2015-and-the-protection-of-tax-file-number-information">OAIC: Privacy (Tax File Number) Rule 2015</a></li>
+<li><a href="https://www.cyber.gov.au/ism/2026-09/guidelines-for-security-assurance">ASD: ISM September 2026, security assurance</a></li>
 <li><a href="https://www.protectivesecurity.gov.au/publications-library/pspf-annual-release-2026">PSPF Annual Release 2026</a> and <a href="https://www.stylemanual.gov.au/writing-and-designing-content/security-classifications-and-protective-markings">current protective markings guidance</a></li>
-<li><a href="https://github.com/jusso-dev/Bower/blob/main/docs/privacy/privacy-secret-engine.md">Bower — privacy engine design reference</a></li></ul><p class="muted small">Sources reviewed 11 October 2026. No detector calls an external identity verification service.</p>"#,
+<li><a href="https://github.com/jusso-dev/Bower/blob/main/docs/privacy/privacy-secret-engine.md">Bower: privacy engine design reference</a></li></ul><p class="muted small">Sources reviewed 11 October 2026. No detector calls an external identity verification service.</p>"#,
 		ui::esc(posture),
 		redact_count,
 		rules.len(),

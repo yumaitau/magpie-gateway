@@ -1548,7 +1548,7 @@ async fn dlp_page(
 			));
 		}
 		let effective = if !rule.enabled {
-			"Off — no findings or actions".to_string()
+			"Off: no findings or actions".to_string()
 		} else if mode == guardrail::Mode::LogOnly {
 			format!("Observe only · would {}", rule.action.as_str())
 		} else {
@@ -2254,8 +2254,8 @@ async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Res
 <form method="post" action="/settings/guardrail-mode">
 <label for="guardrail_mode">Guardrail mode</label>
 <select id="guardrail_mode" name="mode" aria-describedby="guardrail-mode-help" {}>
-<option value="log-only" {}>Log-only — record findings and allow traffic unchanged</option>
-<option value="enforce" {}>Enforcement — apply policy actions</option>
+<option value="log-only" {}>Log-only: record findings and allow traffic unchanged</option>
+<option value="enforce" {}>Enforcement: apply policy actions</option>
 </select>
 <p id="guardrail-mode-help">This is the fallback for people who are not in a group with its own setting, and for requests that do not name a person. It does not have to change everyone at once. Use the group settings below to enforce one group and leave the rest on trial. Log-only also makes kill switches log-only for people still on the trial. Authentication stays required.</p>
 <button type="submit" {}>Apply mode</button>
@@ -2268,7 +2268,7 @@ async fn settings_page(State(state): State<AppState>, headers: HeaderMap) -> Res
 <select id="sovereign" name="sovereign"><option value="true" {}>On</option><option value="false" {}>Off</option></select>
 <label for="telemetry">Telemetry and phone-home</label>
 <select id="telemetry" name="telemetry"><option value="false" {}>Off</option><option value="true" {}>On</option></select>
-<label for="presidio">Presidio analyzer URL</label>
+<label for="presidio">Presidio analyser URL</label>
 <input id="presidio" name="presidio" value="{}" placeholder="Leave empty to stay local">
 <label for="retention">Audit retention (days)</label>
 <input id="retention" name="retention" value="{}">

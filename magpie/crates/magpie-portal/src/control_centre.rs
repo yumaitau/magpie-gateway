@@ -126,7 +126,7 @@ const PRESETS: &[PresetSpec] = &[
 	},
 	PresetSpec {
 		id: "gov-official-sensitive",
-		name: "Government — OFFICIAL: Sensitive",
+		name: "Government: OFFICIAL: Sensitive",
 		audience: "Australian Government & agencies",
 		summary: "Enforce Australian Sovereign Mode, all Australian personal identifiers, credentials, and PSPF handling controls with a 365-day audit retention target and telemetry off.",
 		honest_note: "Supports ISM and DTA Responsible AI 2.0 controls on connected routes. Agencies still own endpoint controls, central SIEM retention, and impact assessments.",
@@ -138,7 +138,7 @@ const PRESETS: &[PresetSpec] = &[
 	},
 	PresetSpec {
 		id: "gov-protected",
-		name: "Government — PROTECTED",
+		name: "Government: PROTECTED",
 		audience: "High-assurance Australian Government",
 		summary: "Strictest posture: enforces Australian Sovereign Mode, blocks all Australian identifiers, secrets, protective markings, and handling caveats, and restricts PROTECTED traffic to explicitly approved Australian destinations.",
 		honest_note: "PROTECTED destinations must also be allow-listed via deployment configuration (MAGPIE_APPROVED_PROTECTED). SECRET and TOP SECRET markings are always refused.",

@@ -420,7 +420,11 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 		}
 	}
 	if !record.status_message.is_empty() && record.status_message.len() <= MAX_VALUE {
-		detail["statusMessage"] = json!(record.status_message);
+		if magpie::secrets::scan(&record.status_message).is_empty() {
+			detail["statusMessage"] = json!(record.status_message);
+		} else {
+			omitted.push("statusMessage".to_string());
+		}
 	}
 	if !omitted.is_empty() {
 		detail["contentOmitted"] = json!(omitted);
@@ -474,7 +478,7 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 	Some(event)
 }
 
-/// Metadata attributes only. Content keys and long values go to `omitted`.
+/// Metadata attributes only. Content keys, secret-named keys, and long values go to `omitted`.
 fn keep(map: &BTreeMap<String, Value>, omitted: &mut Vec<String>) -> Value {
 	let mut kept = serde_json::Map::new();
 	for (key, value) in map {
@@ -483,13 +487,53 @@ fn keep(map: &BTreeMap<String, Value>, omitted: &mut Vec<String>) -> Value {
 			Value::Array(_) | Value::Object(_) => value.to_string().len() > MAX_VALUE,
 			_ => false,
 		};
-		if long || CONTENT.contains(&key.as_str()) {
+		if long || CONTENT.contains(&key.as_str()) || is_sensitive_key(key) {
 			omitted.push(key.clone());
 		} else {
 			kept.insert(key.clone(), value.clone());
 		}
 	}
 	Value::Object(kept)
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+	let lower = key.to_ascii_lowercase();
+	if [
+		"api_key",
+		"apikey",
+		"api-key",
+		"private_key",
+		"private-key",
+		"access_token",
+		"access-token",
+		"refresh_token",
+		"refresh-token",
+		"id_token",
+		"id-token",
+		"auth_token",
+		"auth-token",
+		"client_secret",
+		"client-secret",
+		"set-cookie",
+	]
+	.iter()
+	.any(|needle| lower.contains(needle))
+	{
+		return true;
+	}
+	lower.split(['.', '_', '-', '/']).any(|segment| {
+		matches!(
+			segment,
+			"authorization"
+				| "cookie"
+				| "password"
+				| "passwd"
+				| "secret"
+				| "bearer"
+				| "credential"
+				| "credentials"
+		)
+	})
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -546,32 +546,32 @@ async fn sentinel_pack(State(state): State<AppState>, headers: HeaderMap) -> Res
 		"kqlAnalyticsRules": [
 			{
 				"id": "after-hours",
-				"name": "Magpie — After-hours AI gateway activity",
+				"name": "Magpie: After-hours AI gateway activity",
 				"query": include_str!("../../../../detections/sentinel/after-hours.kql")
 			},
 			{
 				"id": "blocked-destination",
-				"name": "Magpie — Blocked non-sovereign or unapproved destination",
+				"name": "Magpie: Blocked non-sovereign or unapproved destination",
 				"query": include_str!("../../../../detections/sentinel/blocked-destination.kql")
 			},
 			{
 				"id": "credential-in-arguments",
-				"name": "Magpie — Credential detected in prompt or tool arguments",
+				"name": "Magpie: Credential detected in prompt or tool arguments",
 				"query": include_str!("../../../../detections/sentinel/credential-in-arguments.kql")
 			},
 			{
 				"id": "dlp-block-spike",
-				"name": "Magpie — Spike in Australian DLP blocks",
+				"name": "Magpie: Spike in Australian DLP blocks",
 				"query": include_str!("../../../../detections/sentinel/dlp-block-spike.kql")
 			},
 			{
 				"id": "tool-call-spree",
-				"name": "Magpie — Agent tool call rate-limit spree",
+				"name": "Magpie: Agent tool call rate-limit spree",
 				"query": include_str!("../../../../detections/sentinel/tool-call-spree.kql")
 			},
 			{
 				"id": "unapproved-tool",
-				"name": "Magpie — Attempt to invoke unapproved MCP tool",
+				"name": "Magpie: Attempt to invoke unapproved MCP tool",
 				"query": include_str!("../../../../detections/sentinel/unapproved-tool.kql")
 			}
 		]

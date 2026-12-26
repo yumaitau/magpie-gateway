@@ -2022,7 +2022,7 @@ async fn detector_disable_and_restore_require_approval_and_preserve_other_rules(
 	assert!(overview.contains("Gateway mode: Observe only"));
 	assert!(overview.contains("Outside Magpie"));
 	for (operation, expected) in [
-		("disable", "Off — no findings or actions"),
+		("disable", "Off: no findings or actions"),
 		("restore", "Observe only · would redact"),
 	] {
 		let response = admin
@@ -2055,7 +2055,7 @@ async fn detector_disable_and_restore_require_approval_and_preserve_other_rules(
 		if operation == "disable" {
 			assert!(row.contains("Observe only · would redact"));
 		} else {
-			assert!(row.contains("Off — no findings or actions"));
+			assert!(row.contains("Off: no findings or actions"));
 		}
 		let id = page
 			.split("/revisions/")

@@ -164,7 +164,7 @@ pub(super) async fn access_page(State(state): State<AppState>, headers: HeaderMa
 		for user in &users {
 			body.push_str(&checkbox(
 				&format!("member.{}", user.subject),
-				&format!("{} ({}) — {}", user.name, user.email, user.subject),
+				&format!("{} ({}) - {}", user.name, user.email, user.subject),
 				group.members.contains(&user.subject),
 				false,
 			));
@@ -188,8 +188,8 @@ pub(super) async fn access_page(State(state): State<AppState>, headers: HeaderMa
 <label for="enforcement-{key}">Enforcement for this group</label>
 <select id="enforcement-{key}" name="enforcement" {}>
 <option value="follow" {}>Follow organisation</option>
-<option value="log-only" {}>Trial — record only, leave traffic unchanged</option>
-<option value="enforce" {}>Enforcing — apply actions to this group only</option>
+<option value="log-only" {}>Trial: record only, leave traffic unchanged</option>
+<option value="enforce" {}>Enforcing: apply actions to this group only</option>
 </select>
 <button type="submit" name="operation" value="save">Save group</button>"#,
 			ui::esc(&group.identity_groups.join("\n")),
@@ -484,8 +484,8 @@ pub(super) fn enforcement_forms(state: &AppState, headers: &HeaderMap) -> String
 <label for="cohort-mode-{id}">Enforcement for {name}</label>
 <select id="cohort-mode-{id}" name="enforcement" {disabled}>
 <option value="follow" {follow}>Follow organisation</option>
-<option value="log-only" {trial}>Trial — record only, leave traffic unchanged</option>
-<option value="enforce" {enforce}>Enforcing — apply actions to this group only</option>
+<option value="log-only" {trial}>Trial: record only, leave traffic unchanged</option>
+<option value="enforce" {enforce}>Enforcing: apply actions to this group only</option>
 </select>
 <label for="cohort-keys-{id}">Gateway key names (one per line)</label>
 <textarea id="cohort-keys-{id}" name="traffic_names" rows="3" {disabled}>{keys}</textarea>
