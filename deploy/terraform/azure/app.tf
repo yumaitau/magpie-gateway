@@ -182,6 +182,22 @@ resource "azurerm_container_app" "magpie" {
       storage_name = azurerm_container_app_environment_storage.data.name
     }
 
+    init_container {
+      name    = "gateway-config"
+      image   = var.portal_image
+      cpu     = 0.25
+      memory  = "0.5Gi"
+      command = ["/bin/sh", "-ec"]
+      args = [
+        "mkdir -p /data/gateway && if [ ! -e /data/gateway/config.yaml ]; then printf '%s\\n' 'config:' '  adminAddr: localhost:15000' '  readinessAddr: 0.0.0.0:15021' '  statsAddr: localhost:15020' '  logging:' '    database:' '      url: /data/gateway/requests.sqlite' 'gateways:' '  default:' '    port: 4000' > /data/gateway/config.yaml.tmp && mv /data/gateway/config.yaml.tmp /data/gateway/config.yaml; fi"
+      ]
+
+      volume_mounts {
+        name = "data"
+        path = "/data"
+      }
+    }
+
     container {
       name   = "portal"
       image  = var.portal_image
@@ -271,6 +287,14 @@ resource "azurerm_container_app" "magpie" {
         port      = 8088
         path      = "/healthz"
       }
+
+      liveness_probe {
+        transport        = "HTTP"
+        port             = 8088
+        path             = "/healthz"
+        initial_delay    = 15
+        interval_seconds = 30
+      }
     }
 
     container {
@@ -298,6 +322,14 @@ resource "azurerm_container_app" "magpie" {
         transport = "HTTP"
         port      = 15021
         path      = "/healthz/ready"
+      }
+
+      liveness_probe {
+        transport        = "HTTP"
+        port             = 15021
+        path             = "/healthz/ready"
+        initial_delay    = 15
+        interval_seconds = 30
       }
     }
   }

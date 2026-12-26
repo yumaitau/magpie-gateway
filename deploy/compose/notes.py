@@ -70,7 +70,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") != "/mcp":
             self.send_error(404)
             return
-        length = int(self.headers.get("content-length", "0"))
+        try:
+            length = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            self.send_error(400)
+            return
+        if length < 0:
+            self.send_error(400)
+            return
+        if length > 1_048_576:
+            self.send_error(413)
+            return
         raw = self.rfile.read(length) if length else b""
         try:
             message = json.loads(raw.decode("utf-8") or "{}")

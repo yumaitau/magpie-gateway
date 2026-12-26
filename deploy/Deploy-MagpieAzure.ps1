@@ -75,7 +75,12 @@ $EntraClientSecret = $env:MAGPIE_OIDC_CLIENT_SECRET
 if ($Step -contains 'Entra') {
     Write-Host "`n=== Step 2: Microsoft Entra ID App Registration ===" -ForegroundColor Cyan
     $displayName = "Magpie Gateway ($NamePrefix)"
-    $redirectUri = if ($PublicUrl) { "$($PublicUrl.TrimEnd('/'))/api/auth/callback" } else { "https://ca-$NamePrefix.azurecontainerapps.io/api/auth/callback" }
+    $redirectUri = if ($PublicUrl) {
+        "$($PublicUrl.TrimEnd('/'))/api/auth/callback"
+    } else {
+        Write-Check 'WARN' 'Entra redirect URI' 'PublicUrl was not set; update the Entra redirect URI with the exact portal_fqdn output after -Step Infra.'
+        "https://ca-$NamePrefix.azurecontainerapps.io/api/auth/callback"
+    }
 
     if ($PSCmdlet.ShouldProcess($displayName, "Create/update Entra ID app registration with Magpie.* App Roles")) {
         $existing = az ad app list --display-name $displayName | ConvertFrom-Json

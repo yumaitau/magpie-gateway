@@ -47,6 +47,11 @@ variable "public_url" {
   description = "Public HTTPS URL where users reach Magpie (e.g. https://magpie.agency.gov.au). Leave empty to derive from Container App FQDN."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.public_url == "" || can(regex("^https://[^\\s]+$", var.public_url))
+    error_message = "public_url must be empty or start with https:// without whitespace."
+  }
 }
 
 variable "entra_tenant_id" {
@@ -127,9 +132,14 @@ variable "vnet_cidr" {
 }
 
 variable "retention_days" {
-  description = "Log Analytics workspace retention in days (ISM-1988 recommends 365 days)."
+  description = "Log Analytics workspace retention in days (30 to 730; ISM-1988 recommends 365 days)."
   type        = number
   default     = 365
+
+  validation {
+    condition     = var.retention_days >= 30 && var.retention_days <= 730
+    error_message = "retention_days must be between 30 and 730 days for Azure Log Analytics PerGB2018."
+  }
 }
 
 variable "tags" {
