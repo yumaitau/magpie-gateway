@@ -72,6 +72,10 @@ function statusClass(status: ItemApproval['status']): string {
 	}
 }
 
+function defaultExpiryDate(): string {
+	return new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+}
+
 export function ApprovalsInboxPage() {
 	const queryClient = useQueryClient();
 	const query = useQuery<ApprovalsData>({
@@ -91,7 +95,7 @@ export function ApprovalsInboxPage() {
 	const [businessOwner, setBusinessOwner] = useState('');
 	const [purpose, setPurpose] = useState('');
 	const [classification, setClassification] = useState('OFFICIAL');
-	const [expiresOn, setExpiresOn] = useState('2027-06-30');
+	const [expiresOn, setExpiresOn] = useState(defaultExpiryDate);
 
 	async function refreshAll() {
 		await queryClient.invalidateQueries({ queryKey: ['magpie-approvals'] });

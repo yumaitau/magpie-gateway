@@ -64,6 +64,14 @@ export function IdentityEntraPage() {
 	const [mapMode, setMapMode] = useState<Record<string, string>>({});
 
 	async function handleRotateToken() {
+		if (
+			query.data?.scimConfigured &&
+			!window.confirm(
+				'Rotating the SCIM bearer token immediately invalidates the current token in Microsoft Entra ID until you update it there. Continue?'
+			)
+		) {
+			return;
+		}
 		setError('');
 		setNotice('');
 		setBusy('rotate');
@@ -82,6 +90,23 @@ export function IdentityEntraPage() {
 		}
 	}
 
+	async function handleCopyScimToken() {
+		if (!newScimToken) return;
+		setError('');
+		if (!navigator.clipboard?.writeText) {
+			setError(
+				'Clipboard copy is unavailable in this browser. Select and copy the token manually.'
+			);
+			return;
+		}
+		try {
+			await navigator.clipboard.writeText(newScimToken);
+			setNotice('Copied new SCIM bearer token to clipboard.');
+		} catch {
+			setError('Could not copy to clipboard. Select and copy the token manually.');
+		}
+	}
+
 	async function handleTestOidc() {
 		setError('');
 		setOidcResult(null);
@@ -96,14 +121,14 @@ export function IdentityEntraPage() {
 		}
 	}
 
-	async function handleMapGroup(scimGroupId: string, displayName: string) {
+	async function handleMapGroup(scimGroupId: string, displayName: string, defaultRoleId: string) {
 		setError('');
 		setNotice('');
 		setBusy(`map:${scimGroupId}`);
 		try {
 			await magpieApi('/api/magpie/identity/map-scim-group', {
 				scimGroupId,
-				roleId: mapRole[scimGroupId] || 'viewer',
+				roleId: mapRole[scimGroupId] || defaultRoleId,
 				enforcement: mapMode[scimGroupId] || 'follow'
 			});
 			await queryClient.invalidateQueries({ queryKey: ['magpie-identity'] });
@@ -137,6 +162,9 @@ export function IdentityEntraPage() {
 	}
 
 	const data = query.data;
+	const defaultRoleId = data.roles.some(r => r.id === 'viewer')
+		? 'viewer'
+		: (data.roles[0]?.id ?? 'viewer');
 	const entraScript = `# Register Magpie Gateway in Microsoft Entra ID (PowerShell / Azure CLI)
 $DisplayName = "Magpie Gateway"
 $RedirectUri = "${data.redirectUri}"
@@ -325,7 +353,12 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 				{newScimToken ? (
 					<div className="cc-field" style={{ marginBottom: 16 }}>
 						<label htmlFor="scim-new-token">New SCIM secret token (shown once)</label>
-						<input id="scim-new-token" readOnly value={newScimToken} />
+						<div className="cc-preview-actions">
+							<input id="scim-new-token" readOnly value={newScimToken} />
+							<button type="button" className="button" onClick={() => void handleCopyScimToken()}>
+								Copy token
+							</button>
+						</div>
 					</div>
 				) : null}
 
@@ -361,7 +394,7 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 											<select
 												aria-label={`Role for ${group.displayName}`}
 												disabled={!data.canManageAccess}
-												value={mapRole[group.id] || 'viewer'}
+												value={mapRole[group.id] || defaultRoleId}
 												onChange={e =>
 													setMapRole(prev => ({ ...prev, [group.id]: e.target.value }))
 												}
@@ -392,7 +425,9 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 												type="button"
 												className="button primary"
 												disabled={!data.canManageAccess || busy !== ''}
-												onClick={() => void handleMapGroup(group.id, group.displayName)}
+												onClick={() =>
+													void handleMapGroup(group.id, group.displayName, defaultRoleId)
+												}
 											>
 												{busy === `map:${group.id}` ? 'Mapping…' : 'Bind group'}
 											</button>

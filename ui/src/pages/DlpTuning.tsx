@@ -114,7 +114,8 @@ export function DlpTuningPage() {
 	const initial = new URLSearchParams(window.location.search).get('detector');
 	const rule =
 		query.data?.rules.find(r => r.kind === (chosen || initial)) ||
-		query.data?.rules.find(r => r.kind === 'email');
+		query.data?.rules.find(r => r.kind === 'email') ||
+		query.data?.rules[0];
 	return (
 		<div className="page-stack dlp-page">
 			<PageHeader
