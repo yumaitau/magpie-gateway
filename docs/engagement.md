@@ -223,6 +223,6 @@ The portal shows a trial banner. Requests and responses pass unchanged while
 findings appear in the audit log and CSV as `log`, with the would-be action and
 reason. Kill switches also only log during a trial. Authentication stays required.
 Review findings, adjust policy and approvals, then select Enforcement in Settings.
-`./magpie.sh check <client>` reads the live mode and tests the corresponding behavior.
+`./magpie.sh check <client>` reads the live mode and tests the corresponding behaviour.
 The proxy still fails closed on a webhook outage. See `magpie/README.md` for
 independent MCP proxy controls and `docs/access-control.md` for role configuration.

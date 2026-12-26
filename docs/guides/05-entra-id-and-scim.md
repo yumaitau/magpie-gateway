@@ -13,11 +13,11 @@ Magpie Gateway integrates natively with **Microsoft Entra ID** for OpenID Connec
 
 | Capability | Protocol / Mechanism | Operational benefit |
 |---|---|---|
-| **Portal sign-in** | OIDC Authorization Code Flow with PKCE (`S256`), `nonce`, `state`, and HttpOnly `SameSite` login cookie | No local passwords for day-to-day users; inherits Entra Conditional Access, FIDO2/Passkey MFA, and sign-in logs |
+| **Portal sign-in** | OIDC Authorisation Code Flow with PKCE (`S256`), `nonce`, `state`, and HttpOnly `SameSite` login cookie | No local passwords for day-to-day users; inherits Entra Conditional Access, FIDO2/Passkey MFA, and sign-in logs |
 | **Role assignment** | Entra App Roles (`Magpie.Owner`, `Magpie.Admin`, `Magpie.PolicyEditor`, `Magpie.Approver`, `Magpie.Auditor`, `Magpie.Viewer`) or Entra Security Group GUIDs | Zero manual role editing when staff join or change teams |
 | **Directory persistence** | SQLite `scim_users` and `scim_groups` tables | Synced users and groups survive container restarts and upgrades |
 | **Instant offboarding** | SCIM `PATCH /scim/v2/Users/{id}` (`active: false`) or `DELETE` | Immediately disables the matching `portal_users` record, deletes all active rows in `sessions`, and writes an `access` audit event |
-| **Cohort binding** | **Bind group** on **Identity & Microsoft Entra** | Maps a synced Entra security group by display name and `externalId` straight into a Magpie RBAC & rollout cohort — no manual GUID copy-paste |
+| **Cohort binding** | **Bind group** on **Identity & Microsoft Entra** | Maps a synced Entra security group by display name and `externalId` straight into a Magpie RBAC & rollout cohort, with no manual GUID copy-paste |
 
 ## Steps
 

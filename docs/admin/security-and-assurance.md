@@ -49,7 +49,7 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 
 ## 3. Identity, authentication, and RBAC model
 
-- **Zero implicit access:** Newly authenticated Entra users with no matching role or group claim receive **zero permissions** — there is no default Viewer fallback.
+- **Zero implicit access:** Newly authenticated Entra users with no matching role or group claim receive **zero permissions**; there is no default Viewer fallback.
 - **Per-action RBAC:** 27 distinct `Permission` grants separate operational duties cleanly. For example, an operator can hold `ChangeEnforcement` without `ManageSettings`, or `Approve` without `EditDlp`, or `ReadAudit`/`ExportAudit` without `ReadGatewayConfig` (preventing auditors from viewing upstream provider credentials).
 - **Separation of duties:** Enforced on the server for all staged policy/DLP/settings revisions (`change::approve`) and all model/tool/MCP approvals (`control_centre.rs` / `lib.rs`).
 - **Live revocation:** Role edits, manual user disabling, and SCIM `active: false` updates take effect immediately and purge matching rows from the `sessions` table.
@@ -86,14 +86,14 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 
 | Framework & reference | Magpie technical capability | Mapping type |
 |---|---|---|
-| **ISM-2159** *(ISM Sep 2026 — log agentic AI tool invocations, requests, outputs)* | Emits structured audit event for every LLM request, MCP tool check, and policy decision; streams via Sentinel Logs Ingestion API / OTLP | Interpretive |
+| **ISM-2159** *(ISM Sep 2026: log agentic AI tool invocations, requests, outputs)* | Emits structured audit event for every LLM request, MCP tool check, and policy decision; streams via Sentinel Logs Ingestion API / OTLP | Interpretive |
 | **ISM-1988** *(Searchable log retention >= 12 months)* | Configurable 365-day retention target in UI + Azure Log Analytics `retention_in_days = 365` in Terraform | Interpretive |
 | **ISM-1815 / ISM-1985** *(Protect logs from modification, deletion, and unauthorised access)* | SQLite immutability triggers + `ReadAudit` RBAC separation + central export to Sentinel | Interpretive |
-| **Essential Eight — MFA** | Portal login uses Entra ID OIDC + PKCE; phishing-resistant MFA enforced via Entra Conditional Access | Interpretive |
-| **Essential Eight — Restrict admin privileges** | 27 granular RBAC actions; break-glass off by default and audited; separation of duties | Partial (portal only) |
-| **Essential Eight — Application control, patching, macros, hardening, backups** | Outside the gateway; Windows endpoint guide and Intune scripts support workstation rollout | Outside Magpie |
+| **Essential Eight: MFA** | Portal login uses Entra ID OIDC + PKCE; phishing-resistant MFA enforced via Entra Conditional Access | Interpretive |
+| **Essential Eight: Restrict admin privileges** | 27 granular RBAC actions; break-glass off by default and audited; separation of duties | Partial (portal only) |
+| **Essential Eight: Application control, patching, macros, hardening, backups** | Outside the gateway; Windows endpoint guide and Intune scripts support workstation rollout | Outside Magpie |
 | **DTA Responsible AI Policy 2.0 (Standard for accountability 2.0)** | Use-case register CSV/JSON export using published DTA field list | Direct (field list only) |
-| **DTA Agentic AI Addendum — AGT.3 / AGT.4 / AGT.7 / AGT.8** | Default-deny tool allow list, approvals, kill switches (`AGT.3`), PSPF & AU sovereignty routing (`AGT.4`), MCP tool audit (`AGT.7`), Sentinel KQL & DLP review (`AGT.8`) | Interpretive |
+| **DTA Agentic AI Addendum: AGT.3 / AGT.4 / AGT.7 / AGT.8** | Default-deny tool allow list, approvals, kill switches (`AGT.3`), PSPF & AU sovereignty routing (`AGT.4`), MCP tool audit (`AGT.7`), Sentinel KQL & DLP review (`AGT.8`) | Interpretive |
 
 ---
 

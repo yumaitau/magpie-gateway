@@ -19,7 +19,7 @@ Paths and registry policies follow vendor specifications verified in `docs/windo
 | Coding agent | Windows managed file | Windows HKLM Registry policy | macOS managed location | What Magpie enforces |
 |---|---|---|---|---|
 | **Claude Code** | `C:\Program Files\ClaudeCode\managed-settings.json` | `HKLM\SOFTWARE\Policies\ClaudeCode` (`Settings`, `REG_SZ`) | `/Library/Application Support/ClaudeCode/managed-settings.json` | Sets `ANTHROPIC_BASE_URL` to Magpie `/v1`, sets `DISABLE_TELEMETRY=1`, restricts MCP servers to `https://<magpie>/mcp` (`allowManagedMcpServersOnly: true`) |
-| **Codex CLI** | `%ProgramData%\OpenAI\Codex\requirements.toml` | *(Platform script — no vendor ADMX)* | `/etc/codex/requirements.toml` (or MDM `com.openai.codex`) | Locks `[mcp_servers.magpie]` streamable HTTP identity to `https://<magpie>/mcp` |
+| **Codex CLI** | `%ProgramData%\OpenAI\Codex\requirements.toml` | *(Platform script, no vendor ADMX)* | `/etc/codex/requirements.toml` (or MDM `com.openai.codex`) | Locks `[mcp_servers.magpie]` streamable HTTP identity to `https://<magpie>/mcp` |
 | **VS Code & GitHub Copilot** | `%ProgramFiles%\GitHubCopilot\managed-settings.json` | `HKLM\SOFTWARE\Policies\GitHubCopilot` (`ChatMCP = registryOnly`) | `/Library/Application Support/GitHubCopilot/managed-settings.json` | Restricts MCP access to registry/approved endpoints (`allowedMcpServers` pointing at `https://<magpie>/mcp`) |
 
 ::: important
@@ -43,7 +43,7 @@ Paths and registry policies follow vendor specifications verified in `docs/windo
 
 1. Sign in to the **Microsoft Intune admin center** (`https://intune.microsoft.com`).
 2. Navigate to **Devices → Scripts and remediations → Remediations → Create**.
-3. Give the package a clear name (for example `Magpie Gateway — Managed Claude Code Policy`).
+3. Give the package a clear name (for example `Magpie Gateway - Managed Claude Code Policy`).
 4. Upload the downloaded Detection script and Remediation script with these execution settings:
    - **Run this script using the logged-on credentials**: **No** *(must run as SYSTEM to write `Program Files`, `ProgramData`, and `HKLM\SOFTWARE\Policies`)*
    - **Enforce script signature check**: **Yes** *(sign the `.ps1` with your organisation's internal code-signing certificate before production rollout)*

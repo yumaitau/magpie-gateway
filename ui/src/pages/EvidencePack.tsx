@@ -114,7 +114,7 @@ export function EvidencePackPage() {
 					<h2>Reporting period</h2>
 					<p className="muted-copy">
 						Active window: <strong>{data.periodLabel}</strong>. Every framework row explicitly
-						states whether the mapping is direct or interpretive — a gateway alone does not satisfy
+						states whether the mapping is direct or interpretive; a gateway alone does not satisfy
 						agency endpoint or governance obligations.
 					</p>
 				</div>

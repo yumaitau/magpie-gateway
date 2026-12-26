@@ -14,19 +14,19 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ## Contents
 
-1. SOP 1 — Staged trial-to-enforcement rollout by Microsoft Entra group
-2. SOP 2 — Incident response: activating and clearing emergency kill switches
-3. SOP 3 — Rotating SCIM bearer tokens, webhook tokens, and Entra client secrets
-4. SOP 4 — Emergency user offboarding (Entra SCIM and manual override)
-5. SOP 5 — Applying or updating a governance posture preset with two-person approval
-6. SOP 6 — Troubleshooting Microsoft Sentinel ingestion and cursor health
-7. SOP 7 — Backing up, testing restore, and customer exit export
-8. SOP 8 — Quarterly model, tool, and MCP approval expiry review
-9. SOP 9 — Break-glass recovery administrator access
+1. SOP 1: Staged trial-to-enforcement rollout by Microsoft Entra group
+2. SOP 2: Incident response: activating and clearing emergency kill switches
+3. SOP 3: Rotating SCIM bearer tokens, webhook tokens, and Entra client secrets
+4. SOP 4: Emergency user offboarding (Entra SCIM and manual override)
+5. SOP 5: Applying or updating a governance posture preset with two-person approval
+6. SOP 6: Troubleshooting Microsoft Sentinel ingestion and cursor health
+7. SOP 7: Backing up, testing restore, and customer exit export
+8. SOP 8: Quarterly model, tool, and MCP approval expiry review
+9. SOP 9: Break-glass recovery administrator access
 
 ---
 
-## 1. SOP 1 — Staged trial-to-enforcement rollout by Microsoft Entra group
+## 1. SOP 1: Staged trial-to-enforcement rollout by Microsoft Entra group
 
 **Purpose.** Move an organisation safely from **Log-only trial** to **Enforcing** one pilot cohort at a time, with instant single-group rollback if false positives appear.
 
@@ -56,7 +56,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 2. SOP 2 — Incident response: activating and clearing emergency kill switches
+## 2. SOP 2: Incident response: activating and clearing emergency kill switches
 
 **Purpose.** Immediately halt all enforced AI traffic globally, or halt a specific misbehaving autonomous agent, during a confirmed data spill, prompt-injection incident, or compromised API key.
 
@@ -85,7 +85,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 3. SOP 3 — Rotating SCIM bearer tokens, webhook tokens, and Entra client secrets
+## 3. SOP 3: Rotating SCIM bearer tokens, webhook tokens, and Entra client secrets
 
 **Purpose.** Rotate integration credentials on your agency schedule (every 90–180 days) or after administrator offboarding.
 
@@ -121,7 +121,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 4. SOP 4 — Emergency user offboarding (Entra SCIM and manual override)
+## 4. SOP 4: Emergency user offboarding (Entra SCIM and manual override)
 
 **Purpose.** Terminate a departed or suspended user's portal sessions and AI gateway API access immediately.
 
@@ -143,9 +143,9 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 5. SOP 5 — Applying or updating a governance posture preset with two-person approval
+## 5. SOP 5: Applying or updating a governance posture preset with two-person approval
 
-**Purpose.** Transition an environment cleanly between baselines (for example from *Pilot / Observe Only* to *Government — OFFICIAL: Sensitive*).
+**Purpose.** Transition an environment cleanly between baselines (for example from *Pilot / Observe Only* to *Government: OFFICIAL: Sensitive*).
 
 **When to run.** After governance board approval to change enforcement posture.
 
@@ -163,7 +163,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 6. SOP 6 — Troubleshooting Microsoft Sentinel ingestion and cursor health
+## 6. SOP 6: Troubleshooting Microsoft Sentinel ingestion and cursor health
 
 **Purpose.** Diagnose and resolve stalled or failing audit log delivery to Microsoft Sentinel (`MagpieAudit_CL`).
 
@@ -177,7 +177,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
    - `HTTP 401` / `HTTP 403`: Verify Magpie's User-Assigned Managed Identity (or Entra App) holds the **Monitoring Metrics Publisher** role on the target DCR resource.
    - `HTTP 404`: Confirm `DCR immutable ID` (`dcr-...`) and `Stream name` (`Custom-MagpieAudit_CL`) match the DCR JSON.
    - `IMDS unreachable`: Managed Identity auth works only on Azure hosts; switch to **Entra App Registration (client credentials)** if running on AWS or on-premises.
-   - `HTTP 429` / `503`: Azure Monitor throttling — Magpie automatically preserves its cursor and retries every 5 seconds with no event loss.
+   - `HTTP 429` / `503`: Azure Monitor throttling. Magpie automatically preserves its cursor and retries every 5 seconds with no event loss.
 2. Once corrected, select **Send test** on the sink row.
 
 **Verification.**
@@ -187,7 +187,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 7. SOP 7 — Backing up, testing restore, and customer exit export
+## 7. SOP 7: Backing up, testing restore, and customer exit export
 
 **Purpose.** Maintain tested recovery capability for SQLite control-plane state and `/data/gateway/config.yaml`, and support clean agency exit.
 
@@ -218,7 +218,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 8. SOP 8 — Quarterly model, tool, and MCP approval expiry review
+## 8. SOP 8: Quarterly model, tool, and MCP approval expiry review
 
 **Purpose.** Prevent unexpected outages from expired model/tool approvals and ensure every approved AI capability retains an accountable business owner.
 
@@ -240,7 +240,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 
 ---
 
-## 9. SOP 9 — Break-glass recovery administrator access
+## 9. SOP 9: Break-glass recovery administrator access
 
 **Purpose.** Regain administrative access if Microsoft Entra ID is unreachable or OIDC settings are misconfigured.
 

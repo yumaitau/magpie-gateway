@@ -39,13 +39,21 @@ strategy.
 From the repository:
 
 ```bash
+# Live operational report from a portal SQLite database:
+cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- \
+  --db /path/to/magpie.sqlite /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
+
+# Example report with zero counts (no --db supplied):
 cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
 ```
 
-The binary always uses zero counts. The path argument is only where to
-write the PDF. The PDF is labelled as an example operational report.
-Replace the counts with a query over `audit_events` before you give
-the file to anyone.
+When `--db` is supplied, the binary queries `audit_events` for live counts
+and writes the CSV to stdout and the PDF to the optional path argument.
+Without `--db`, counts default to zero and the PDF is labelled as an example
+report. Signed-in portal users with `ExportAudit` can also download live
+period-filtered CSV, PDF and SHA-256 verifiable JSON assurance bundles from
+**Compliance & Evidence Pack** (`/ui/evidence`, `/api/magpie/evidence.csv`,
+`/api/magpie/evidence.pdf` and `/api/magpie/evidence-pack.json`).
 The CSV columns are framework, reference, source, magpieControl,
 observation and relationship.
 

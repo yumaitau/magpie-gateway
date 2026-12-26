@@ -17,8 +17,8 @@ Rather than configuring twenty DLP detectors, sovereign mode, retention targets,
 |---|---|---|---|---|
 | **Pilot / Observe Only** | Initial rollout & false-positive tuning | `Log-only trial` | On | All AU DLP detectors active in observe mode; traffic passes unchanged while findings log |
 | **Enterprise Standard** | Commercial & Microsoft 365 organisations | `Enforcing` | Off *(allows Azure Data Zone AP / Global)* | Blocks credentials, payment cards, TFN, Medicare, IHI, DVA, CRN, passport, licence, BSB/account; logs email, phone, address, ABN/ACN |
-| **Government — OFFICIAL: Sensitive** | Australian Government agencies | `Enforcing` | On *(AU regions only)* | Enforces AU sovereign residency, all AU personal identifiers and secrets, PSPF routing rules, 365-day retention target, telemetry off |
-| **Government — PROTECTED** | High-assurance Australian Government | `Enforcing` | On *(AU regions + approved PROTECTED list)* | Strictest posture: blocks all AU identifiers, secrets, protective markings, and handling caveats; PROTECTED traffic restricted to `MAGPIE_APPROVED_PROTECTED` |
+| **Government: OFFICIAL: Sensitive** | Australian Government agencies | `Enforcing` | On *(AU regions only)* | Enforces AU sovereign residency, all AU personal identifiers and secrets, PSPF routing rules, 365-day retention target, telemetry off |
+| **Government: PROTECTED** | High-assurance Australian Government | `Enforcing` | On *(AU regions + approved PROTECTED list)* | Strictest posture: blocks all AU identifiers, secrets, protective markings, and handling caveats; PROTECTED traffic restricted to `MAGPIE_APPROVED_PROTECTED` |
 
 ::: important
 Presets **preserve your existing exact-value DLP exceptions** so tuning work is never wiped out, and **leave the optional external Presidio analyser unchanged** so applying a preset never initiates unexpected external network requests.
@@ -30,7 +30,7 @@ Presets **preserve your existing exact-value DLP exceptions** so tuning work is 
 
 1. Open **Operate → Control Centre**.
 2. Review the four operational cards at the top: **Organisation default**, **Australian residency**, **Australian DLP detectors**, and **Pending approvals**.
-3. On your chosen preset card (for example **Enterprise Standard** or **Government — OFFICIAL: Sensitive**), select **Review changes**.
+3. On your chosen preset card (for example **Enterprise Standard** or **Government: OFFICIAL: Sensitive**), select **Review changes**.
 
    ![Preset change preview table showing current vs. proposed values and whether each change activates immediately or enters second-person approval.](../screenshots/03-preset-preview.png)
 
@@ -50,7 +50,7 @@ You never have to switch the entire organisation from Trial to Enforcing in a si
 4. In the **Group rollout cohorts** table, locate your pilot group (for example `SG-AI-Pilot-Engineers` synced from Entra ID, or `Admin group`).
 5. Add any virtual gateway API key names belonging to pilot users in **Gateway key names** (one per line). Signed-in users also match by their Entra user ID, email, or prefix.
 6. Set **Cohort mode** to **Enforcing** and select **Save**.
-7. Only traffic matching that group is now enforced. If an unexpected block occurs, switch that group back to **Trial (log-only)** and select **Save** — rollback takes effect on the very next request without impacting any other group.
+7. Only traffic matching that group is now enforced. If an unexpected block occurs, switch that group back to **Trial (log-only)** and select **Save**; rollback takes effect on the very next request without impacting any other group.
 
 ::: note
 If a person belongs to both an **Enforcing** group and a **Trial** group, **Enforcing wins** (fail-safe precedence).

@@ -28,7 +28,7 @@ The portal processes audit events in order into a SQLite queue, retaining its
 cursor across restarts. New destinations start with new events. Delivery is
 at least once: a crash after remote acceptance can produce a duplicate. Failures
 retry up to five attempts, with exponential delays starting at 60 seconds.
-The page shows the latest 50 deliveries and sanitized errors. Refresh to update.
+The page shows the latest 50 deliveries and sanitised errors. Refresh to update.
 Disabling or deleting a destination cancels pending work; a request already in
 flight may still complete. A test is queued through the same delivery path.
 

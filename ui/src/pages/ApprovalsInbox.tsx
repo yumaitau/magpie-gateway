@@ -366,7 +366,7 @@ export function ApprovalsInboxPage() {
 													) : null}
 												</div>
 											) : (
-												<span className="cc-cell-sub">—</span>
+												<span className="cc-cell-sub">-</span>
 											)}
 										</td>
 									</tr>

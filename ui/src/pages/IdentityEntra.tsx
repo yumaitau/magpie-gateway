@@ -423,9 +423,9 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 								{data.scimUsers.map(user => (
 									<tr key={user.id}>
 										<th scope="row">{user.userName}</th>
-										<td>{user.displayName || '—'}</td>
+										<td>{user.displayName || '-'}</td>
 										<td>
-											<code>{user.externalId || '—'}</code>
+											<code>{user.externalId || '-'}</code>
 										</td>
 										<td>
 											<span className={`cc-pill ${user.active ? 'cc-pill-ok' : 'cc-pill-bad'}`}>

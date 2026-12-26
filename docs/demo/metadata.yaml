@@ -1,5 +1,5 @@
 title: "Magpie Gateway: Client Demo Playbook for Josh"
-running-title: "Magpie Gateway — Client Demo Playbook"
+running-title: "Magpie Gateway: Client Demo Playbook"
 kicker: "Live Client Demo Guide"
 subtitle: "Step-by-Step Presenter Script, Architecture Walkthrough & Containerised Sandbox"
 note: "Prepared for live enterprise Microsoft and Australian Government client demonstrations"
@@ -13,7 +13,7 @@ control: |
 
   | Item | Value |
   |---|---|
-  | Document | Magpie Gateway — Client Demo Playbook |
+  | Document | Magpie Gateway: Client Demo Playbook |
   | Presenter | Josh (Enterprise & Australian Government Client Demos) |
   | Version | 2.0 |
   | Date | 21-11-2026 |

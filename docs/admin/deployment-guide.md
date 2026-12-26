@@ -112,8 +112,8 @@ Magpie's native **LLM → Models** editor supports both **Azure OpenAI** (`openA
 
 | Azure deployment SKU | Processing location | Compatible with Sovereign Mode ON? | Recommended posture preset |
 |---|---|---|---|
-| **Australia East — Standard (Regional)** | Australia East only | **Yes** | *Government — OFFICIAL: Sensitive* or *PROTECTED* (with `MAGPIE_APPROVED_PROTECTED`) |
-| **Australia East — Data Zone (Asia Pacific)** | Asia Pacific data zone (may process outside Australia) | **No** *(blocked by Sovereign Mode)* | *Enterprise Standard* (Sovereign Mode Off; DLP & PSPF markings remain active) |
+| **Australia East: Standard (Regional)** | Australia East only | **Yes** | *Government: OFFICIAL: Sensitive* or *PROTECTED* (with `MAGPIE_APPROVED_PROTECTED`) |
+| **Australia East: Data Zone (Asia Pacific)** | Asia Pacific data zone (may process outside Australia) | **No** *(blocked by Sovereign Mode)* | *Enterprise Standard* (Sovereign Mode Off; DLP & PSPF markings remain active) |
 | **Global Standard** | Microsoft global pool | **No** *(blocked by Sovereign Mode)* | *Enterprise Standard* only for non-sensitive workloads |
 
 ::: important

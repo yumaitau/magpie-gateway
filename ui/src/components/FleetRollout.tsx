@@ -40,7 +40,7 @@ export function FleetRolloutPanel(props: { baseUrl: string }) {
 		2
 	);
 
-	const claudeIntuneRemediate = `# Microsoft Intune Remediation Script — Claude Code Managed Settings
+	const claudeIntuneRemediate = `# Microsoft Intune Remediation Script - Claude Code Managed Settings
 # Deploy via Intune -> Devices -> Scripts and remediations (Run as System, 64-bit)
 $ErrorActionPreference = 'Stop'
 $Dir = 'C:\\Program Files\\ClaudeCode'
@@ -56,7 +56,7 @@ Set-ItemProperty -Path $RegPath -Name 'Settings' -Value $Json -Type String
 Write-Output "Applied Magpie managed settings for Claude Code -> ${cleanBase}"
 `;
 
-	const claudeIntuneDetect = `# Microsoft Intune Detection Script — Claude Code Managed Settings
+	const claudeIntuneDetect = `# Microsoft Intune Detection Script - Claude Code Managed Settings
 $Path = 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
 if (-not (Test-Path $Path)) { exit 1 }
 $Raw = Get-Content $Path -Raw
@@ -64,12 +64,12 @@ if ($Raw -match [regex]::Escape('${cleanBase}')) { exit 0 }
 exit 1
 `;
 
-	const codexReqToml = `# Enforced Codex CLI requirements — %ProgramData%\\OpenAI\\Codex\\requirements.toml
+	const codexReqToml = `# Enforced Codex CLI requirements - %ProgramData%\\OpenAI\\Codex\\requirements.toml
 [mcp_servers.magpie]
 identity = { url = "${cleanBase}/mcp" }
 `;
 
-	const codexIntuneRemediate = `# Microsoft Intune Remediation Script — Codex CLI Enforced Requirements
+	const codexIntuneRemediate = `# Microsoft Intune Remediation Script - Codex CLI Enforced Requirements
 $ErrorActionPreference = 'Stop'
 $Dir = Join-Path $env:ProgramData 'OpenAI\\Codex'
 $Path = Join-Path $Dir 'requirements.toml'
@@ -90,7 +90,7 @@ Write-Output "Applied Magpie Codex requirements -> ${cleanBase}/mcp"
 		2
 	);
 
-	const copilotIntuneRemediate = `# Microsoft Intune Remediation Script — GitHub Copilot & VS Code Managed MCP Policy
+	const copilotIntuneRemediate = `# Microsoft Intune Remediation Script - GitHub Copilot & VS Code Managed MCP Policy
 $ErrorActionPreference = 'Stop'
 $Dir = Join-Path $env:ProgramFiles 'GitHubCopilot'
 $Path = Join-Path $Dir 'managed-settings.json'
@@ -133,7 +133,7 @@ Write-Output "Applied Magpie GitHub Copilot policy -> ${cleanBase}/mcp"
 				<p className="muted-copy">
 					Generate secret-free managed configuration scripts pre-filled with your live gateway URL (
 					<code>{cleanBase}</code>) and MCP endpoint (<code>{cleanBase}/mcp</code>). Never bundle a
-					shared API key into an Intune package — distribute per-user keys or Entra tokens
+					shared API key into an Intune package; distribute per-user keys or Entra tokens
 					separately.
 				</p>
 			</div>

@@ -1,6 +1,6 @@
 # Australian DLP, PSPF markings and false-positive tuning
 
-Magpie Gateway ships with 20 built-in detectors tailored for Australian enterprises and government agencies — covering Australian Privacy Principles (APPs 3, 9, and 11), financial and healthcare identifiers, credentials/secrets, and Protective Security Policy Framework (PSPF) markings and handling caveats.
+Magpie Gateway ships with 20 built-in detectors tailored for Australian enterprises and government agencies, covering Australian Privacy Principles (APPs 3, 9, and 11), financial and healthcare identifiers, credentials/secrets, and Protective Security Policy Framework (PSPF) markings and handling caveats.
 
 The **Tune DLP** screen (`/ui/dlp-tuning`) follows a safe four-step workflow: **Choose → Adjust → Compare → Save**. Preview samples are never stored, and exact-value exceptions are stored only as keyed HMAC fingerprints.
 
@@ -38,7 +38,7 @@ On LLM model requests in **Enforcing** mode, `Redact`, `Mask`, and `Tokenise` ac
    - **Ask for approval (`requireApproval`)**: gate enforced requests for approval.
 4. *(Optional)* Expand **Exact-value exceptions and other actions** if a specific public value (such as a generic service-desk phone number `1300 000 000` or public agency email `enquiries@agency.gov.au`) should be ignored while keeping the detector strict for everything else:
    - Enter the **Exact value to ignore** (never supported for PSPF protective markings or caveats).
-   - Enter a short **Exception label** that does *not* repeat the raw value (for example `Public switchboard number`). Magpie stores only a keyed HMAC-SHA256 fingerprint — the original value cannot be read back later.
+   - Enter a short **Exception label** that does *not* repeat the raw value (for example `Public switchboard number`). Magpie stores only a keyed HMAC-SHA256 fingerprint, so the original value cannot be read back later.
 5. Under **3. Compare with a synthetic sample**, paste a harmless test sentence (never real citizen data) and select **Compare active and draft**.
 6. Inspect the side-by-side **Active DLP** vs. **Draft DLP** decision and **Sanitised preview**. Confirm the raw sensitive value never echoes in the preview.
 7. Select **Save for approval** (or **Save rule** when second-person approval is off).

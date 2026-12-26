@@ -689,7 +689,7 @@ export function ControlCentrePage() {
 								onChange={e => setSovereignMode(e.target.checked)}
 							/>
 							<span>
-								<strong>Australian Sovereign Mode</strong> — restrict routes to Australian regions
+								<strong>Australian Sovereign Mode</strong>: restrict routes to Australian regions
 								(APP 8)
 							</span>
 						</label>
@@ -703,8 +703,7 @@ export function ControlCentrePage() {
 								onChange={e => setTelemetryEnabled(e.target.checked)}
 							/>
 							<span>
-								<strong>Telemetry & phone-home</strong> — keep unchecked for zero external
-								phone-home
+								<strong>Telemetry & phone-home</strong>: keep unchecked for zero external phone-home
 							</span>
 						</label>
 
@@ -787,7 +786,7 @@ export function ControlCentrePage() {
 						<div className="cc-kill-status">
 							<span>Global kill switch</span>
 							<strong className={data.killSwitch.global ? 'cc-text-bad' : 'cc-text-ok'}>
-								{data.killSwitch.global ? 'ACTIVE — blocking traffic' : 'Off'}
+								{data.killSwitch.global ? 'ACTIVE: blocking traffic' : 'Off'}
 							</strong>
 						</div>
 

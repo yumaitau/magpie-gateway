@@ -16,17 +16,20 @@ not run those queries.
 | Revisions | `revisions` | Kept | Actor, before, after, status |
 | Audit events | `audit_events` | Setting, default 365 days | Updates and deletes raise an error. The prune function counts old rows and does not delete them |
 | Sessions | `sessions` | Until logout, idle timeout, absolute timeout, or back-channel logout | The cookie is HMAC signed. The server keeps a row so logout can revoke it |
-| SCIM users and groups | Process memory | Until restart | Not written to SQLite in this cut |
+| SCIM users and groups | `scim_users`, `scim_groups` | Until deleted via SCIM | Persisted in SQLite; user deactivation or deletion revokes portal sessions immediately |
+| SIEM audit sinks and cursors | `audit_sinks`, `audit_sink_cursors` | Until removed | Cursor tracks delivery progress per sink; sink secrets are omitted from GET responses and policy exports |
 | PKCE state and mock codes | Process memory | Until the callback | Lost on restart |
 | DLP matched text | Not stored in the hit shown to the UI | n/a | The hit preview is the replacement. Payload capture is off |
-| Presidio request | Sent only when the analyzer URL is set | Their retention, not ours | Default URL is empty |
+| Presidio request | Sent only when the analyser URL is set | Their retention, not ours | Default URL is empty |
 | Telemetry | Not sent | n/a | Off unless a sink URL is set. Audit events go to an OTLP collector only when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set |
 
 ## What a decision record contains
 
 Each decision stores the time, kind, actor, agent, tool, model,
 decision, reason, and a detail object with the phase, destination,
-region and hit metadata. It also stores correlation fields named after
+region, hit metadata, effective mode (`mode`, `organisationMode`,
+`enforcementSource`, `wouldAction`), and highest PSPF classification label
+(`highestMarking`) when present. It also stores correlation fields named after
 the OpenTelemetry GenAI conventions: operation, provider, the client's
 conversation ID (its `x-<agent>-session-id`, `session-id`, `thread-id`,
 `conversation_id` or `x-session-id` header), the W3C `traceparent`

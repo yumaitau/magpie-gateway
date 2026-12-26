@@ -76,7 +76,7 @@ For immediate SOC or platform-team visibility alongside Sentinel:
 1. Open **Protection → Alerts** (`/ui/governance/alerts`).
 2. Enter a **Destination name** (for example `SOC Teams Channel`), select **Send to → Microsoft Teams**, choose a trigger (**Security findings**, **Blocked traffic**, or **Policy and access changes**), and paste your Teams Power Automate Workflow webhook URL.
 3. Save the destination (new destinations start disabled so you can review before activating), enable it, and send a test alert.
-4. Magpie delivers structured **Adaptive Card v1.4** messages containing Event ID, Timestamp, Category, Decision, and Would-be action — with zero raw prompt text.
+4. Magpie delivers structured **Adaptive Card v1.4** messages containing Event ID, Timestamp, Category, Decision, and Would-be action, with zero raw prompt text.
 
 ## Verification
 
