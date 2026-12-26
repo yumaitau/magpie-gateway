@@ -326,7 +326,7 @@ async fn unapproved_tool_is_denied_until_alex_approves_it() {
 		.await
 		.expect("policies");
 	let html = policies.text().await.expect("html");
-	assert!(html.contains("mcp.tool.name in ['example_search']"));
+	assert!(html.contains("mcp.tool.name in [&#x27;example_search&#x27;]"));
 }
 
 #[tokio::test]
@@ -3354,4 +3354,242 @@ async fn enterprise_scim_sync_sentinel_sinks_and_live_evidence_pack() {
 		.unwrap();
 	assert_eq!(bundle["sha256"].as_str().unwrap().len(), 64);
 	assert_eq!(bundle["pack"]["schema"], "magpie.assurance-pack.v1");
+}
+
+#[tokio::test]
+async fn portal_hardening_mcp_headers_url_validation_csv_filters_and_scim_errors() {
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// 1. Stored XSS: single quotes in alert destination names are escaped inside single-quoted attributes.
+	let xss_name = "SOC' autofocus onfocus='alert(1)";
+	let saved_alert = sam
+		.post(format!("{base}/alerts"))
+		.form(&[
+			("id", ""),
+			("name", xss_name),
+			("kind", "webhook"),
+			("trigger", "security"),
+			("url", "https://alerts.example.gov.au/hook"),
+			("action", "save"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert!(saved_alert.status().is_redirection());
+	let alerts_html = sam
+		.get(format!("{base}/alerts"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		!alerts_html.contains("value='SOC' autofocus"),
+		"single quote broke out of HTML attribute: {alerts_html}"
+	);
+	assert!(alerts_html.contains("SOC&#x27; autofocus onfocus=&#x27;alert(1)"));
+
+	// 2. /mcp/check honours x-magpie-marking header for PSPF PROTECTED enforcement.
+	let mcp_resp: serde_json::Value = sam
+		.post(format!("{base}/mcp/check"))
+		.header("x-magpie-marking", "PROTECTED")
+		.json(&json!({
+			"method": "tools/call",
+			"tool": null,
+			"arguments": {"q": "status"},
+			"resultText": null,
+			"agentId": "mcp-agent",
+			"model": "example-au-model",
+			"destinationRegion": "ap-southeast-2",
+			"destinationName": "unapproved-dest",
+			"phase": "request",
+			"actor": "sam.patel@example.gov.au"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(mcp_resp["decision"], "reject", "{mcp_resp}");
+	assert!(
+		mcp_resp["reason"]
+			.as_str()
+			.unwrap_or("")
+			.contains("PROTECTED"),
+		"{mcp_resp}"
+	);
+
+	// 3. SIEM sink and Presidio URL validation reject embedded credentials and path breakout.
+	assert_eq!(
+		sam
+			.post(format!("{base}/api/magpie/sinks"))
+			.json(&json!({
+				"name": "Bad URL",
+				"kind": "otlp",
+				"enabled": false,
+				"endpoint": "https://user:pass@collector.example/v1/logs"
+			}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+	assert_eq!(
+		sam
+			.post(format!("{base}/api/magpie/sinks"))
+			.json(&json!({
+				"name": "Bad DCR",
+				"kind": "sentinel",
+				"enabled": false,
+				"endpoint": "https://dce.ingest.monitor.azure.com",
+				"dcrImmutableId": "dcr-1/../../evil",
+				"authMode": "managed-identity"
+			}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+	assert_eq!(
+		sam
+			.post(format!("{base}/api/magpie/control-centre/settings"))
+			.json(&json!({
+				"sovereignMode": true,
+				"telemetryEnabled": false,
+				"retentionDays": 365,
+				"presidioAnalyzerUrl": "https://user:secret@presidio.internal/analyze"
+			}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::BAD_REQUEST
+	);
+
+	// 4. Sensitive API endpoints return Cache-Control: no-store.
+	let scim_rot = sam
+		.post(format!("{base}/api/magpie/identity/scim-token"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(scim_rot.status(), StatusCode::OK);
+	assert_eq!(
+		scim_rot
+			.headers()
+			.get(reqwest::header::CACHE_CONTROL)
+			.and_then(|v| v.to_str().ok()),
+		Some("no-store")
+	);
+	let scim_token = scim_rot.json::<serde_json::Value>().await.unwrap()["token"]
+		.as_str()
+		.unwrap()
+		.to_string();
+
+	// 5. Filtered /audit.csv sets Content-Disposition attachment, no-store, and honours filters.
+	let csv_resp = sam
+		.get(format!("{base}/audit.csv?decision=block"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(csv_resp.status(), StatusCode::OK);
+	assert!(
+		csv_resp
+			.headers()
+			.get(reqwest::header::CONTENT_DISPOSITION)
+			.and_then(|v| v.to_str().ok())
+			.unwrap_or("")
+			.contains("attachment")
+	);
+	assert_eq!(
+		csv_resp
+			.headers()
+			.get(reqwest::header::CACHE_CONTROL)
+			.and_then(|v| v.to_str().ok()),
+		Some("no-store")
+	);
+	let csv_body = csv_resp.text().await.unwrap();
+	let data_lines: Vec<&str> = csv_body.lines().skip(1).filter(|l| !l.is_empty()).collect();
+	assert!(!data_lines.is_empty());
+	assert!(
+		data_lines.iter().all(|line| line.contains(",block,")),
+		"filtered audit.csv included non-block rows: {csv_body}"
+	);
+
+	// 6. SCIM returns 409 on case-insensitive duplicate userName, 404 on unknown ID, and pages Groups.
+	let u1 = sam
+		.post(format!("{base}/scim/v2/Users"))
+		.bearer_auth(&scim_token)
+		.json(&json!({"userName": "Morgan.Taylor@Example.gov.au"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(u1.status(), StatusCode::CREATED);
+	let u1_id = u1.json::<serde_json::Value>().await.unwrap()["id"]
+		.as_str()
+		.unwrap()
+		.to_string();
+	let dup = sam
+		.post(format!("{base}/scim/v2/Users"))
+		.bearer_auth(&scim_token)
+		.json(&json!({"userName": "morgan.taylor@example.gov.au"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(dup.status(), StatusCode::CONFLICT);
+	assert_eq!(
+		sam
+			.patch(format!("{base}/scim/v2/Users/does-not-exist"))
+			.bearer_auth(&scim_token)
+			.json(&json!({"Operations": [{"op": "replace", "path": "active", "value": false}]}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::NOT_FOUND
+	);
+	// Entra-style PATCH without path succeeds.
+	let patched: serde_json::Value = sam
+		.patch(format!("{base}/scim/v2/Users/{u1_id}"))
+		.bearer_auth(&scim_token)
+		.json(&json!({"Operations": [{"op": "Replace", "value": {"active": false}}]}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(patched["active"], false);
+
+	// Groups pagination.
+	for name in ["Cohort A", "Cohort B"] {
+		assert_eq!(
+			sam
+				.post(format!("{base}/scim/v2/Groups"))
+				.bearer_auth(&scim_token)
+				.json(&json!({"displayName": name}))
+				.send()
+				.await
+				.unwrap()
+				.status(),
+			StatusCode::CREATED
+		);
+	}
+	let paged: serde_json::Value = sam
+		.get(format!("{base}/scim/v2/Groups?startIndex=2&count=1"))
+		.bearer_auth(&scim_token)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(paged["totalResults"], 2);
+	assert_eq!(paged["itemsPerPage"], 1);
+	assert_eq!(paged["startIndex"], 2);
 }

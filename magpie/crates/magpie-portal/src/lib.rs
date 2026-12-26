@@ -356,6 +356,7 @@ async fn browser_security(
 		)
 			.into_response();
 	}
+	let path = request.uri().path().to_string();
 	let mut response = next.run(request).await;
 	// Keep the Origin header on same-origin form posts for CSRF validation,
 	// while suppressing referrers when navigating to another origin.
@@ -365,6 +366,16 @@ async fn browser_security(
 	response
 		.headers_mut()
 		.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+	if (path.starts_with("/api/")
+		|| path.starts_with("/scim/")
+		|| path == "/audit.csv"
+		|| path == "/use-cases.csv")
+		&& !response.headers().contains_key(header::CACHE_CONTROL)
+	{
+		response
+			.headers_mut()
+			.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+	}
 	response
 }
 
@@ -776,7 +787,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
 	let mut response = Redirect::to("/login").into_response();
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		"magpie_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+		clear_session_cookie(state.inner.config.cookie_secure)
 			.parse()
 			.expect("cookie"),
 	);
@@ -789,15 +800,58 @@ struct LogoutForm {
 }
 
 async fn backchannel(State(state): State<AppState>, Form(form): Form<LogoutForm>) -> Response {
-	let claims = match verify_hs256(
-		&form.logout_token,
-		state.inner.config.hmac_secret.as_bytes(),
-		&state.inner.config.audience,
-		None,
-	) {
-		Ok(claims) => claims,
-		Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+	let claims = if state.inner.config.mock_idp {
+		match verify_hs256(
+			&form.logout_token,
+			state.inner.config.hmac_secret.as_bytes(),
+			&state.inner.config.audience,
+			None,
+		) {
+			Ok(claims) => claims,
+			Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		}
+	} else if state.inner.config.oidc_enabled() {
+		let provider = match load_provider(&state, false).await {
+			Ok(provider) => provider,
+			Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+		};
+		let verify = |provider: &Provider| {
+			identity::verify_with_jwks(
+				&form.logout_token,
+				&provider.jwks,
+				&provider.discovery.issuer,
+				&state.inner.config.client_id,
+				None,
+			)
+		};
+		match verify(&provider) {
+			Ok(claims) => claims,
+			Err(error) if error.to_string().contains("No identity provider key") => {
+				let refreshed = match load_provider(&state, true).await {
+					Ok(provider) => provider,
+					Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+				};
+				match verify(&refreshed) {
+					Ok(claims) => claims,
+					Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+				}
+			},
+			Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		}
+	} else {
+		return (
+			StatusCode::BAD_REQUEST,
+			"OIDC is not configured for back-channel logout.",
+		)
+			.into_response();
 	};
+	if claims.nonce.is_some() {
+		return (
+			StatusCode::BAD_REQUEST,
+			"Logout token must not contain a nonce claim.",
+		)
+			.into_response();
+	}
 	let subject = match identity::logout_subject(&claims) {
 		Ok(subject) => subject,
 		Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
@@ -1128,7 +1182,13 @@ async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Respons
 			.count(),
 		events
 			.iter()
-			.filter(|event| event.detail.to_string().contains("\"hits\""))
+			.filter(|event| {
+				event
+					.detail
+					.get("hits")
+					.and_then(Value::as_array)
+					.is_some_and(|hits| !hits.is_empty())
+			})
 			.count(),
 		count("login"),
 		tally_table(&events, |event| event.tool.as_str(), "Tool"),
@@ -1702,6 +1762,23 @@ async fn audit_page(
 		.expect("db")
 		.search_audit(&query)
 		.unwrap_or_default();
+	let mut csv_url = reqwest::Url::parse("http://localhost/audit.csv").expect("url");
+	{
+		let mut pairs = csv_url.query_pairs_mut();
+		if !filter.decision.trim().is_empty() {
+			pairs.append_pair("decision", filter.decision.trim());
+		}
+		if !filter.actor.trim().is_empty() {
+			pairs.append_pair("actor", filter.actor.trim());
+		}
+		if !filter.kind.trim().is_empty() {
+			pairs.append_pair("kind", filter.kind.trim());
+		}
+	}
+	let csv_href = match csv_url.query() {
+		Some(q) if !q.is_empty() => format!("/audit.csv?{q}"),
+		_ => "/audit.csv".into(),
+	};
 	let body = format!(
 		r#"<form method="get" action="/audit">
 <label for="decision">Decision</label>
@@ -1712,11 +1789,12 @@ async fn audit_page(
 <input id="kind" name="kind" value="{}">
 <button type="submit">Filter</button>
 </form>
-<p><a href="/audit.csv">Export CSV</a></p>
+<p><a href="{}">Export CSV</a></p>
 {}"#,
 		ui::esc(&filter.decision),
 		ui::esc(&filter.actor),
 		ui::esc(&filter.kind),
+		ui::esc(&csv_href),
 		table_with_actions(
 			&[
 				"When",
@@ -1736,7 +1814,11 @@ async fn audit_page(
 	page(&state, &headers, "/audit", "Audit log", body)
 }
 
-async fn audit_csv(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn audit_csv(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Query(filter): Query<AuditFilter>,
+) -> Response {
 	if let Err(response) = require(&state, &headers, Permission::ExportAudit) {
 		return response;
 	}
@@ -1747,11 +1829,21 @@ async fn audit_csv(State(state): State<AppState>, headers: HeaderMap) -> Respons
 		.expect("db")
 		.search_audit(&AuditQuery {
 			limit: 1000,
+			decision: blank_to_none(&filter.decision),
+			actor: blank_to_none(&filter.actor),
+			kind: blank_to_none(&filter.kind),
 			..AuditQuery::default()
 		})
 		.unwrap_or_default();
 	(
-		[(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+		[
+			(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+			(
+				header::CONTENT_DISPOSITION,
+				"attachment; filename=\"magpie-audit.csv\"",
+			),
+			(header::CACHE_CONTROL, "no-store"),
+		],
 		magpie::audit::to_csv(&events),
 	)
 		.into_response()
@@ -1896,16 +1988,7 @@ async fn approve(
 		json!({"cel": cel}),
 		false,
 	);
-	let _ = record_audit(
-		&state,
-		"approval",
-		&session.email,
-		"",
-		&approval.name,
-		"",
-		"allow",
-		"approved",
-	);
+	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "approved");
 	Redirect::to("/approvals").into_response()
 }
 
@@ -1967,16 +2050,7 @@ async fn approvals_post(
 		serde_json::to_value(&approval).unwrap_or(json!({})),
 		false,
 	);
-	let _ = record_audit(
-		&state,
-		"approval",
-		&session.email,
-		"",
-		&approval.name,
-		"",
-		"allow",
-		"queued",
-	);
+	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "queued");
 	Redirect::to("/approvals").into_response()
 }
 
@@ -2320,11 +2394,21 @@ async fn settings_post(
 		serde_json::to_value(&kill).unwrap_or(json!({})),
 		false,
 	);
+	let presidio = form.presidio.trim().to_string();
+	if !presidio.is_empty()
+		&& let Err(msg) = validate_http_url(&presidio)
+	{
+		return (
+			StatusCode::BAD_REQUEST,
+			format!("Presidio analyser URL is invalid: {msg}"),
+		)
+			.into_response();
+	}
 	let current = load_settings(&state);
 	let body = json!({
 		"sovereignMode": form.sovereign == "true",
 		"telemetryEnabled": form.telemetry == "true",
-		"presidioAnalyzerUrl": form.presidio,
+		"presidioAnalyzerUrl": presidio,
 		"capturePayloads": false,
 		"retentionDays": form.retention,
 		"requireApproval": current.require_approval,
@@ -2368,7 +2452,14 @@ async fn use_cases_csv(State(state): State<AppState>, headers: HeaderMap) -> Res
 		.map(|approval| approval.use_case)
 		.collect::<Vec<_>>();
 	(
-		[(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+		[
+			(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+			(
+				header::CONTENT_DISPOSITION,
+				"attachment; filename=\"use-cases.csv\"",
+			),
+			(header::CACHE_CONTROL, "no-store"),
+		],
 		register::to_csv(&cases),
 	)
 		.into_response()
@@ -2652,6 +2743,12 @@ async fn mcp_check(
 	if let Ok(value) = body.actor.parse() {
 		extra.insert("x-magpie-actor", value);
 	}
+	if let Some(value) = headers.get("x-magpie-marking") {
+		extra.insert("x-magpie-marking", value.clone());
+	}
+	if let Some(value) = headers.get("x-magpie-groups") {
+		extra.insert("x-magpie-groups", value.clone());
+	}
 	copy_correlation(&headers, &mut extra);
 	let outcome = run_decision(&state, &extra, &text, phase, body.arguments.as_ref()).await;
 	Json(guardrail::mcp_response(&outcome)).into_response()
@@ -2682,7 +2779,13 @@ async fn run_decision_recorded(
 	{
 		Vec::new()
 	} else {
-		match fetch_presidio(&settings.presidio_analyzer_url, text).await {
+		match fetch_presidio(
+			&state.inner.gateway_client,
+			&settings.presidio_analyzer_url,
+			text,
+		)
+		.await
+		{
 			Ok(entities) => entities,
 			Err(error) => {
 				let actor = header_str(headers, "x-magpie-actor").unwrap_or("gateway");
@@ -2751,13 +2854,14 @@ async fn run_decision_recorded(
 	outcome
 }
 
-async fn fetch_presidio(url: &str, text: &str) -> Result<Vec<PresidioEntity>, String> {
-	let client = reqwest::Client::builder()
-		.timeout(Duration::from_secs(2))
-		.build()
-		.map_err(|error| error.to_string())?;
+async fn fetch_presidio(
+	client: &reqwest::Client,
+	url: &str,
+	text: &str,
+) -> Result<Vec<PresidioEntity>, String> {
 	let response = client
 		.post(url)
+		.timeout(Duration::from_secs(2))
 		.json(&presidio::analyzer_request(text))
 		.send()
 		.await
@@ -2857,6 +2961,30 @@ async fn scim_list_users(
 	.into_response()
 }
 
+fn scim_error(status: StatusCode, detail: impl Into<String>) -> Response {
+	(
+		status,
+		Json(json!({
+			"schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+			"status": status.as_u16().to_string(),
+			"detail": detail.into(),
+		})),
+	)
+		.into_response()
+}
+
+fn scim_err_response(error: magpie::Error) -> Response {
+	let msg = error.to_string();
+	let status = if msg.contains("already exists") {
+		StatusCode::CONFLICT
+	} else if msg.contains("not found") {
+		StatusCode::NOT_FOUND
+	} else {
+		StatusCode::BAD_REQUEST
+	};
+	scim_error(status, msg)
+}
+
 async fn scim_create_user(
 	State(state): State<AppState>,
 	headers: HeaderMap,
@@ -2869,11 +2997,29 @@ async fn scim_create_user(
 	match dir.create_user(body) {
 		Ok(user) => {
 			let store = state.inner.store.lock().expect("db");
-			let _ = store.save_scim_directory(&dir);
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM user.",
+				);
+			}
 			let _ = store.sync_scim_user_lifecycle(&user, false);
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM user created.",
+				json!({"scimUserId": user["id"], "userName": user["userName"]}),
+			));
 			(StatusCode::CREATED, Json(user)).into_response()
 		},
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
@@ -2894,7 +3040,7 @@ async fn scim_get_user(
 		.cloned()
 	{
 		Some(user) => Json(user).into_response(),
-		None => StatusCode::NOT_FOUND.into_response(),
+		None => scim_error(StatusCode::NOT_FOUND, "User not found."),
 	}
 }
 
@@ -2911,11 +3057,29 @@ async fn scim_patch_user(
 	match dir.patch_user(&id, &body) {
 		Ok(user) => {
 			let store = state.inner.store.lock().expect("db");
-			let _ = store.save_scim_directory(&dir);
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM user update.",
+				);
+			}
 			let _ = store.sync_scim_user_lifecycle(&user, false);
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM user updated.",
+				json!({"scimUserId": user["id"], "active": user["active"]}),
+			));
 			Json(user).into_response()
 		},
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
@@ -2932,27 +3096,55 @@ async fn scim_delete_user(
 	match dir.delete_user(&id) {
 		Ok(()) => {
 			let store = state.inner.store.lock().expect("db");
-			let _ = store.save_scim_directory(&dir);
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM user deletion.",
+				);
+			}
 			if let Some(user) = existing {
 				let _ = store.sync_scim_user_lifecycle(&user, true);
 			}
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM user deleted.",
+				json!({"scimUserId": id}),
+			));
 			StatusCode::NO_CONTENT.into_response()
 		},
-		Err(error) => (StatusCode::NOT_FOUND, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
-async fn scim_list_groups(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn scim_list_groups(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Query(query): Query<ScimQuery>,
+) -> Response {
 	if let Err(response) = scim_auth(&state, &headers) {
 		return response;
 	}
+	let start = if query.start_index == 0 {
+		1
+	} else {
+		query.start_index
+	};
+	let count = if query.count == 0 { 100 } else { query.count };
 	Json(
 		state
 			.inner
 			.directory
 			.lock()
 			.expect("scim")
-			.list_groups(1, 100),
+			.list_groups(start, count),
 	)
 	.into_response()
 }
@@ -2968,15 +3160,29 @@ async fn scim_create_group(
 	let mut dir = state.inner.directory.lock().expect("scim");
 	match dir.create_group(body) {
 		Ok(group) => {
-			let _ = state
-				.inner
-				.store
-				.lock()
-				.expect("db")
-				.save_scim_directory(&dir);
+			let store = state.inner.store.lock().expect("db");
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM group.",
+				);
+			}
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM group created.",
+				json!({"scimGroupId": group["id"], "displayName": group["displayName"]}),
+			));
 			(StatusCode::CREATED, Json(group)).into_response()
 		},
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
@@ -2997,7 +3203,7 @@ async fn scim_get_group(
 		.cloned()
 	{
 		Some(group) => Json(group).into_response(),
-		None => StatusCode::NOT_FOUND.into_response(),
+		None => scim_error(StatusCode::NOT_FOUND, "Group not found."),
 	}
 }
 
@@ -3013,15 +3219,29 @@ async fn scim_patch_group(
 	let mut dir = state.inner.directory.lock().expect("scim");
 	match dir.patch_group(&id, &body) {
 		Ok(group) => {
-			let _ = state
-				.inner
-				.store
-				.lock()
-				.expect("db")
-				.save_scim_directory(&dir);
+			let store = state.inner.store.lock().expect("db");
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM group update.",
+				);
+			}
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM group updated.",
+				json!({"scimGroupId": group["id"], "displayName": group["displayName"]}),
+			));
 			Json(group).into_response()
 		},
-		Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
@@ -3036,15 +3256,29 @@ async fn scim_delete_group(
 	let mut dir = state.inner.directory.lock().expect("scim");
 	match dir.delete_group(&id) {
 		Ok(()) => {
-			let _ = state
-				.inner
-				.store
-				.lock()
-				.expect("db")
-				.save_scim_directory(&dir);
+			let store = state.inner.store.lock().expect("db");
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM group deletion.",
+				);
+			}
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM group deleted.",
+				json!({"scimGroupId": id}),
+			));
 			StatusCode::NO_CONTENT.into_response()
 		},
-		Err(error) => (StatusCode::NOT_FOUND, error.to_string()).into_response(),
+		Err(error) => scim_err_response(error),
 	}
 }
 
@@ -3299,6 +3533,52 @@ fn record_audit(
 ) -> magpie::Result<()> {
 	let event = AuditEvent::new(kind, actor, agent, tool, model, decision, reason, json!({}));
 	state.inner.store.lock().expect("db").append_audit(&event)
+}
+
+fn record_approval_audit(
+	state: &AppState,
+	actor: &str,
+	approval: &Approval,
+	decision: &str,
+	reason: &str,
+) -> magpie::Result<()> {
+	let (tool, model) = match approval.kind {
+		ItemKind::Model => ("", approval.name.as_str()),
+		ItemKind::Tool | ItemKind::McpServer => (approval.name.as_str(), ""),
+	};
+	let event = AuditEvent::new(
+		"approval",
+		actor,
+		"",
+		tool,
+		model,
+		decision,
+		reason,
+		json!({
+			"id": approval.id,
+			"kind": approval.kind,
+			"expiresOn": approval.expires_on,
+		}),
+	);
+	state.inner.store.lock().expect("db").append_audit(&event)
+}
+
+pub(crate) fn validate_http_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+	let trimmed = raw.trim();
+	let url = reqwest::Url::parse(trimmed).map_err(|_| "Enter a valid http:// or https:// URL.")?;
+	if !matches!(url.scheme(), "http" | "https") {
+		return Err("URL must use http:// or https://.");
+	}
+	if url.host_str().is_none() {
+		return Err("URL must include a hostname.");
+	}
+	if !url.username().is_empty() || url.password().is_some() {
+		return Err("URL must not embed a username or password.");
+	}
+	if url.fragment().is_some() {
+		return Err("URL must not include a #fragment.");
+	}
+	Ok(url)
 }
 
 fn seed(store: &Store) -> magpie::Result<()> {
@@ -3744,6 +4024,11 @@ fn session_cookie(value: &str, secure: bool) -> String {
 	format!("magpie_session={value}; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age=43200")
 }
 
+pub(crate) fn clear_session_cookie(secure: bool) -> String {
+	let secure = if secure { "; Secure" } else { "" };
+	format!("magpie_session=; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age=0")
+}
+
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 	let raw = headers.get(header::COOKIE)?.to_str().ok()?;
 	for part in raw.split(';') {
@@ -3913,5 +4198,25 @@ mod tests {
 		let list = doc.body["approvedProtected"].as_array().unwrap();
 		assert_eq!(list.len(), 2);
 		assert_eq!(doc.revision, 2);
+	}
+
+	#[test]
+	fn ui_esc_escapes_single_quotes_and_clear_cookie_respects_secure() {
+		let escaped = ui::esc("a' onclick='alert(1)\"&<>");
+		assert!(!escaped.contains('\''));
+		assert!(escaped.contains("&#x27;"));
+		assert!(clear_session_cookie(true).contains("; Secure"));
+		assert!(!clear_session_cookie(false).contains("; Secure"));
+	}
+
+	#[test]
+	fn validate_http_url_rejects_credentials_fragments_and_non_http_schemes() {
+		assert!(validate_http_url("https://presidio.internal:5002/analyze").is_ok());
+		assert!(validate_http_url("http://127.0.0.1:8080/ingest").is_ok());
+		assert!(validate_http_url("ftp://example.com/file").is_err());
+		assert!(validate_http_url("javascript:alert(1)").is_err());
+		assert!(validate_http_url("https://user:pass@example.com/hook").is_err());
+		assert!(validate_http_url("https://example.com/hook#frag").is_err());
+		assert!(validate_http_url("not a url").is_err());
 	}
 }

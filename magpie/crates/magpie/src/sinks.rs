@@ -339,22 +339,59 @@ pub fn ocsf_api_activity(event: &AuditEvent, capture_payloads: bool) -> Value {
 }
 
 pub fn syslog_line(event: &AuditEvent) -> String {
+	let msgid = sanitise_msgid(&event.id);
 	format!(
 		"<134>1 {} magpie-gateway magpie - {} [magpie@0 kind=\"{}\" decision=\"{}\" actor=\"{}\" agent=\"{}\" tool=\"{}\" model=\"{}\"] {}",
 		event.at.to_rfc3339(),
-		event.id,
-		escape(&event.kind),
-		escape(&event.decision),
-		escape(&event.actor),
-		escape(&event.agent_id),
-		escape(&event.tool),
-		escape(&event.model),
-		escape(&event.reason)
+		msgid,
+		escape_sd_param(&event.kind),
+		escape_sd_param(&event.decision),
+		escape_sd_param(&event.actor),
+		escape_sd_param(&event.agent_id),
+		escape_sd_param(&event.tool),
+		escape_sd_param(&event.model),
+		sanitise_msg(&event.reason)
 	)
 }
 
-fn escape(value: &str) -> String {
-	value.replace('\\', "\\\\").replace('"', "'")
+fn sanitise_msgid(value: &str) -> String {
+	let cleaned: String = value
+		.chars()
+		.filter(|ch| ch.is_ascii_graphic())
+		.take(64)
+		.collect();
+	if cleaned.is_empty() {
+		"-".into()
+	} else {
+		cleaned
+	}
+}
+
+fn escape_sd_param(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	for ch in value.chars() {
+		match ch {
+			'\\' => out.push_str("\\\\"),
+			'"' => out.push_str("\\\""),
+			']' => out.push_str("\\]"),
+			'\r' | '\n' | '\t' => out.push(' '),
+			c if c.is_control() => {},
+			c => out.push(c),
+		}
+	}
+	out
+}
+
+fn sanitise_msg(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	for ch in value.chars() {
+		match ch {
+			'\r' | '\n' | '\t' => out.push(' '),
+			c if c.is_control() => {},
+			c => out.push(c),
+		}
+	}
+	out
 }
 
 #[cfg(test)]
@@ -458,5 +495,21 @@ mod tests {
 		let untraced = &untraced["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
 		assert!(untraced.get("traceId").is_none());
 		assert!(!untraced.to_string().contains("gen_ai.conversation.id"));
+	}
+
+	#[test]
+	fn syslog_escapes_sd_params_and_blocks_crlf_injection() {
+		let mut ev = event();
+		ev.id = "evt 1\r\n<134>1 forged".into();
+		ev.actor = "alex\"] [forged@0 x=\"1".into();
+		ev.tool = "tool\\name\nnext".into();
+		ev.reason = "line one\r\n<134>1 forged line\0tail".into();
+		let line = syslog_line(&ev);
+		assert!(!line.contains('\n'), "newline leaked into syslog: {line:?}");
+		assert!(!line.contains('\r'), "CR leaked into syslog: {line:?}");
+		assert!(!line.contains('\0'), "NUL leaked into syslog: {line:?}");
+		assert!(line.contains("actor=\"alex\\\"\\] [forged@0 x=\\\"1\""));
+		assert!(line.contains("tool=\"tool\\\\name next\""));
+		assert!(line.ends_with("line one  <134>1 forged linetail"));
 	}
 }

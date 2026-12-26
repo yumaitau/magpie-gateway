@@ -262,6 +262,7 @@ pub fn esc(value: &str) -> String {
 		.replace('<', "&lt;")
 		.replace('>', "&gt;")
 		.replace('"', "&quot;")
+		.replace('\'', "&#x27;")
 }
 
 const CSS: &str = r#"

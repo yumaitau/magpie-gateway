@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   detail TEXT NOT NULL,
   telemetry TEXT NOT NULL DEFAULT '{}'
 );
+CREATE INDEX IF NOT EXISTS audit_events_at ON audit_events(at);
 CREATE TRIGGER IF NOT EXISTS audit_events_no_update
 BEFORE UPDATE ON audit_events
 BEGIN
@@ -109,6 +110,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
   telemetry TEXT NOT NULL DEFAULT '{}'
 );
 ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS telemetry TEXT NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS audit_events_at ON audit_events(at);
 CREATE OR REPLACE FUNCTION magpie_audit_immutable() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION 'audit events are immutable';
@@ -693,19 +695,22 @@ impl Store {
 			match event.kind.as_str() {
 				"decision" | "llm" | "mcp" | "pool" => {
 					stats.requests += 1;
-					if matches!(event.decision.as_str(), "block" | "deny" | "reject") {
+					let denied = matches!(event.decision.as_str(), "block" | "deny" | "reject");
+					if denied {
 						stats.blocks += 1;
 					}
 					if let Some(hits) = event.detail.get("hits").and_then(|v| v.as_array()) {
 						stats.dlp_hits += hits.len() as u64;
 					}
-					let lower = event.reason.to_ascii_lowercase();
-					if lower.contains("sovereign")
-						|| lower.contains("australian")
-						|| lower.contains("protected")
-						|| lower.contains("secret")
-					{
-						stats.sovereign_denies += 1;
+					if denied {
+						let lower = event.reason.to_ascii_lowercase();
+						if lower.contains("sovereign")
+							|| lower.contains("australia")
+							|| lower.contains("protected")
+							|| lower.contains("secret")
+						{
+							stats.sovereign_denies += 1;
+						}
 					}
 				},
 				"policy" | "settings" | "access" | "alerts" | "sinks" => {
@@ -714,7 +719,7 @@ impl Store {
 				"approval" => {
 					stats.approvals += 1;
 				},
-				"auth" => {
+				"auth" | "login" => {
 					stats.logins += 1;
 				},
 				_ => {
@@ -980,5 +985,55 @@ mod tests {
 			.unwrap();
 		assert_eq!(store.delete_sessions_for_subject("user-1").unwrap(), 2);
 		assert!(store.get_session("s1").unwrap().is_none());
+	}
+
+	#[test]
+	fn monthly_stats_counts_sovereign_denies_only_on_denied_decisions() {
+		let store = Store::open_memory().unwrap();
+		// Allowed PROTECTED destination must not inflate sovereign_denies.
+		store
+			.append_audit(&AuditEvent::new(
+				"decision",
+				"alex@example.gov.au",
+				"agent-1",
+				"",
+				"example-au",
+				"allow",
+				"PROTECTED destination is approved.",
+				serde_json::json!({"hits": []}),
+			))
+			.unwrap();
+		// OFFICIAL: Sensitive offshore block says "hosted in Australia".
+		store
+			.append_audit(&AuditEvent::new(
+				"decision",
+				"alex@example.gov.au",
+				"agent-1",
+				"",
+				"example-us",
+				"block",
+				"OFFICIAL: Sensitive data must be hosted in Australia.",
+				serde_json::json!({"hits": [{"kind": "marking"}]}),
+			))
+			.unwrap();
+		// Login event recorded with kind = "login".
+		store
+			.append_audit(&AuditEvent::new(
+				"login",
+				"alex@example.gov.au",
+				"",
+				"",
+				"",
+				"allow",
+				"oidc sign-in",
+				serde_json::json!({}),
+			))
+			.unwrap();
+		let stats = store.monthly_stats(None, None).unwrap();
+		assert_eq!(stats.requests, 2);
+		assert_eq!(stats.blocks, 1);
+		assert_eq!(stats.dlp_hits, 1);
+		assert_eq!(stats.sovereign_denies, 1);
+		assert_eq!(stats.logins, 1);
 	}
 }

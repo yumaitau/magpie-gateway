@@ -286,7 +286,7 @@ fn readiness_summary(recent: &[AuditEvent]) -> Value {
 					.get("wouldAction")
 					.and_then(|value| value.as_str())
 					.unwrap_or(""),
-				"block" | "redact" | "mask" | "tokenise" | "requireApproval"
+				"block" | "redact" | "mask" | "tokenise" | "require approval" | "requireApproval"
 			)
 		})
 		.count();
@@ -688,10 +688,12 @@ async fn update_settings(
 		.presidio_analyzer_url
 		.map(|v| v.trim().to_string())
 		.unwrap_or(current.presidio_analyzer_url.clone());
-	if !presidio.is_empty() && !presidio.starts_with("http://") && !presidio.starts_with("https://") {
+	if !presidio.is_empty()
+		&& let Err(msg) = validate_http_url(&presidio)
+	{
 		return json_error(
 			StatusCode::BAD_REQUEST,
-			"Presidio analyser URL must start with http:// or https://, or be left blank.",
+			format!("Presidio analyser URL is invalid: {msg}"),
 		);
 	}
 	let next_body = json!({
@@ -1232,16 +1234,7 @@ async fn decide_item_approval(
 				json!({ "cel": cel }),
 				false,
 			);
-			let _ = record_audit(
-				&state,
-				"approval",
-				&session.email,
-				"",
-				&approval.name,
-				"",
-				"allow",
-				"approved",
-			);
+			let _ = record_approval_audit(&state, &session.email, &approval, "allow", "approved");
 			Json(json!({ "id": id, "status": "approved" })).into_response()
 		},
 		"reject" => {
@@ -1258,13 +1251,10 @@ async fn decide_item_approval(
 				);
 			}
 			drop(store);
-			let _ = record_audit(
+			let _ = record_approval_audit(
 				&state,
-				"approval",
 				&session.email,
-				"",
-				&approval.name,
-				"",
+				&approval,
 				"reject",
 				"approval rejected",
 			);
@@ -1337,15 +1327,6 @@ async fn submit_approval(
 			"Could not save approval request.",
 		);
 	}
-	let _ = record_audit(
-		&state,
-		"approval",
-		&session.email,
-		"",
-		&approval.name,
-		"",
-		"allow",
-		"queued",
-	);
+	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "queued");
 	Json(json!({ "id": id, "status": "pending" })).into_response()
 }

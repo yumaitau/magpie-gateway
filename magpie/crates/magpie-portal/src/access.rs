@@ -421,7 +421,7 @@ pub(super) fn enforcement_forms(state: &AppState, headers: &HeaderMap) -> String
 					.get("wouldAction")
 					.and_then(|value| value.as_str())
 					.unwrap_or(""),
-				"block" | "redact" | "mask" | "tokenise" | "requireApproval"
+				"block" | "redact" | "mask" | "tokenise" | "require approval" | "requireApproval"
 			)
 		})
 		.count();

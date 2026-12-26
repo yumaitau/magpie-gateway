@@ -161,7 +161,7 @@ async fn change_password(
 	let mut response = private(json!({"ok":true}));
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		"magpie_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+		clear_session_cookie(state.inner.config.cookie_secure)
 			.parse()
 			.unwrap(),
 	);

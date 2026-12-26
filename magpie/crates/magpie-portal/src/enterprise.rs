@@ -325,10 +325,17 @@ async fn map_scim_group(
 		.take(48)
 		.collect();
 	let group_id = if slug.is_empty() {
-		format!(
-			"entra-{}",
-			&body.scim_group_id[..body.scim_group_id.len().min(8)]
-		)
+		let fallback: String = body
+			.scim_group_id
+			.chars()
+			.filter(|c| c.is_ascii_alphanumeric())
+			.take(8)
+			.collect();
+		if fallback.is_empty() {
+			format!("entra-{}", magpie::new_id())
+		} else {
+			format!("entra-{fallback}")
+		}
 	} else {
 		format!("entra-{slug}")
 	};

@@ -252,19 +252,16 @@ pub fn authorisation_url(
 	pkce: &Pkce,
 	scopes: &str,
 ) -> String {
-	let mut url = format!(
-		"{endpoint}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+	let separator = if endpoint.contains('?') { '&' } else { '?' };
+	format!(
+		"{endpoint}{separator}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
 		urlencoding_min(client_id),
 		urlencoding_min(redirect_uri),
 		urlencoding_min(scopes),
 		urlencoding_min(&pkce.state),
 		urlencoding_min(&pkce.nonce),
 		urlencoding_min(&pkce.challenge),
-	);
-	if !endpoint.contains('?') && url.matches('?').count() > 1 {
-		let _ = &mut url;
-	}
-	url
+	)
 }
 
 fn urlencoding_min(value: &str) -> String {
@@ -579,6 +576,15 @@ mod tests {
 		);
 		assert!(url.contains("code_challenge_method=S256"));
 		assert!(url.contains(&pkce.state));
+		let with_query = authorisation_url(
+			"https://login.example/authorize?domain_hint=example.gov.au",
+			"client",
+			"https://portal.example/callback",
+			&pkce,
+			"openid profile email",
+		);
+		assert_eq!(with_query.matches('?').count(), 1);
+		assert!(with_query.contains("domain_hint=example.gov.au&response_type=code"));
 	}
 
 	#[test]

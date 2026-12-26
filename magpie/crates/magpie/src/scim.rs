@@ -36,19 +36,26 @@ pub struct Directory {
 
 impl Directory {
 	pub fn create_user(&mut self, mut body: Value) -> Result<Value> {
+		if !body.is_object() {
+			return Err(Error::Msg("SCIM user body must be a JSON object.".into()));
+		}
 		let user_name = body
 			.get("userName")
 			.and_then(|value| value.as_str())
+			.map(str::trim)
+			.filter(|value| !value.is_empty())
 			.ok_or_else(|| Error::Msg("SCIM user requires userName.".into()))?
 			.to_string();
-		if self
-			.users
-			.iter()
-			.any(|user| user.get("userName").and_then(|v| v.as_str()) == Some(user_name.as_str()))
-		{
+		if self.users.iter().any(|user| {
+			user
+				.get("userName")
+				.and_then(|v| v.as_str())
+				.is_some_and(|existing| existing.eq_ignore_ascii_case(&user_name))
+		}) {
 			return Err(Error::Msg("That userName already exists.".into()));
 		}
 		let id = crate::new_id();
+		body["userName"] = json!(user_name);
 		body["id"] = json!(id);
 		body["schemas"] = json!(["urn:ietf:params:scim:schemas:core:2.0:User"]);
 		if body.get("active").is_none() {
@@ -66,12 +73,36 @@ impl Directory {
 	}
 
 	pub fn replace_user(&mut self, id: &str, mut body: Value) -> Result<Value> {
+		if !body.is_object() {
+			return Err(Error::Msg("SCIM user body must be a JSON object.".into()));
+		}
+		let user_name = body
+			.get("userName")
+			.and_then(|value| value.as_str())
+			.map(str::trim)
+			.filter(|value| !value.is_empty())
+			.ok_or_else(|| Error::Msg("SCIM user requires userName.".into()))?
+			.to_string();
 		let position = self
 			.users
 			.iter()
 			.position(|user| user.get("id").and_then(|v| v.as_str()) == Some(id))
 			.ok_or_else(|| Error::Msg("User not found.".into()))?;
+		if self.users.iter().enumerate().any(|(idx, user)| {
+			idx != position
+				&& user
+					.get("userName")
+					.and_then(|v| v.as_str())
+					.is_some_and(|existing| existing.eq_ignore_ascii_case(&user_name))
+		}) {
+			return Err(Error::Msg("That userName already exists.".into()));
+		}
+		body["userName"] = json!(user_name);
 		body["id"] = json!(id);
+		body["schemas"] = json!(["urn:ietf:params:scim:schemas:core:2.0:User"]);
+		if body.get("active").is_none() {
+			body["active"] = json!(true);
+		}
 		self.users[position] = body.clone();
 		Ok(body)
 	}
@@ -107,14 +138,18 @@ impl Directory {
 	}
 
 	pub fn create_group(&mut self, mut body: Value) -> Result<Value> {
+		if !body.is_object() {
+			return Err(Error::Msg("SCIM group body must be a JSON object.".into()));
+		}
 		let display = body
 			.get("displayName")
 			.and_then(|value| value.as_str())
-			.ok_or_else(|| Error::Msg("SCIM group requires displayName.".into()))?;
-		if display.is_empty() {
-			return Err(Error::Msg("SCIM group requires displayName.".into()));
-		}
+			.map(str::trim)
+			.filter(|value| !value.is_empty())
+			.ok_or_else(|| Error::Msg("SCIM group requires displayName.".into()))?
+			.to_string();
 		let id = crate::new_id();
+		body["displayName"] = json!(display);
 		body["id"] = json!(id);
 		body["schemas"] = json!(["urn:ietf:params:scim:schemas:core:2.0:Group"]);
 		if body.get("members").is_none() {
@@ -163,11 +198,31 @@ fn filter_matches(user: &Value, filter: Option<&str>) -> bool {
 		return true;
 	};
 	let filter = filter.trim();
-	let Some(rest) = filter.strip_prefix("userName eq ") else {
+	let mut parts = filter.splitn(3, char::is_whitespace);
+	let Some(attr) = parts.next() else {
 		return false;
 	};
-	let wanted = rest.trim().trim_matches('"');
-	user.get("userName").and_then(|value| value.as_str()) == Some(wanted)
+	let Some(op) = parts.next() else {
+		return false;
+	};
+	let Some(raw_val) = parts.next() else {
+		return false;
+	};
+	if !op.eq_ignore_ascii_case("eq") {
+		return false;
+	}
+	let wanted = raw_val.trim().trim_matches('"');
+	let field = if attr.eq_ignore_ascii_case("userName") {
+		"userName"
+	} else if attr.eq_ignore_ascii_case("externalId") {
+		"externalId"
+	} else {
+		return false;
+	};
+	user
+		.get(field)
+		.and_then(|value| value.as_str())
+		.is_some_and(|existing| existing.eq_ignore_ascii_case(wanted))
 }
 
 fn page(resource: &str, items: &[&Value], start_index: usize, count: usize) -> Value {
@@ -194,6 +249,9 @@ fn apply_patch(target: &mut Value, patch: &Value) -> Result<()> {
 		.get("Operations")
 		.and_then(|value| value.as_array())
 		.ok_or_else(|| Error::Msg("SCIM patch requires Operations.".into()))?;
+	if !target.is_object() {
+		return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
+	}
 	for operation in operations {
 		let op = operation
 			.get("op")
@@ -203,28 +261,93 @@ fn apply_patch(target: &mut Value, patch: &Value) -> Result<()> {
 		let path = operation
 			.get("path")
 			.and_then(|value| value.as_str())
-			.unwrap_or("");
+			.unwrap_or("")
+			.trim();
 		let value = operation.get("value").cloned().unwrap_or(Value::Null);
 		match (op.as_str(), path) {
-			("replace" | "add", "active") => target["active"] = value,
-			("replace" | "add", "displayName") => target["displayName"] = value,
-			("replace" | "add", "userName") => target["userName"] = value,
-			("replace", "members") => target["members"] = value,
-			("add", "members") => {
-				let members = target
-					.as_object_mut()
-					.unwrap()
-					.entry("members")
-					.or_insert_with(|| json!([]));
-				if let Some(list) = members.as_array_mut() {
-					if let Some(incoming) = value.as_array() {
-						list.extend(incoming.clone());
-					} else if !value.is_null() {
-						list.push(value);
+			("replace" | "add", "") => {
+				let Some(map) = value.as_object() else {
+					return Err(Error::Msg(
+						"SCIM patch without path requires an object value.".into(),
+					));
+				};
+				for (key, val) in map {
+					match key.as_str() {
+						"active" | "displayName" | "userName" | "externalId" => {
+							target[key] = val.clone();
+						},
+						_ => {
+							return Err(Error::Msg(format!(
+								"Unsupported SCIM patch attribute {key}."
+							)));
+						},
 					}
 				}
 			},
-			("remove", "members") => target["members"] = json!([]),
+			("replace" | "add", "active") => target["active"] = value,
+			("replace" | "add", "displayName") => target["displayName"] = value,
+			("replace" | "add", "userName") => target["userName"] = value,
+			("replace" | "add", "externalId") => target["externalId"] = value,
+			("replace", "members") => target["members"] = value,
+			("add", "members") => {
+				let Some(obj) = target.as_object_mut() else {
+					return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
+				};
+				let members = obj.entry("members").or_insert_with(|| json!([]));
+				if let Some(list) = members.as_array_mut() {
+					let incoming: Vec<Value> = if let Some(arr) = value.as_array() {
+						arr.clone()
+					} else if !value.is_null() {
+						vec![value]
+					} else {
+						vec![]
+					};
+					for item in incoming {
+						let item_val = item.get("value").and_then(Value::as_str);
+						let already = item_val.is_some_and(|v| {
+							list
+								.iter()
+								.any(|existing| existing.get("value").and_then(Value::as_str) == Some(v))
+						});
+						if !already {
+							list.push(item);
+						}
+					}
+				}
+			},
+			("remove", "members") => {
+				if let Some(to_remove) = value.as_array() {
+					let ids: Vec<&str> = to_remove
+						.iter()
+						.filter_map(|item| item.get("value").and_then(Value::as_str))
+						.collect();
+					if let Some(list) = target.get_mut("members").and_then(Value::as_array_mut) {
+						list.retain(|member| {
+							member
+								.get("value")
+								.and_then(Value::as_str)
+								.is_none_or(|v| !ids.contains(&v))
+						});
+					}
+				} else {
+					target["members"] = json!([]);
+				}
+			},
+			("remove", path) if path.starts_with("members[") && path.ends_with(']') => {
+				let inner = &path["members[".len()..path.len() - 1].trim();
+				let Some(rest) = inner
+					.strip_prefix("value eq ")
+					.or_else(|| inner.strip_prefix("value EQ "))
+				else {
+					return Err(Error::Msg(format!(
+						"Unsupported SCIM patch {op} on {path}."
+					)));
+				};
+				let wanted = rest.trim().trim_matches('"');
+				if let Some(list) = target.get_mut("members").and_then(Value::as_array_mut) {
+					list.retain(|member| member.get("value").and_then(Value::as_str) != Some(wanted));
+				}
+			},
 			_ => {
 				return Err(Error::Msg(format!(
 					"Unsupported SCIM patch {op} on {path}."
@@ -394,5 +517,88 @@ mod tests {
 		);
 		directory.delete_user(&id).unwrap();
 		directory.delete_group(group_id).unwrap();
+	}
+
+	#[test]
+	fn scim_enforces_validation_case_insensitive_uniqueness_and_entra_patches() {
+		let mut directory = Directory::default();
+		assert!(directory.create_user(json!("not-an-object")).is_err());
+		assert!(directory.create_user(json!({"userName": "   "})).is_err());
+		assert!(
+			directory
+				.create_group(json!({"displayName": "   "}))
+				.is_err()
+		);
+
+		let user = directory
+			.create_user(json!({
+				"userName": "Alex.Nguyen@Example.gov.au",
+				"externalId": "entra-oid-1",
+				"displayName": "Alex"
+			}))
+			.unwrap();
+		let id = user["id"].as_str().unwrap().to_string();
+
+		// Duplicate userName is rejected case-insensitively.
+		let dup = directory
+			.create_user(json!({"userName": "alex.nguyen@example.gov.au"}))
+			.unwrap_err();
+		assert!(dup.to_string().contains("already exists"));
+
+		// Filters match userName and externalId case-insensitively.
+		assert_eq!(
+			directory.list_users(Some("userName eq \"alex.nguyen@example.gov.au\""), 1, 10)["totalResults"],
+			1
+		);
+		assert_eq!(
+			directory.list_users(Some("externalId eq \"ENTRA-OID-1\""), 1, 10)["totalResults"],
+			1
+		);
+
+		// Entra-style PATCH without path updates allowed attributes.
+		directory
+			.patch_user(
+				&id,
+				&json!({"Operations": [{"op": "Replace", "value": {"active": false, "displayName": "Alex N"}}]}),
+			)
+			.unwrap();
+		assert_eq!(directory.get_user(&id).unwrap()["active"], false);
+		assert_eq!(directory.get_user(&id).unwrap()["displayName"], "Alex N");
+
+		// Group member deduplication and filtered single-member removal.
+		let group = directory
+			.create_group(json!({"displayName": "magpie-pilot"}))
+			.unwrap();
+		let gid = group["id"].as_str().unwrap().to_string();
+		directory
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "add", "path": "members", "value": [{"value": id}, {"value": "u2"}]}]}),
+			)
+			.unwrap();
+		directory
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "add", "path": "members", "value": [{"value": id}]}]}),
+			)
+			.unwrap();
+		assert_eq!(
+			directory.get_group(&gid).unwrap()["members"]
+				.as_array()
+				.unwrap()
+				.len(),
+			2
+		);
+		directory
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "remove", "path": format!("members[value eq \"{id}\"]")}]}),
+			)
+			.unwrap();
+		let remaining = directory.get_group(&gid).unwrap()["members"]
+			.as_array()
+			.unwrap();
+		assert_eq!(remaining.len(), 1);
+		assert_eq!(remaining[0]["value"], "u2");
 	}
 }

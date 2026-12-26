@@ -300,3 +300,131 @@ async fn deployment_models_are_approved_on_first_start() {
 	let other: Value = ask("claude-fable-5-1").await.unwrap().json().await.unwrap();
 	assert_eq!(other["action"]["status_code"], 400, "{other}");
 }
+
+#[tokio::test]
+async fn oidc_backchannel_logout_verifies_jwks_and_rejects_hmac_or_nonce() {
+	let (issuer, idp) = spawn_idp().await;
+	let portal = spawn_portal(portal_config(issuer.clone(), "")).await;
+	let client = http();
+
+	let start = client
+		.get(format!("{portal}/api/auth/start"))
+		.send()
+		.await
+		.unwrap();
+	assert!(start.status().is_redirection());
+	let location = Url::parse(start.headers()[LOCATION].to_str().unwrap()).unwrap();
+	let query: HashMap<_, _> = location.query_pairs().into_owned().collect();
+	idp.codes.lock().unwrap().insert(
+		"code-bc".into(),
+		(query["code_challenge"].clone(), query["nonce"].clone()),
+	);
+	let callback = client
+		.get(format!(
+			"{portal}/api/auth/callback?code=code-bc&state={}",
+			query["state"]
+		))
+		.send()
+		.await
+		.unwrap();
+	assert!(callback.status().is_redirection());
+	assert_eq!(
+		client
+			.get(format!("{portal}/settings"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		reqwest::StatusCode::OK
+	);
+
+	// 1. Forged HS256 logout token must be rejected when mock_idp is false.
+	let forged = jsonwebtoken::encode(
+		&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+		&json!({
+			"sub": "entra-object-1",
+			"iss": issuer,
+			"aud": "client-1",
+			"exp": chrono_like_exp(),
+			"events": { magpie::identity::BACK_CHANNEL_EVENT: {} },
+		}),
+		&jsonwebtoken::EncodingKey::from_secret(b"test-secret").unwrap(),
+	)
+	.unwrap();
+	let forged_resp = client
+		.post(format!("{portal}/api/auth/backchannel"))
+		.form(&[("logout_token", forged)])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(forged_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+	// 2. RS256 logout token carrying a nonce claim must be rejected per OIDC BCL 1.0 §2.4.
+	let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+	header.kid = Some("k1".into());
+	let rsa_key = jsonwebtoken::EncodingKey::from_rsa_pem(KEY_PEM.as_bytes()).unwrap();
+	let with_nonce = jsonwebtoken::encode(
+		&header,
+		&json!({
+			"sub": "entra-object-1",
+			"iss": issuer,
+			"aud": "client-1",
+			"nonce": "forbidden-in-logout",
+			"exp": chrono_like_exp(),
+			"events": { magpie::identity::BACK_CHANNEL_EVENT: {} },
+		}),
+		&rsa_key,
+	)
+	.unwrap();
+	let nonce_resp = client
+		.post(format!("{portal}/api/auth/backchannel"))
+		.form(&[("logout_token", with_nonce)])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(nonce_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+	// Session is still active after the two rejected logout attempts.
+	assert_eq!(
+		client
+			.get(format!("{portal}/settings"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		reqwest::StatusCode::OK
+	);
+
+	// 3. Valid RS256 JWKS-signed logout token revokes the session immediately.
+	let valid_logout = jsonwebtoken::encode(
+		&header,
+		&json!({
+			"sub": "entra-object-1",
+			"iss": issuer,
+			"aud": "client-1",
+			"exp": chrono_like_exp(),
+			"events": { magpie::identity::BACK_CHANNEL_EVENT: {} },
+		}),
+		&rsa_key,
+	)
+	.unwrap();
+	let ok_resp = client
+		.post(format!("{portal}/api/auth/backchannel"))
+		.form(&[("logout_token", valid_logout)])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+	let after = client
+		.get(format!("{portal}/settings"))
+		.send()
+		.await
+		.unwrap();
+	assert!(after.status().is_redirection());
+	assert!(
+		after.headers()[LOCATION]
+			.to_str()
+			.unwrap()
+			.contains("/login")
+	);
+}

@@ -230,17 +230,15 @@ pub(super) async fn page_get(State(state): State<AppState>, headers: HeaderMap) 
 		.iter()
 		.map(|j| {
 			vec![
-				ui::esc(&j.created_at),
-				ui::esc(
-					destinations
-						.iter()
-						.find(|d| d.id == j.destination)
-						.map(|d| d.name.as_str())
-						.unwrap_or("Removed destination"),
-				),
-				ui::esc(&j.status),
+				j.created_at.clone(),
+				destinations
+					.iter()
+					.find(|d| d.id == j.destination)
+					.map(|d| d.name.clone())
+					.unwrap_or_else(|| "Removed destination".into()),
+				j.status.clone(),
 				j.attempts.to_string(),
-				ui::esc(&j.result),
+				j.result.clone(),
 			]
 		})
 		.collect::<Vec<_>>();
@@ -251,7 +249,7 @@ pub(super) async fn page_get(State(state): State<AppState>, headers: HeaderMap) 
 	page(&state, &headers, "/alerts", "Alerts", body)
 }
 fn destination_form(d: &Destination) -> String {
-	let id = if d.id.is_empty() { "new" } else { &d.id };
+	let id = ui::esc(if d.id.is_empty() { "new" } else { &d.id });
 	let input = |name: &str, label: &str, value: &str, kind: &str| {
 		format!(
 			"<label for='{id}-{name}'>{label}</label><input id='{id}-{name}' name='{name}' type='{kind}' value='{}' autocomplete='off'>",

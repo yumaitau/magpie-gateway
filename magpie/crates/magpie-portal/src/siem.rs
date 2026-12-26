@@ -357,6 +357,16 @@ async fn list_sinks(State(state): State<AppState>, headers: HeaderMap) -> Respon
 	.into_response()
 }
 
+fn is_safe_url_segment(value: &str) -> bool {
+	let trimmed = value.trim();
+	!trimmed.is_empty()
+		&& trimmed.len() <= 200
+		&& !trimmed.contains("..")
+		&& trimmed
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 	if sink.name.trim().is_empty() || sink.name.len() > 100 {
 		return Err("Enter a sink name (up to 100 characters).");
@@ -367,13 +377,16 @@ fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 	) {
 		return Err("Choose sentinel, otlp, splunk, or syslog.");
 	}
-	let ep = sink.endpoint.trim();
-	if ep.is_empty() || (!ep.starts_with("https://") && !ep.starts_with("http://")) {
-		return Err("Endpoint URL must start with https:// (or http:// for internal collectors).");
+	validate_http_url(&sink.endpoint)?;
+	if sink.secret.contains('\r') || sink.secret.contains('\n') {
+		return Err("Sink secret must not contain line breaks.");
 	}
 	if sink.kind == "sentinel" {
-		if sink.dcr_immutable_id.trim().is_empty() {
-			return Err("Microsoft Sentinel requires a Data Collection Rule (DCR) immutable ID.");
+		if !is_safe_url_segment(&sink.dcr_immutable_id) {
+			return Err("Microsoft Sentinel requires a valid Data Collection Rule (DCR) immutable ID.");
+		}
+		if !sink.stream_name.trim().is_empty() && !is_safe_url_segment(&sink.stream_name) {
+			return Err("Microsoft Sentinel stream name contains invalid characters.");
 		}
 		if !matches!(
 			sink.auth_mode.as_str(),
@@ -381,10 +394,18 @@ fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 		) {
 			return Err("Choose managed-identity or client-credentials authentication for Sentinel.");
 		}
-		if sink.auth_mode == "client-credentials"
-			&& (sink.tenant_id.trim().is_empty() || sink.client_id.trim().is_empty())
+		if sink.auth_mode == "managed-identity"
+			&& !sink.client_id.trim().is_empty()
+			&& !is_safe_url_segment(&sink.client_id)
 		{
-			return Err("Client credentials authentication requires Entra tenant ID and client ID.");
+			return Err("Managed Identity client ID contains invalid characters.");
+		}
+		if sink.auth_mode == "client-credentials"
+			&& (!is_safe_url_segment(&sink.tenant_id) || !is_safe_url_segment(&sink.client_id))
+		{
+			return Err(
+				"Client credentials authentication requires a valid Entra tenant ID and client ID.",
+			);
 		}
 	}
 	Ok(())
@@ -412,8 +433,11 @@ async fn save_sink(
 		return json_error(StatusCode::BAD_REQUEST, msg);
 	}
 	let store = state.inner.store.lock().expect("db");
-	if let Err(err) = store.save_audit_sink(&sink, &session.email) {
-		return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+	if store.save_audit_sink(&sink, &session.email).is_err() {
+		return json_error(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save SIEM audit sink.",
+		);
 	}
 	let saved = store
 		.audit_sinks()
@@ -435,14 +459,18 @@ async fn delete_sink(
 		Ok(s) => s,
 		Err(r) => return r,
 	};
-	if let Err(err) = state
+	if state
 		.inner
 		.store
 		.lock()
 		.expect("db")
 		.delete_audit_sink(&id, &session.email)
+		.is_err()
 	{
-		return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+		return json_error(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not delete SIEM audit sink.",
+		);
 	}
 	Json(json!({ "deleted": id })).into_response()
 }

@@ -191,19 +191,24 @@ fn evaluate(input: &Inspect<'_>, policy: &PolicySet<'_>) -> Outcome {
 		policy.approved_protected,
 		policy.sovereign_mode,
 	);
-	if !route.allowed {
-		return finish(input, Action::Block, String::new(), route.reason, dlp.hits);
-	}
-	let reason = if dlp.hits.is_empty() {
-		route.reason
+	let mut outcome = if !route.allowed {
+		finish(input, Action::Block, String::new(), route.reason, dlp.hits)
 	} else {
-		format!(
-			"{} DLP hit(s), action {}.",
-			dlp.hits.len(),
-			dlp.action.as_str()
-		)
+		let reason = if dlp.hits.is_empty() {
+			route.reason
+		} else {
+			format!(
+				"{} DLP hit(s), action {}.",
+				dlp.hits.len(),
+				dlp.action.as_str()
+			)
+		};
+		finish(input, dlp.action, dlp.output, reason, dlp.hits)
 	};
-	finish(input, dlp.action, dlp.output, reason, dlp.hits)
+	if let Some(marking) = dlp.highest_marking {
+		outcome.audit.detail["highestMarking"] = json!(marking.as_str());
+	}
+	outcome
 }
 
 fn finish(
@@ -598,6 +603,14 @@ mod tests {
 		let outcome = decide(&input, &policy);
 		assert_eq!(outcome.action, Action::Block);
 		assert!(outcome.reason.contains("PROTECTED") || outcome.reason.contains("approved"));
+		assert_eq!(outcome.audit.detail["highestMarking"], "PROTECTED");
+		assert!(
+			!outcome
+				.audit
+				.detail
+				.to_string()
+				.contains("ordinary sentence")
+		);
 	}
 
 	#[test]
