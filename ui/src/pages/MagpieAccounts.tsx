@@ -246,6 +246,10 @@ export function MagpiePeoplePage() {
 									className="button"
 									type="button"
 									onClick={() => {
+										if (!navigator.clipboard) {
+											setError('Clipboard unavailable. Copy the link from the field above.');
+											return;
+										}
 										void navigator.clipboard
 											.writeText(url)
 											.then(() => setCopied(true))

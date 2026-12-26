@@ -199,7 +199,7 @@ const guides: Guide[] = [
 				link: 'Review decisions'
 			}
 		],
-		done: 'You have verified expected pass/block behavior on the connected route, not just selected Enforce in a form.'
+		done: 'You have verified expected pass/block behaviour on the connected route, not just selected Enforce in a form.'
 	},
 	{
 		id: 'alerts',
@@ -453,7 +453,7 @@ const options: [string, string][] = [
 	],
 	[
 		'Telemetry and phone-home',
-		'A saved policy setting, not proof that every dependency or infrastructure component has telemetry disabled. Verify deployment-level behavior with the owner.'
+		'A saved policy setting, not proof that every dependency or infrastructure component has telemetry disabled. Verify deployment-level behaviour with the owner.'
 	],
 	[
 		'Read-only / configuration source',

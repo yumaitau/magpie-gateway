@@ -46,7 +46,7 @@ function nativeMarkup(html: string): string {
 	}
 	for (const button of document.body.querySelectorAll('button')) button.classList.add('button');
 	return DOMPurify.sanitize(document.body.innerHTML, {
-		ADD_ATTR: ['name', 'method', 'action', 'formaction']
+		ADD_ATTR: ['name', 'method', 'action']
 	});
 }
 type View = { title: string; body: string };
@@ -66,7 +66,7 @@ export function MagpieGovernancePage() {
 				headers: { ...init?.headers, 'X-Magpie-View': '1' },
 				credentials: 'same-origin'
 			});
-			if (new URL(response.url).pathname.includes('/login')) {
+			if (new URL(response.url || url, location.origin).pathname.includes('/login')) {
 				location.assign('/ui/login');
 				return;
 			}

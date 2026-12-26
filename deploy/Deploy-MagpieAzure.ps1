@@ -103,6 +103,8 @@ if ($Step -contains 'Infra') {
     Write-Host "`n=== Step 3: Terraform Infrastructure ($Location) ===" -ForegroundColor Cyan
     Push-Location $TfDir
     try {
+        # Pass the Entra client secret via TF_VAR_* so it never appears in process command-line logs.
+        $env:TF_VAR_entra_client_secret = $EntraClientSecret
         terraform init -upgrade
         $tfArgs = @(
             "-var=name_prefix=$NamePrefix",
@@ -111,7 +113,6 @@ if ($Step -contains 'Infra') {
             "-var=public_url=$PublicUrl",
             "-var=entra_tenant_id=$TenantId",
             "-var=entra_client_id=$EntraClientId",
-            "-var=entra_client_secret=$EntraClientSecret",
             "-var=azure_openai_resource_id=$AzureOpenAiResourceId",
             "-var=enable_sentinel=$($EnableSentinel.IsPresent.ToString().ToLower())",
             "-var=enable_internal_only=$($InternalOnly.IsPresent.ToString().ToLower())"
@@ -122,6 +123,7 @@ if ($Step -contains 'Infra') {
             terraform apply -auto-approve @tfArgs
         }
     } finally {
+        Remove-Item Env:TF_VAR_entra_client_secret -ErrorAction SilentlyContinue
         Pop-Location
     }
 }

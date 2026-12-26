@@ -97,10 +97,12 @@ load() {
 set_conf() { # set_conf FILE KEY VALUE: replace or append KEY="VALUE"
 	local file="$1" key="$2" value="$3" tmp
 	tmp="$(mktemp)"
-	grep -v "^$key=" "$file" >"$tmp" || true
-	printf '%s=%q\n' "$key" "$value" >>"$tmp"
-	cat "$tmp" >"$file"
-	rm -f "$tmp"
+	(
+		trap 'rm -f "$tmp"' EXIT
+		grep -v "^$key=" "$file" >"$tmp" || true
+		printf '%s=%q\n' "$key" "$value" >>"$tmp"
+		cat "$tmp" >"$file"
+	)
 }
 
 people() {
@@ -594,7 +596,7 @@ cmd_up() {
 	local tries=0
 	until curl -fs -o /dev/null "$base/healthz"; do
 		tries=$((tries + 1))
-		((tries < 90)) || die "No answer from $base/healthz after 15 minutes. Check the ECS service and the /magpie/$CLIENT log group."
+		((tries < 90)) || die "No answer from $base/healthz after 15 minutes. Check the EKS deployment with ./magpie.sh kubectl $CLIENT get pods and ./magpie.sh kubectl $CLIENT logs deploy/magpie -c portal."
 		sleep 10
 	done
 	step "Magpie Gateway is up"
@@ -769,6 +771,8 @@ cmd_sso() {
 	roles="$(jq --arg a "${ids[0]}" --arg b "${ids[1]}" --arg c "${ids[2]}" --arg d "${ids[3]}" '[.[0] + {id: $a}, .[1] + {id: $b}, .[2] + {id: $c}, .[3] + {id: $d}]' <<<"$roles")"
 	local file
 	file="$(mktemp)"
+	# shellcheck disable=SC2064
+	trap "rm -f '$file'" RETURN
 	printf '%s' "$roles" >"$file"
 	app_id="$(az ad app create --display-name "Magpie Gateway ($CLIENT)" \
 		--sign-in-audience AzureADMyOrg \
@@ -796,12 +800,15 @@ cmd_sso() {
 
 # Read the saved portal choice; magpie.conf supplies only the initial default.
 live_guardrail_mode() (
+	umask 077
 	local base="$1" jar code mode
 	jar="$(mktemp)"
 	trap 'rm -f "$jar"' EXIT
-	code="$(curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
-		--data-urlencode "username=admin" --data-urlencode "password=$MAGPIE_ADMIN_PASSWORD" \
-		"$base/api/auth/break-glass")"
+	code="$(jq -rn --arg p "$MAGPIE_ADMIN_PASSWORD" '"username=admin&password=" + ($p|@uri)' |
+		curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
+			-H 'Content-Type: application/x-www-form-urlencoded' \
+			--data-binary @- \
+			"$base/api/auth/break-glass")"
 	[[ $code == 303 || $code == 307 || $code == 302 ]] || die "Admin sign-in failed (HTTP $code)."
 	mode="$(curl -fsS -b "$jar" "$base/settings/guardrail-mode" | jq -er '.mode | select(. == "enforce" or . == "log-only")')" || die "Cannot read the live guardrail mode."
 	printf '%s' "$mode"
@@ -941,22 +948,26 @@ json_edit() { # json_edit FILE JQ_ARGS...
 	shift
 	[[ -f $file ]] || printf '{}\n' >"$file"
 	tmp="$(mktemp)"
-	jq "$@" "$file" >"$tmp" && cat "$tmp" >"$file"
-	rm -f "$tmp"
+	(
+		trap 'rm -f "$tmp"' EXIT
+		jq "$@" "$file" >"$tmp" && cat "$tmp" >"$file"
+	)
 }
 
 codex_strip() { # remove our blocks and restore the lines use commented out
 	[[ -f $CODEX_CONFIG ]] || return 0
 	local tmp
 	tmp="$(mktemp)"
-	awk '
-		/^# >>> magpie/ { skip = 1; next }
-		/^# <<< magpie/ { skip = 0; next }
-		skip { next }
-		/^# magpie-was: / { sub(/^# magpie-was: /, ""); print; next }
-		{ print }
-	' "$CODEX_CONFIG" >"$tmp" && cat "$tmp" >"$CODEX_CONFIG"
-	rm -f "$tmp"
+	(
+		trap 'rm -f "$tmp"' EXIT
+		awk '
+			/^# >>> magpie/ { skip = 1; next }
+			/^# <<< magpie/ { skip = 0; next }
+			skip { next }
+			/^# magpie-was: / { sub(/^# magpie-was: /, ""); print; next }
+			{ print }
+		' "$CODEX_CONFIG" >"$tmp" && cat "$tmp" >"$CODEX_CONFIG"
+	)
 }
 
 # Keep a copy when the current file is not already aimed at this gateway.
@@ -1176,20 +1187,26 @@ cmd_unuse() {
 
 cmd_report() {
 	load "${1:-}"
-	need curl
-	local base out jar code
+	need curl jq
+	local base out
 	base="$(url)"
 	out="$DIR/handover/report-$(date +%Y-%m-%d)"
 	mkdir -p "$out"
-	jar="$(mktemp)"
-	code="$(curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
-		--data-urlencode "username=admin" --data-urlencode "password=$MAGPIE_ADMIN_PASSWORD" \
-		"$base/api/auth/break-glass")"
-	[[ $code == 303 || $code == 307 || $code == 302 ]] || die "Admin sign-in failed (HTTP $code)."
-	curl -fsS -b "$jar" "$base/audit.csv" -o "$out/audit-log.csv"
-	curl -fsS -b "$jar" "$base/use-cases.csv" -o "$out/ai-use-case-register.csv"
-	curl -fsS -b "$jar" "$base/api/export" -o "$out/policy-export.json"
-	rm -f "$jar"
+	(
+		umask 077
+		local jar code
+		jar="$(mktemp)"
+		trap 'rm -f "$jar"' EXIT
+		code="$(jq -rn --arg p "$MAGPIE_ADMIN_PASSWORD" '"username=admin&password=" + ($p|@uri)' |
+			curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
+				-H 'Content-Type: application/x-www-form-urlencoded' \
+				--data-binary @- \
+				"$base/api/auth/break-glass")"
+		[[ $code == 303 || $code == 307 || $code == 302 ]] || die "Admin sign-in failed (HTTP $code)."
+		curl -fsS -b "$jar" "$base/audit.csv" -o "$out/audit-log.csv"
+		curl -fsS -b "$jar" "$base/use-cases.csv" -o "$out/ai-use-case-register.csv"
+		curl -fsS -b "$jar" "$base/api/export" -o "$out/policy-export.json"
+	)
 	cp "$DIR/agentgateway.yaml" "$out/gateway-config.yaml"
 	step "Report written to $out"
 	ls -1 "$out" | sed 's/^/  /'

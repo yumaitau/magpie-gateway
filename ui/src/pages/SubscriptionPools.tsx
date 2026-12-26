@@ -369,7 +369,9 @@ function PoolPanel({
 							min={1}
 							max={365}
 							value={days}
-							onChange={e => setDays(e.target.valueAsNumber)}
+							onChange={e => {
+								if (Number.isFinite(e.target.valueAsNumber)) setDays(e.target.valueAsNumber);
+							}}
 						/>
 					</label>
 					<button className="button primary" type="submit" disabled={busy || allowed.length === 0}>
@@ -538,7 +540,9 @@ function SubscriptionForm({
 						min={1}
 						max={10}
 						value={parallel}
-						onChange={e => setParallel(e.target.valueAsNumber)}
+						onChange={e => {
+							if (Number.isFinite(e.target.valueAsNumber)) setParallel(e.target.valueAsNumber);
+						}}
 					/>
 				</label>
 			) : null}

@@ -107,6 +107,13 @@ export function SiemSinksPage() {
 	}
 
 	async function handleDelete(id: string, sinkName: string) {
+		if (
+			!confirm(
+				`Remove SIEM sink "${sinkName}"? Live audit event forwarding to this destination will stop immediately.`
+			)
+		) {
+			return;
+		}
 		setError('');
 		setNotice('');
 		setBusy(`del:${id}`);
@@ -237,7 +244,7 @@ export function SiemSinksPage() {
 											<div>{sink.status.sentCount} events</div>
 											{sink.status.lastOkAt ? (
 												<span className="cc-cell-sub">
-													Last ok: {new Date(sink.status.lastOkAt).toLocaleString()}
+													Last OK: {new Date(sink.status.lastOkAt).toLocaleString()}
 												</span>
 											) : null}
 										</td>
