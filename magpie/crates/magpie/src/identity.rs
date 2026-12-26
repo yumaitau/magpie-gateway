@@ -300,12 +300,9 @@ pub struct IdClaims {
 
 pub fn issue_hs256(claims: &IdClaims, secret: &[u8]) -> Result<String> {
 	let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-	jsonwebtoken::encode(
-		&header,
-		claims,
-		&jsonwebtoken::EncodingKey::from_secret(secret),
-	)
-	.map_err(|error| Error::Msg(error.to_string()))
+	let key = jsonwebtoken::EncodingKey::from_secret(secret)
+		.map_err(|error| Error::Msg(error.to_string()))?;
+	jsonwebtoken::encode(&header, claims, &key).map_err(|error| Error::Msg(error.to_string()))
 }
 
 pub fn verify_hs256(
@@ -316,12 +313,10 @@ pub fn verify_hs256(
 ) -> Result<IdClaims> {
 	let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
 	validation.set_audience(&[audience]);
-	let data = jsonwebtoken::decode::<IdClaims>(
-		token,
-		&jsonwebtoken::DecodingKey::from_secret(secret),
-		&validation,
-	)
-	.map_err(|error| Error::Msg(error.to_string()))?;
+	let key = jsonwebtoken::DecodingKey::from_secret(secret)
+		.map_err(|error| Error::Msg(error.to_string()))?;
+	let data = jsonwebtoken::decode::<IdClaims>(token, &key, &validation)
+		.map_err(|error| Error::Msg(error.to_string()))?;
 	if let Some(expected) = expected_nonce
 		&& data.claims.nonce.as_deref() != Some(expected)
 	{
@@ -781,7 +776,7 @@ mod tests {
 		let token = jsonwebtoken::encode(
 			&header,
 			&claims,
-			&jsonwebtoken::EncodingKey::from_secret(TEST_RSA_N.trim().as_bytes()),
+			&jsonwebtoken::EncodingKey::from_secret(TEST_RSA_N.trim().as_bytes()).unwrap(),
 		)
 		.unwrap();
 		let error = verify_with_jwks(

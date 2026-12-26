@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"]
 [dev-dependencies]
 axum = "0.8"
 base64 = "0.22"
-jsonwebtoken = { version = "9", default-features = true, features = ["use_pem"] }
+jsonwebtoken = { version = "12", default-features = true, features = ["use_pem", "rust_crypto"] }
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
