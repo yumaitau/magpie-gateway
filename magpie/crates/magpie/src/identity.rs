@@ -237,11 +237,23 @@ pub enum OidcProviderKind {
 }
 
 pub fn issuer_for(kind: OidcProviderKind, tenant_or_domain: &str) -> String {
+	let value = tenant_or_domain.trim().trim_end_matches('/');
 	match kind {
-		OidcProviderKind::Entra => format!("https://login.microsoftonline.com/{tenant_or_domain}/v2.0"),
-		OidcProviderKind::Okta => format!("https://{tenant_or_domain}/oauth2/default"),
+		OidcProviderKind::Entra => {
+			let tenant = value.trim_start_matches('/');
+			format!("https://login.microsoftonline.com/{tenant}/v2.0")
+		},
+		OidcProviderKind::Okta => {
+			let host = value
+				.strip_prefix("https://")
+				.or_else(|| value.strip_prefix("http://"))
+				.unwrap_or(value)
+				.trim_end_matches('/');
+			let host = host.strip_suffix("/oauth2/default").unwrap_or(host);
+			format!("https://{host}/oauth2/default")
+		},
 		OidcProviderKind::Google => "https://accounts.google.com".to_string(),
-		OidcProviderKind::Generic => tenant_or_domain.trim_end_matches('/').to_string(),
+		OidcProviderKind::Generic => value.to_string(),
 	}
 }
 
@@ -381,7 +393,7 @@ pub fn logout_subject(claims: &IdClaims) -> Result<String> {
 			"Logout token is not a back-channel logout.".into(),
 		));
 	}
-	if claims.sub.is_empty() {
+	if claims.sub.trim().is_empty() {
 		return Err(Error::Msg("Logout token has no subject.".into()));
 	}
 	Ok(claims.sub.clone())
@@ -806,12 +818,33 @@ mod tests {
 
 	#[test]
 	fn entra_okta_and_google_issuers() {
-		assert!(issuer_for(OidcProviderKind::Entra, "contoso").contains("login.microsoftonline.com"));
-		assert!(issuer_for(OidcProviderKind::Okta, "example.okta.com").contains("okta.com"));
+		assert_eq!(
+			issuer_for(OidcProviderKind::Entra, " /contoso/ "),
+			"https://login.microsoftonline.com/contoso/v2.0"
+		);
+		assert_eq!(
+			issuer_for(
+				OidcProviderKind::Okta,
+				"https://example.okta.com/oauth2/default/"
+			),
+			"https://example.okta.com/oauth2/default"
+		);
+		assert_eq!(
+			issuer_for(OidcProviderKind::Okta, "example.okta.com/"),
+			"https://example.okta.com/oauth2/default"
+		);
 		assert_eq!(
 			issuer_for(OidcProviderKind::Google, ""),
 			"https://accounts.google.com"
 		);
+		assert_eq!(
+			issuer_for(OidcProviderKind::Generic, " https://idp.example.gov.au/ "),
+			"https://idp.example.gov.au"
+		);
+		let mut blank_sub = entra_claims();
+		blank_sub.sub = "   ".into();
+		blank_sub.events = serde_json::json!({ BACK_CHANNEL_EVENT: {} });
+		assert!(logout_subject(&blank_sub).is_err());
 	}
 
 	#[test]

@@ -432,6 +432,27 @@ async fn login(State(state): State<AppState>, headers: HeaderMap) -> Response {
 	.into_response()
 }
 
+const MAX_PENDING_LOGINS: usize = 4_096;
+
+pub(crate) async fn read_body_limited(
+	mut response: reqwest::Response,
+	max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+	if let Some(len) = response.content_length()
+		&& len > max_bytes as u64
+	{
+		return Err(format!("response exceeded {max_bytes} bytes"));
+	}
+	let mut out = Vec::new();
+	while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+		if out.len().saturating_add(chunk.len()) > max_bytes {
+			return Err(format!("response exceeded {max_bytes} bytes"));
+		}
+		out.extend_from_slice(&chunk);
+	}
+	Ok(out)
+}
+
 /// Discovery and signing keys, fetched once and again when a key is unknown.
 async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, String> {
 	if !refresh && let Some(provider) = state.inner.provider.lock().expect("provider").clone() {
@@ -443,7 +464,7 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 		.timeout(Duration::from_secs(10))
 		.build()
 		.map_err(|error| error.to_string())?;
-	let discovery: Discovery = client
+	let discovery_resp = client
 		.get(format!(
 			"{}/.well-known/openid-configuration",
 			issuer.trim_end_matches('/')
@@ -451,18 +472,22 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 		.send()
 		.await
 		.and_then(|response| response.error_for_status())
-		.map_err(|error| format!("OIDC discovery failed: {error}"))?
-		.json()
+		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+	let discovery_bytes = read_body_limited(discovery_resp, 1024 * 1024)
 		.await
 		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
-	let jwks = client
+	let discovery: Discovery = serde_json::from_slice(&discovery_bytes)
+		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+	let jwks_resp = client
 		.get(&discovery.jwks_uri)
 		.send()
 		.await
 		.and_then(|response| response.error_for_status())
-		.map_err(|error| format!("OIDC signing keys failed: {error}"))?
-		.json()
+		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
+	let jwks_bytes = read_body_limited(jwks_resp, 1024 * 1024)
 		.await
+		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
+	let jwks: identity::JwkSet = serde_json::from_slice(&jwks_bytes)
 		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
 	let provider = Provider { discovery, jwks };
 	*state.inner.provider.lock().expect("provider") = Some(provider.clone());
@@ -504,15 +529,26 @@ async fn auth_start(State(state): State<AppState>, headers: HeaderMap) -> Respon
 		&pkce,
 		"openid profile email",
 	);
+	let now = Utc::now();
 	let mut pending = state.inner.pending.lock().expect("pending");
-	pending.retain(|_, attempt| attempt.expires_at > Utc::now());
+	pending.retain(|_, attempt| attempt.expires_at > now);
+	while pending.len() >= MAX_PENDING_LOGINS {
+		let Some(oldest) = pending
+			.iter()
+			.min_by_key(|(_, attempt)| attempt.expires_at)
+			.map(|(key, _)| key.clone())
+		else {
+			break;
+		};
+		pending.remove(&oldest);
+	}
 	pending.insert(
 		pkce.state.clone(),
 		PendingLogin {
 			challenge: pkce.challenge,
 			verifier: pkce.verifier,
 			nonce: pkce.nonce,
-			expires_at: Utc::now() + chrono::Duration::minutes(10),
+			expires_at: now + chrono::Duration::minutes(10),
 		},
 	);
 	let mut response = Redirect::to(&url).into_response();
@@ -571,9 +607,18 @@ async fn auth_callback(
 	if pending.expires_at <= Utc::now() {
 		return login_error(&state, "This login attempt has expired.");
 	}
+	let finish_oidc = |claims: &IdClaims| {
+		let mut response = finish_login(&state, &headers, claims, false, None);
+		if response.status().is_redirection()
+			&& let Ok(clear) = clear_login_cookie(state.inner.config.cookie_secure).parse()
+		{
+			response.headers_mut().append(header::SET_COOKIE, clear);
+		}
+		response
+	};
 	if !state.inner.config.mock_idp {
 		return match oidc_exchange(&state, &headers, code, &pending).await {
-			Ok(claims) => finish_login(&state, &headers, &claims, false, None),
+			Ok(claims) => finish_oidc(&claims),
 			Err(error) => login_error(&state, &error),
 		};
 	}
@@ -595,7 +640,7 @@ async fn auth_callback(
 			return login_error(&state, &error.to_string());
 		},
 	};
-	finish_login(&state, &headers, &claims, false, None)
+	finish_oidc(&claims)
 }
 
 #[derive(Deserialize)]
@@ -635,7 +680,11 @@ async fn oidc_exchange(
 		.map_err(|error| format!("Token exchange failed: {error}"))?;
 	if !response.status().is_success() {
 		let status = response.status();
-		let body = response.text().await.unwrap_or_default();
+		let body = read_body_limited(response, 64 * 1024)
+			.await
+			.ok()
+			.and_then(|bytes| String::from_utf8(bytes).ok())
+			.unwrap_or_default();
 		let reason = serde_json::from_str::<Value>(&body)
 			.ok()
 			.and_then(|value| {
@@ -647,9 +696,10 @@ async fn oidc_exchange(
 			.unwrap_or_else(|| status.to_string());
 		return Err(format!("Token exchange failed: {reason}"));
 	}
-	let token: TokenResponse = response
-		.json()
+	let token_bytes = read_body_limited(response, 256 * 1024)
 		.await
+		.map_err(|error| format!("Token exchange failed: {error}"))?;
+	let token: TokenResponse = serde_json::from_slice(&token_bytes)
 		.map_err(|error| format!("Token exchange failed: {error}"))?;
 	let verify = |provider: &Provider| {
 		identity::verify_with_jwks(
@@ -778,9 +828,13 @@ fn finish_login(
 	let _ = headers;
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		session_cookie(&cookie, state.inner.config.cookie_secure)
-			.parse()
-			.expect("cookie"),
+		session_cookie(
+			&cookie,
+			state.inner.config.cookie_secure,
+			state.inner.config.absolute,
+		)
+		.parse()
+		.expect("cookie"),
 	);
 	response
 }
@@ -796,7 +850,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
 		let _ = record_audit(
 			&state,
 			"logout",
-			&session.email,
+			session_actor(&session),
 			"",
 			"",
 			"",
@@ -1103,7 +1157,11 @@ fn page(state: &AppState, headers: &HeaderMap, path: &str, title: &str, body: St
 						(header::CACHE_CONTROL, "no-store".to_string()),
 						(
 							header::SET_COOKIE,
-							session_cookie(&cookie, state.inner.config.cookie_secure),
+							session_cookie(
+								&cookie,
+								state.inner.config.cookie_secure,
+								state.inner.config.absolute,
+							),
 						),
 					],
 					Json(json!({"title":title,"body":body})),
@@ -1121,7 +1179,13 @@ fn page(state: &AppState, headers: &HeaderMap, path: &str, title: &str, body: St
 				&body,
 			))
 			.into_response();
-			if let Ok(value) = session_cookie(&cookie, state.inner.config.cookie_secure).parse() {
+			if let Ok(value) = session_cookie(
+				&cookie,
+				state.inner.config.cookie_secure,
+				state.inner.config.absolute,
+			)
+			.parse()
+			{
 				response.headers_mut().insert(header::SET_COOKIE, value);
 			}
 			response
@@ -1490,7 +1554,7 @@ async fn policies_post(
 		&state,
 		"policy",
 		"portal",
-		&session.email,
+		session_actor(&session),
 		json!({"cel": expression}),
 		second_person(&state),
 	);
@@ -1664,11 +1728,12 @@ async fn dlp_rule_post(
 		},
 		_ => return StatusCode::BAD_REQUEST.into_response(),
 	}
+	let actor = session_actor(&session);
 	match save_revision(
 		&state,
 		"dlp_rule",
 		&rule.id,
-		&session.email,
+		actor,
 		json!(rule),
 		second_person(&state),
 	) {
@@ -1677,7 +1742,7 @@ async fn dlp_rule_post(
 			let _ = record_audit(
 				&state,
 				"policy",
-				&session.email,
+				actor,
 				"",
 				"",
 				"",
@@ -2035,7 +2100,14 @@ async fn approvals_post(
 	let kind = match form.kind.as_str() {
 		"model" => ItemKind::Model,
 		"mcpServer" => ItemKind::McpServer,
-		_ => ItemKind::Tool,
+		"tool" => ItemKind::Tool,
+		_ => {
+			return (
+				StatusCode::BAD_REQUEST,
+				"Choose model, tool or mcpServer for approval kind.",
+			)
+				.into_response();
+		},
 	};
 	let mut use_case = magpie::register::UseCase::example();
 	use_case.name = form.name.clone();
@@ -2063,15 +2135,24 @@ async fn approvals_post(
 		);
 	}
 	let id = approval.id.clone();
-	let _ = save_revision(
+	let actor = session_actor(&session);
+	if save_revision(
 		&state,
 		"approval",
 		&id,
-		&session.email,
+		actor,
 		serde_json::to_value(&approval).unwrap_or(json!({})),
 		false,
-	);
-	let _ = record_approval_audit(&state, &session.email, &approval, "allow", "queued");
+	)
+	.is_err()
+	{
+		return (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save the approval request.",
+		)
+			.into_response();
+	}
+	let _ = record_approval_audit(&state, actor, &approval, "allow", "queued");
 	Redirect::to("/approvals").into_response()
 }
 
@@ -2084,11 +2165,19 @@ async fn approve_revision(
 		Ok(session) => session,
 		Err(response) => return response,
 	};
+	let actor = session_actor(&session);
 	let store = state.inner.store.lock().expect("db");
 	let Some(mut revision) = store.get_revision(&id).ok().flatten() else {
 		return (StatusCode::NOT_FOUND, "No such revision").into_response();
 	};
-	if let Err(error) = magpie::change::approve(&mut revision, &session.email) {
+	if revision.status != magpie::change::RevisionStatus::Pending {
+		return (
+			StatusCode::CONFLICT,
+			"Only a pending revision can be approved.",
+		)
+			.into_response();
+	}
+	if let Err(error) = magpie::change::approve(&mut revision, actor) {
 		return (StatusCode::FORBIDDEN, error.to_string()).into_response();
 	}
 	let current = match store.get_document(&revision.kind, &revision.doc_id) {
@@ -2106,7 +2195,7 @@ async fn approve_revision(
 		}
 		let _ = store.append_audit(&AuditEvent::new(
 			"policy",
-			&session.email,
+			actor,
 			"",
 			"",
 			"",
@@ -2127,7 +2216,7 @@ async fn approve_revision(
 		body: revision.after.clone(),
 		revision: next_revision,
 		updated_at: Utc::now().to_rfc3339(),
-		updated_by: session.email.clone(),
+		updated_by: actor.to_string(),
 		active: true,
 	};
 	if store
@@ -2144,7 +2233,7 @@ async fn approve_revision(
 	let _ = record_audit(
 		&state,
 		"policy",
-		&session.email,
+		actor,
 		"",
 		&revision.doc_id,
 		"",
@@ -2226,12 +2315,13 @@ async fn rollback_revision(
 		)
 			.into_response();
 	}
+	let actor = session_actor(&session);
 	// A rollback is a new change and follows the same second-person gate.
 	if save_revision_in_store(
 		&store,
 		&revision.kind,
 		&revision.doc_id,
-		&session.email,
+		actor,
 		revision.before.clone(),
 		(revision.kind != "kill" && approval_required) || revision.kind == "approval",
 	)
@@ -2247,7 +2337,7 @@ async fn rollback_revision(
 	let _ = record_audit(
 		&state,
 		"policy",
-		&session.email,
+		actor,
 		"",
 		&revision.doc_id,
 		"",
@@ -2364,7 +2454,7 @@ async fn guardrail_mode_post(
 		.store
 		.lock()
 		.expect("db")
-		.set_guardrail_mode(mode, &session.email);
+		.set_guardrail_mode(mode, session_actor(&session));
 	match result {
 		Ok(()) => Redirect::to("/settings").into_response(),
 		Err(_) => (
@@ -3005,7 +3095,8 @@ async fn fetch_presidio(
 	if !response.status().is_success() {
 		return Err(format!("HTTP {}", response.status()));
 	}
-	let body = response.text().await.map_err(|error| error.to_string())?;
+	let bytes = read_body_limited(response, 2 * 1024 * 1024).await?;
+	let body = String::from_utf8(bytes).map_err(|error| error.to_string())?;
 	presidio::parse_analyzer_response(&body).map_err(|error| error.to_string())
 }
 
@@ -3527,7 +3618,7 @@ fn load_settings(state: &AppState) -> Settings {
 					.filter_map(|item| item.as_str().map(str::to_string))
 					.collect()
 			})
-			.unwrap_or_else(|| vec!["example-au-model".into()]),
+			.unwrap_or_default(),
 		require_approval: body
 			.get("requireApproval")
 			.and_then(|value| value.as_bool())
@@ -4202,27 +4293,51 @@ fn mock_claims(who: &str, nonce: &str, audience: &str) -> Option<IdClaims> {
 	})
 }
 
-fn public_base(headers: &HeaderMap) -> String {
-	let host = headers
+pub(crate) fn sanitised_host(headers: &HeaderMap) -> Option<&str> {
+	let raw = headers
 		.get(header::HOST)
-		.and_then(|value| value.to_str().ok())
-		.unwrap_or("127.0.0.1");
+		.and_then(|value| value.to_str().ok())?
+		.trim();
+	if raw.is_empty()
+		|| raw.len() > 255
+		|| raw
+			.chars()
+			.any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+	{
+		return None;
+	}
+	Some(raw)
+}
+
+fn public_base(headers: &HeaderMap) -> String {
+	let host = sanitised_host(headers).unwrap_or("127.0.0.1");
 	let scheme = headers
 		.get("x-forwarded-proto")
 		.and_then(|value| value.to_str().ok())
-		.filter(|value| *value == "https")
+		.and_then(|value| value.split(',').next())
+		.map(str::trim)
+		.filter(|value| value.eq_ignore_ascii_case("https"))
+		.map(|_| "https")
 		.unwrap_or("http");
 	format!("{scheme}://{host}")
 }
 
-fn session_cookie(value: &str, secure: bool) -> String {
+fn session_cookie(value: &str, secure: bool, max_age: Duration) -> String {
 	let secure = if secure { "; Secure" } else { "" };
-	format!("magpie_session={value}; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age=43200")
+	format!(
+		"magpie_session={value}; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age={}",
+		max_age.as_secs()
+	)
 }
 
 pub(crate) fn clear_session_cookie(secure: bool) -> String {
 	let secure = if secure { "; Secure" } else { "" };
 	format!("magpie_session=; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age=0")
+}
+
+fn clear_login_cookie(secure: bool) -> String {
+	let secure = if secure { "; Secure" } else { "" };
+	format!("magpie_login=; HttpOnly; SameSite=Lax; Path=/{secure}; Max-Age=0")
 }
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -4273,7 +4388,10 @@ fn conversation_header(headers: &HeaderMap) -> Option<(header::HeaderName, &str)
 /// W3C `traceparent` trace and parent span IDs, when well formed.
 fn trace_context(headers: &HeaderMap) -> Option<(String, String)> {
 	let mut parts = header_str(headers, "traceparent")?.trim().split('-');
-	let (version, trace, span) = (parts.next()?, parts.next()?, parts.next()?);
+	let (version, trace, span, flags) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+	if version == "00" && parts.next().is_some() {
+		return None;
+	}
 	let hex = |value: &str, len: usize| {
 		value.len() == len
 			&& value
@@ -4282,7 +4400,7 @@ fn trace_context(headers: &HeaderMap) -> Option<(String, String)> {
 	};
 	// All-zero trace and span IDs are invalid.
 	let id = |value: &str, len: usize| hex(value, len) && value.bytes().any(|b| b != b'0');
-	(hex(version, 2) && version != "ff" && id(trace, 32) && id(span, 16))
+	(hex(version, 2) && version != "ff" && id(trace, 32) && id(span, 16) && hex(flags, 2))
 		.then(|| (trace.into(), span.into()))
 }
 
@@ -4414,5 +4532,47 @@ mod tests {
 		assert!(validate_http_url("https://user:pass@example.com/hook").is_err());
 		assert!(validate_http_url("https://example.com/hook#frag").is_err());
 		assert!(validate_http_url("not a url").is_err());
+	}
+
+	#[test]
+	fn public_base_session_cookie_and_trace_context_are_strict() {
+		let mut headers = HeaderMap::new();
+		headers.insert(header::HOST, "portal.example.gov.au:8443".parse().unwrap());
+		headers.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+		assert_eq!(public_base(&headers), "https://portal.example.gov.au:8443");
+
+		let mut bad_host = HeaderMap::new();
+		bad_host.insert(header::HOST, "evil.example/path@victim".parse().unwrap());
+		assert_eq!(public_base(&bad_host), "http://127.0.0.1");
+
+		assert!(
+			session_cookie("tok", true, Duration::from_secs(3600)).contains("; Secure; Max-Age=3600")
+		);
+		assert!(clear_login_cookie(true).contains("magpie_login=;"));
+		assert!(clear_login_cookie(true).contains("; Max-Age=0"));
+
+		let mut good_trace = HeaderMap::new();
+		good_trace.insert(
+			"traceparent",
+			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+				.parse()
+				.unwrap(),
+		);
+		assert_eq!(
+			trace_context(&good_trace),
+			Some((
+				"4bf92f3577b34da6a3ce929d0e0e4736".into(),
+				"00f067aa0ba902b7".into()
+			))
+		);
+		for bad in [
+			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ZZ",
+			"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+		] {
+			let mut h = HeaderMap::new();
+			h.insert("traceparent", bad.parse().unwrap());
+			assert!(trace_context(&h).is_none(), "expected rejection for {bad}");
+		}
 	}
 }

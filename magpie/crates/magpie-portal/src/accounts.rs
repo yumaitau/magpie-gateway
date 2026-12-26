@@ -591,8 +591,8 @@ async fn login_json(
 		);
 	}
 	let mut out = private(json!({"ok":true}));
-	if let Some(cookie) = response.headers().get(header::SET_COOKIE) {
-		out.headers_mut().insert(header::SET_COOKIE, cookie.clone());
+	for cookie in response.headers().get_all(header::SET_COOKIE) {
+		out.headers_mut().append(header::SET_COOKIE, cookie.clone());
 	}
 	out
 }

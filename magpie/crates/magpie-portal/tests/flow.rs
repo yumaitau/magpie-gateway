@@ -3882,3 +3882,122 @@ async fn mcp_check_hardening_scim_put_group_filter_use_cases_and_security_header
 		StatusCode::NO_CONTENT
 	);
 }
+
+#[tokio::test]
+async fn auth_cookie_lifetime_fail_closed_protected_and_revision_status_codes() {
+	// 1. Fresh unseeded portal fails closed on PROTECTED traffic (no default example-au-model fallback).
+	let mut unseeded = config(BreakGlassConfig::default(), false);
+	unseeded.seed_examples = false;
+	unseeded.absolute = std::time::Duration::from_secs(7200);
+	let unseeded_base = spawn_with(unseeded).await;
+	let (client_u, _) = client(&unseeded_base);
+	let protected_check: serde_json::Value = client_u
+		.post(format!("{unseeded_base}/guardrails/request"))
+		.header("x-magpie-region", "ap-southeast-2")
+		.header("x-magpie-destination", "example-au-model")
+		.header("x-magpie-marking", "PROTECTED")
+		.json(&json!({"body": {"messages": [{"role": "user", "content": "Briefing note"}]}}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(
+		protected_check["action"]["status_code"], 400,
+		"{protected_check}"
+	);
+	assert!(
+		protected_check["action"]["body"]
+			.as_str()
+			.unwrap_or("")
+			.contains("PROTECTED")
+			|| protected_check["action"]["reason"]
+				.as_str()
+				.unwrap_or("")
+				.contains("PROTECTED"),
+		"{protected_check}"
+	);
+
+	// 2. OIDC login honours configured absolute session lifetime and clears magpie_login cookie.
+	let cb_headers = login(&client_u, &unseeded_base, "sam").await;
+	let set_cookies: Vec<String> = cb_headers
+		.get_all(SET_COOKIE)
+		.iter()
+		.filter_map(|v| v.to_str().ok().map(str::to_string))
+		.collect();
+	assert!(
+		set_cookies
+			.iter()
+			.any(|c| c.starts_with("magpie_session=") && c.contains("Max-Age=7200")),
+		"expected session cookie with configured Max-Age=7200: {set_cookies:?}"
+	);
+	assert!(
+		set_cookies
+			.iter()
+			.any(|c| c.starts_with("magpie_login=;") && c.contains("Max-Age=0")),
+		"expected magpie_login clear cookie: {set_cookies:?}"
+	);
+
+	// 3. /approvals rejects unknown kind with 400, /revisions/{id}/approve rejects non-pending with 409,
+	//    and /api/magpie/identity/scim-token responds with Cache-Control: no-store.
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	let (alex, _) = client(&base);
+	login(&sam, &base, "sam").await;
+	login(&alex, &base, "alex").await;
+
+	let bad_kind = sam
+		.post(format!("{base}/approvals"))
+		.form(&[
+			("name", "bad-kind-item"),
+			("kind", "unknownKind"),
+			("business_owner", "sam@example.gov.au"),
+			("purpose", "Test"),
+			("classification", "OFFICIAL"),
+			("expires_on", "2099-01-01"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+	// Submit a policy revision as Sam, approve as Alex, then attempt to approve again -> 409 Conflict.
+	let policy_post = sam
+		.post(format!("{base}/policies"))
+		.form(&[
+			("mode", "raw"),
+			("raw", "destination.region == 'ap-southeast-2'"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(policy_post.status(), StatusCode::OK);
+	let policies_html = policy_post.text().await.unwrap();
+	let rev_id = policies_html
+		.split("/revisions/")
+		.nth(1)
+		.and_then(|s| s.split("/approve").next())
+		.expect("pending revision id")
+		.to_string();
+	let first_approve = alex
+		.post(format!("{base}/revisions/{rev_id}/approve"))
+		.send()
+		.await
+		.unwrap();
+	assert!(first_approve.status().is_redirection());
+	let second_approve = alex
+		.post(format!("{base}/revisions/{rev_id}/approve"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(second_approve.status(), StatusCode::CONFLICT);
+
+	let rotate = sam
+		.post(format!("{base}/api/magpie/identity/scim-token"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(rotate.status(), StatusCode::OK);
+	assert_eq!(rotate.headers()["cache-control"], "no-store");
+}

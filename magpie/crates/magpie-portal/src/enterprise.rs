@@ -40,8 +40,14 @@ fn public_base(state: &AppState, headers: &HeaderMap) -> String {
 			.trim_end_matches('/')
 			.to_string();
 	}
-	let host = header_str(headers, "host").unwrap_or("localhost:8088");
-	let scheme = if state.inner.config.cookie_secure {
+	let host = crate::sanitised_host(headers).unwrap_or("localhost:8088");
+	let forwarded_https = headers
+		.get("x-forwarded-proto")
+		.and_then(|value| value.to_str().ok())
+		.and_then(|value| value.split(',').next())
+		.map(str::trim)
+		.is_some_and(|value| value.eq_ignore_ascii_case("https"));
+	let scheme = if state.inner.config.cookie_secure || forwarded_https {
 		"https"
 	} else {
 		"http"
@@ -194,11 +200,14 @@ async fn rotate_scim_token(State(state): State<AppState>, headers: HeaderMap) ->
 			"Could not rotate SCIM bearer token.",
 		);
 	}
-	Json(json!({
-		"token": token,
-		"note": "Copy this SCIM secret token into Microsoft Entra ID Enterprise Application → Provisioning. It will not be shown again."
-	}))
-	.into_response()
+	(
+		[(header::CACHE_CONTROL, "no-store")],
+		Json(json!({
+			"token": token,
+			"note": "Copy this SCIM secret token into Microsoft Entra ID Enterprise Application → Provisioning. It will not be shown again."
+		})),
+	)
+		.into_response()
 }
 
 async fn test_oidc_discovery(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -249,7 +258,18 @@ async fn test_oidc_discovery(State(state): State<AppState>, headers: HeaderMap) 
 		}))
 		.into_response();
 	}
-	match resp.json::<Discovery>().await {
+	let bytes = match crate::read_body_limited(resp, 256 * 1024).await {
+		Ok(bytes) => bytes,
+		Err(_) => {
+			return Json(json!({
+				"ok": false,
+				"url": url,
+				"error": "Discovery response was too large or unreadable."
+			}))
+			.into_response();
+		},
+	};
+	match serde_json::from_slice::<Discovery>(&bytes) {
 		Ok(disc) => Json(json!({
 			"ok": true,
 			"url": url,

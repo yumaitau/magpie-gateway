@@ -48,9 +48,13 @@ pub(super) fn redirect_signed_in(state: &AppState, headers: &HeaderMap) -> Optio
 		.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		session_cookie(&cookie, state.inner.config.cookie_secure)
-			.parse()
-			.unwrap(),
+		session_cookie(
+			&cookie,
+			state.inner.config.cookie_secure,
+			state.inner.config.absolute,
+		)
+		.parse()
+		.unwrap(),
 	);
 	Some(response)
 }
@@ -149,9 +153,13 @@ async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response 
 		.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		session_cookie(&cookie, state.inner.config.cookie_secure)
-			.parse()
-			.unwrap(),
+		session_cookie(
+			&cookie,
+			state.inner.config.cookie_secure,
+			state.inner.config.absolute,
+		)
+		.parse()
+		.unwrap(),
 	);
 	response
 }
@@ -526,9 +534,13 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 		.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
 	response.headers_mut().insert(
 		header::SET_COOKIE,
-		session_cookie(&cookie, state.inner.config.cookie_secure)
-			.parse()
-			.unwrap(),
+		session_cookie(
+			&cookie,
+			state.inner.config.cookie_secure,
+			state.inner.config.absolute,
+		)
+		.parse()
+		.unwrap(),
 	);
 	response
 }
@@ -588,9 +600,13 @@ fn serve_frontend(state: &AppState, path: &str, cookie: &str) -> Response {
 	if !cookie.is_empty() {
 		response.headers_mut().insert(
 			header::SET_COOKIE,
-			session_cookie(cookie, state.inner.config.cookie_secure)
-				.parse()
-				.unwrap(),
+			session_cookie(
+				cookie,
+				state.inner.config.cookie_secure,
+				state.inner.config.absolute,
+			)
+			.parse()
+			.unwrap(),
 		);
 	}
 	response
