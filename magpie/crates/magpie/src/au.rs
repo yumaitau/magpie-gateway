@@ -148,31 +148,36 @@ fn luhn(digits: &[u8]) -> bool {
 		== 0
 }
 
-fn scan_additional(text: &str, hits: &mut Vec<AuHit>) {
-	for run in digit_runs(text) {
-		let digits: Vec<u8> = run.digits.bytes().map(|b| b - b'0').collect();
-		if ihi_valid(&digits) {
-			push_hit(
-				hits,
-				IdentifierKind::Ihi,
-				&run,
-				Confidence::Checksum,
-				"IHI: 800360 prefix, 16 digits and Luhn; does not prove issuance or ownership.",
-			);
-		} else if (13..=16).contains(&digits.len())
-			&& matches!(digits[0], 3..=6)
-			&& luhn(&digits)
-			&& !digits.iter().all(|d| *d == digits[0])
-		{
-			push_hit(
-				hits,
-				IdentifierKind::PaymentCard,
-				&run,
-				Confidence::Checksum,
-				"Payment card candidate: length, issuer prefix and Luhn; not account verification.",
-			);
-		}
+fn scan_payment_and_ihi(run: &Run, hits: &mut Vec<AuHit>) -> bool {
+	let digits: Vec<u8> = run.digits.bytes().map(|b| b - b'0').collect();
+	if ihi_valid(&digits) {
+		push_hit(
+			hits,
+			IdentifierKind::Ihi,
+			run,
+			Confidence::Checksum,
+			"IHI: 800360 prefix, 16 digits and Luhn; does not prove issuance or ownership.",
+		);
+		return true;
 	}
+	if (13..=16).contains(&digits.len())
+		&& matches!(digits[0], 3..=6)
+		&& luhn(&digits)
+		&& !digits.iter().all(|d| *d == digits[0])
+	{
+		push_hit(
+			hits,
+			IdentifierKind::PaymentCard,
+			run,
+			Confidence::Checksum,
+			"Payment card candidate: length, issuer prefix and Luhn; not account verification.",
+		);
+		return true;
+	}
+	false
+}
+
+fn scan_additional(text: &str, hits: &mut Vec<AuHit>) {
 	static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let email = EMAIL.get_or_init(|| {
 		regex::Regex::new(r"(?i)\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+\b").unwrap()
@@ -300,44 +305,76 @@ struct Run {
 	separated: bool,
 }
 
-fn digit_runs(text: &str) -> Vec<Run> {
+#[derive(Clone, Copy)]
+struct DigitGroup {
+	start: usize,
+	end: usize,
+	sep_before: u8,
+}
+
+struct DigitChain {
+	groups: Vec<DigitGroup>,
+}
+
+impl DigitChain {
+	fn span_run(&self, text: &str, from: usize, to: usize) -> Option<Run> {
+		let start = self.groups[from].start;
+		let end = self.groups[to].end;
+		let mut digits = String::new();
+		for group in &self.groups[from..=to] {
+			digits.push_str(&text[group.start..group.end]);
+			if digits.len() > 16 {
+				return None;
+			}
+		}
+		if !(6..=16).contains(&digits.len()) {
+			return None;
+		}
+		Some(Run {
+			digits,
+			start,
+			end,
+			separated: to > from,
+		})
+	}
+}
+
+fn digit_chains(text: &str) -> Vec<DigitChain> {
+	const MAX_CHAIN_GROUPS: usize = 64;
 	let bytes = text.as_bytes();
-	let mut runs = Vec::new();
+	let mut chains = Vec::new();
 	let mut index = 0;
 	while index < bytes.len() {
 		if !bytes[index].is_ascii_digit() {
 			index += 1;
 			continue;
 		}
-		let start = index;
-		let mut digits = String::new();
-		let mut separated = false;
-		while index < bytes.len() {
-			if bytes[index].is_ascii_digit() {
-				digits.push(bytes[index] as char);
+		let mut groups = Vec::new();
+		let mut sep_before = 0u8;
+		while index < bytes.len() && groups.len() < MAX_CHAIN_GROUPS {
+			let g_start = index;
+			while index < bytes.len() && bytes[index].is_ascii_digit() {
 				index += 1;
-				continue;
 			}
-			let separator = bytes[index] == b' ' || bytes[index] == b'-';
+			groups.push(DigitGroup {
+				start: g_start,
+				end: index,
+				sep_before,
+			});
+			let separator = index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'-');
 			let next_digit = index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit();
-			if separator && next_digit && !digits.is_empty() && digits.len() < 16 {
-				separated = true;
+			if separator && next_digit {
+				sep_before = bytes[index];
 				index += 1;
 				continue;
 			}
 			break;
 		}
-		let end = index;
-		if (6..=16).contains(&digits.len()) {
-			runs.push(Run {
-				digits,
-				start,
-				end,
-				separated,
-			});
+		if !groups.is_empty() {
+			chains.push(DigitChain { groups });
 		}
 	}
-	runs
+	chains
 }
 
 fn window(text: &str, start: usize, end: usize) -> String {
@@ -396,111 +433,188 @@ fn push_hit(
 	});
 }
 
+fn scan_run(
+	text: &str,
+	run: &Run,
+	sub_window: bool,
+	has_crn_label: bool,
+	has_licence_label: bool,
+	has_account_label: bool,
+	hits: &mut Vec<AuHit>,
+) -> bool {
+	let before_len = hits.len();
+	let around = window(text, run.start, run.end);
+	let digits: Vec<u8> = run.digits.bytes().map(|byte| byte - b'0').collect();
+	if digits.len() == 11
+		&& abn_valid(&digits)
+		&& (run.separated || contains_any(&around, &["abn", "australian business number"]))
+	{
+		push_hit(
+			hits,
+			IdentifierKind::Abn,
+			run,
+			Confidence::Checksum,
+			"ABN modulus 89, ABR format note",
+		);
+	}
+	if digits.len() == 9
+		&& acn_valid(&digits)
+		&& ((!sub_window && run.separated)
+			|| contains_any(&around, &["acn", "australian company number"]))
+	{
+		push_hit(
+			hits,
+			IdentifierKind::Acn,
+			run,
+			Confidence::Checksum,
+			"ACN modified modulus 10, ASIC Datastream Appendix B",
+		);
+	}
+	if (digits.len() == 10 || digits.len() == 11) && medicare_valid(&digits) {
+		push_hit(
+			hits,
+			IdentifierKind::Medicare,
+			run,
+			Confidence::Checksum,
+			"Medicare check digit from the ADHA conformance profile, Appendix E",
+		);
+	}
+	let labelled_tfn = contains_any(&around, &["tfn", "tax file"]);
+	if (digits.len() == 8 || digits.len() == 9)
+		&& (labelled_tfn || (!sub_window && tfn_candidate(&digits)))
+	{
+		push_hit(
+			hits,
+			IdentifierKind::Tfn,
+			run,
+			if labelled_tfn {
+				Confidence::Labelled
+			} else {
+				Confidence::Heuristic
+			},
+			"TFN candidate: labelled length or Bower-compatible mod-11 heuristic; not ATO verification.",
+		);
+	}
+	if digits.len() == 6
+		&& (run.separated || contains_any(&around, &["bsb"]))
+		&& contains_any(&around, &["bsb", "bank state branch"])
+	{
+		push_hit(
+			hits,
+			IdentifierKind::Bsb,
+			run,
+			Confidence::Format,
+			"BSB is six digits. AusPayNet publishes no account-number checksum.",
+		);
+	}
+	let _ = scan_payment_and_ihi(run, hits);
+	if has_crn_label {
+		scan_crn_run(text, run, &around, hits);
+	}
+	if has_licence_label {
+		scan_licence_run(run, &around, hits);
+	}
+	if has_account_label {
+		scan_account_run(run, &around, hits);
+	}
+	hits.len() > before_len
+}
+
 pub fn scan(text: &str) -> Vec<AuHit> {
 	let mut hits = Vec::new();
-	for run in digit_runs(text) {
-		let around = window(text, run.start, run.end);
-		let digits: Vec<u8> = run.digits.bytes().map(|byte| byte - b'0').collect();
-		if digits.len() == 11
-			&& abn_valid(&digits)
-			&& (run.separated || contains_any(&around, &["abn", "australian business number"]))
-		{
-			push_hit(
-				&mut hits,
-				IdentifierKind::Abn,
+	scan_phone(text, &mut hits);
+	let lower = text.to_ascii_lowercase();
+	let has_crn_label =
+		lower.contains("crn") || lower.contains("centrelink") || lower.contains("customer reference");
+	let has_licence_label = lower.contains("licence") || lower.contains("license");
+	let has_account_label = lower.contains("account") || lower.contains("acct");
+
+	for chain in digit_chains(text) {
+		let count = chain.groups.len();
+		let chain_start = chain.groups[0].start;
+		let chain_end = chain.groups[count - 1].end;
+		let full_matched = chain.span_run(text, 0, count - 1).is_some_and(|run| {
+			scan_run(
+				text,
 				&run,
-				Confidence::Checksum,
-				"ABN modulus 89, ABR format note",
-			);
-		}
-		if digits.len() == 9
-			&& acn_valid(&digits)
-			&& (run.separated || contains_any(&around, &["acn", "australian company number"]))
-		{
-			push_hit(
+				false,
+				has_crn_label,
+				has_licence_label,
+				has_account_label,
 				&mut hits,
-				IdentifierKind::Acn,
-				&run,
-				Confidence::Checksum,
-				"ACN modified modulus 10, ASIC Datastream Appendix B",
-			);
-		}
-		if (digits.len() == 10 || digits.len() == 11) && medicare_valid(&digits) {
-			push_hit(
-				&mut hits,
-				IdentifierKind::Medicare,
-				&run,
-				Confidence::Checksum,
-				"Medicare check digit from the ADHA conformance profile, Appendix E",
-			);
-		}
-		if (digits.len() == 8 || digits.len() == 9)
-			&& (contains_any(&around, &["tfn", "tax file"]) || tfn_candidate(&digits))
-		{
-			push_hit(
-				&mut hits,
-				IdentifierKind::Tfn,
-				&run,
-				if contains_any(&around, &["tfn", "tax file"]) {
-					Confidence::Labelled
-				} else {
-					Confidence::Heuristic
-				},
-				"TFN candidate: labelled length or Bower-compatible mod-11 heuristic; not ATO verification.",
-			);
-		}
-		if digits.len() == 6
-			&& (run.separated || contains_any(&around, &["bsb"]))
-			&& contains_any(&around, &["bsb", "bank state branch"])
-		{
-			push_hit(
-				&mut hits,
-				IdentifierKind::Bsb,
-				&run,
-				Confidence::Format,
-				"BSB is six digits. AusPayNet publishes no account-number checksum.",
-			);
+			)
+		});
+		let covered_by_phone = hits.iter().any(|hit| {
+			hit.kind == IdentifierKind::Phone && hit.start <= chain_start && hit.end >= chain_end
+		});
+		if !full_matched && !covered_by_phone && count >= 2 {
+			// Adjacent space-separated numeric tokens (e.g. a year followed by an ABN or a
+			// BSB followed by an account number) can merge into one chain; test non-overlapping
+			// space-delimited sub-spans longest-first without splitting hyphenated tokens.
+			let mut matched_spans: Vec<(usize, usize)> = Vec::new();
+			for span_len in (1..count).rev() {
+				for from in 0..=count - span_len {
+					let to = from + span_len - 1;
+					if (from > 0 && chain.groups[from].sep_before != b' ')
+						|| (to + 1 < count && chain.groups[to + 1].sep_before != b' ')
+					{
+						continue;
+					}
+					let Some(run) = chain.span_run(text, from, to) else {
+						continue;
+					};
+					if matched_spans
+						.iter()
+						.any(|&(s, e)| run.start < e && run.end > s)
+					{
+						continue;
+					}
+					if scan_run(
+						text,
+						&run,
+						true,
+						has_crn_label,
+						has_licence_label,
+						has_account_label,
+						&mut hits,
+					) {
+						matched_spans.push((run.start, run.end));
+					}
+				}
+			}
 		}
 	}
 	scan_additional(text, &mut hits);
-	scan_crn(text, &mut hits);
 	scan_passport(text, &mut hits);
 	scan_mrz(text, &mut hits);
-	scan_licence(text, &mut hits);
-	scan_phone(text, &mut hits);
 	scan_address(text, &mut hits);
-	scan_account(text, &mut hits);
 	hits.sort_by_key(|hit| (hit.start, hit.end));
 	hits
 }
 
-fn scan_crn(text: &str, hits: &mut Vec<AuHit>) {
-	let lower = text.to_ascii_lowercase();
-	if !lower.contains("crn")
-		&& !lower.contains("centrelink")
-		&& !lower.contains("customer reference")
-	{
+fn scan_crn_run(text: &str, run: &Run, around_base: &str, hits: &mut Vec<AuHit>) {
+	let bytes = text.as_bytes();
+	if run.digits.len() != 9 || run.end >= bytes.len() || !bytes[run.end].is_ascii_alphabetic() {
 		return;
 	}
-	let bytes = text.as_bytes();
-	for run in digit_runs(text) {
-		if run.digits.len() != 9 || run.end >= bytes.len() || !bytes[run.end].is_ascii_alphabetic() {
-			continue;
-		}
-		let end = run.end + 1;
-		if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-			continue;
-		}
-		let around = window(text, run.start, end);
-		if contains_any(&around, &["crn", "centrelink", "customer reference"]) {
-			hits.push(AuHit {
-				kind: IdentifierKind::Crn,
-				start: run.start,
-				end,
-				confidence: Confidence::Format,
-				note: "CRN is 9 digits and a letter. Services Australia does not publish a checksum.",
-			});
-		}
+	let end = run.end + 1;
+	if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+		return;
+	}
+	let _ = around_base;
+	let around = window(text, run.start, end);
+	if contains_any(&around, &["crn", "centrelink", "customer reference"])
+		&& !hits
+			.iter()
+			.any(|hit| hit.kind == IdentifierKind::Crn && hit.start == run.start && hit.end == end)
+	{
+		hits.push(AuHit {
+			kind: IdentifierKind::Crn,
+			start: run.start,
+			end,
+			confidence: Confidence::Format,
+			note: "CRN is 9 digits and a letter. Services Australia does not publish a checksum.",
+		});
 	}
 }
 
@@ -604,51 +718,44 @@ fn scan_mrz(text: &str, hits: &mut Vec<AuHit>) {
 	}
 }
 
-fn scan_licence(text: &str, hits: &mut Vec<AuHit>) {
-	let lower = text.to_ascii_lowercase();
-	if !lower.contains("licence") && !lower.contains("license") {
+fn scan_licence_run(run: &Run, around: &str, hits: &mut Vec<AuHit>) {
+	if !contains_any(around, &["licence", "license"]) {
 		return;
 	}
-	for run in digit_runs(text) {
-		let around = window(text, run.start, run.end);
-		if !contains_any(&around, &["licence", "license"]) {
-			continue;
-		}
-		if contains_word(&around, &["victoria", "vic"]) && run.digits.len() == 9 {
-			push_hit(
-				hits,
-				IdentifierKind::DriverLicence,
-				&run,
-				Confidence::Format,
-				"Victoria usually uses nine digits. No official checksum was found.",
-			);
-		} else if contains_word(
-			&around,
-			&[
-				"nsw",
-				"qld",
-				"sa",
-				"wa",
-				"tas",
-				"nt",
-				"act",
-				"new south wales",
-				"queensland",
-				"south australia",
-				"western australia",
-				"tasmania",
-				"northern territory",
-				"australian capital territory",
-			],
-		) {
-			push_hit(
-				hits,
-				IdentifierKind::DriverLicence,
-				&run,
-				Confidence::Labelled,
-				"Labelled driver licence number. That jurisdiction has not published a checksum or a digit length we can rely on.",
-			);
-		}
+	if contains_word(around, &["victoria", "vic"]) && run.digits.len() == 9 {
+		push_hit(
+			hits,
+			IdentifierKind::DriverLicence,
+			run,
+			Confidence::Format,
+			"Victoria usually uses nine digits. No official checksum was found.",
+		);
+	} else if contains_word(
+		around,
+		&[
+			"nsw",
+			"qld",
+			"sa",
+			"wa",
+			"tas",
+			"nt",
+			"act",
+			"new south wales",
+			"queensland",
+			"south australia",
+			"western australia",
+			"tasmania",
+			"northern territory",
+			"australian capital territory",
+		],
+	) {
+		push_hit(
+			hits,
+			IdentifierKind::DriverLicence,
+			run,
+			Confidence::Labelled,
+			"Labelled driver licence number. That jurisdiction has not published a checksum or a digit length we can rely on.",
+		);
 	}
 }
 
@@ -691,7 +798,7 @@ fn scan_address(text: &str, hits: &mut Vec<AuHit>) {
 	static ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let pattern = ADDRESS.get_or_init(|| {
 		regex::Regex::new(
-			r"(?i)\b(?:street|st|road|rd|avenue|ave|drive|dr|court|ct|parade|crescent|lane|place|terrace|highway|way)\b.{0,40}\b(?:NSW|VIC|QLD|SA|WA|TAS|NT|ACT)\b\s+\d{4}\b",
+			r"(?i)\b(?:street|st|road|rd|avenue|ave|drive|dr|court|ct|parade|pde|crescent|cres|lane|place|pl|terrace|tce|highway|hwy|boulevard|blvd|circuit|cct|way)\b.{0,40}\b(?:NSW|VIC|QLD|SA|WA|TAS|NT|ACT)\b\s+\d{4}\b",
 		)
 		.expect("address pattern")
 	});
@@ -706,29 +813,22 @@ fn scan_address(text: &str, hits: &mut Vec<AuHit>) {
 	}
 }
 
-fn scan_account(text: &str, hits: &mut Vec<AuHit>) {
-	let lower = text.to_ascii_lowercase();
-	if !lower.contains("account") && !lower.contains("acct") {
-		return;
-	}
-	for run in digit_runs(text) {
-		if (6..=10).contains(&run.digits.len()) {
-			let already_bsb = hits
-				.iter()
-				.any(|hit| hit.kind == IdentifierKind::Bsb && hit.start == run.start && hit.end == run.end);
-			if already_bsb {
-				continue;
-			}
-			let around = window(text, run.start, run.end);
-			if contains_any(&around, &["account", "acct"]) {
-				push_hit(
-					hits,
-					IdentifierKind::AccountNumber,
-					&run,
-					Confidence::Format,
-					"Account number length only. AusPayNet does not publish a checksum.",
-				);
-			}
+fn scan_account_run(run: &Run, around: &str, hits: &mut Vec<AuHit>) {
+	if (6..=10).contains(&run.digits.len()) {
+		let already_bsb = hits
+			.iter()
+			.any(|hit| hit.kind == IdentifierKind::Bsb && hit.start == run.start && hit.end == run.end);
+		if already_bsb {
+			return;
+		}
+		if contains_any(around, &["account", "acct"]) {
+			push_hit(
+				hits,
+				IdentifierKind::AccountNumber,
+				run,
+				Confidence::Format,
+				"Account number length only. AusPayNet does not publish a checksum.",
+			);
 		}
 	}
 }
@@ -1015,5 +1115,80 @@ mod australian_privacy_tests {
 				.iter()
 				.any(|h| h.kind == IdentifierKind::Crn)
 		);
+	}
+
+	#[test]
+	fn adjacent_numbers_do_not_hide_abn_medicare_bsb_or_account_and_abbreviated_streets_match() {
+		let fy_abn = "FY 2026 12 000 000 041";
+		let abn_hits = scan(fy_abn);
+		assert!(
+			abn_hits
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Abn && &fy_abn[h.start..h.end] == "12 000 000 041"),
+			"{abn_hits:?}"
+		);
+
+		let order_abn = "Order 123456 12 000 000 041";
+		assert!(
+			scan(order_abn)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Abn)
+		);
+
+		let case_med = "Case 42 2428 7781 3 1";
+		assert!(
+			scan(case_med)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Medicare)
+		);
+
+		let bsb_acct = "BSB 062-000 12345678 account";
+		let ba_hits = scan(bsb_acct);
+		assert!(
+			ba_hits
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Bsb && &bsb_acct[h.start..h.end] == "062-000"),
+			"{ba_hits:?}"
+		);
+		assert!(
+			ba_hits
+				.iter()
+				.any(|h| h.kind == IdentifierKind::AccountNumber && &bsb_acct[h.start..h.end] == "12345678"),
+			"{ba_hits:?}"
+		);
+
+		// Payment cards, phone numbers and hyphenated reference numbers must not split
+		// into false-positive sub-window hits.
+		assert!(
+			!scan("Call 02 9000 1234")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Tfn)
+		);
+		assert!(
+			!scan("Card 4111 1111 1111 1111")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Tfn)
+		);
+		assert!(scan("Ref 123-456-780-999").is_empty());
+		assert!(scan("Ref 123 456 780 999").is_empty());
+
+		let dated_med = "Invoice 2026-01-15 2123 45670 1";
+		assert!(
+			scan(dated_med)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Medicare && &dated_med[h.start..h.end] == "2123 45670 1")
+		);
+
+		// Common Australian abbreviated street suffixes match.
+		for addr in [
+			"10 Marine Pde, Southport QLD 4215",
+			"5 Collins Cres, Canberra ACT 2600",
+			"22 Harbour Tce, Sydney NSW 2000",
+		] {
+			assert!(
+				scan(addr).iter().any(|h| h.kind == IdentifierKind::Address),
+				"expected address match for {addr}"
+			);
+		}
 	}
 }

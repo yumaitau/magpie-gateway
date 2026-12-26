@@ -721,35 +721,43 @@ impl Store {
 		to: Option<DateTime<Utc>>,
 	) -> Result<crate::evidence::MonthlyStats> {
 		let mut statement = self.conn.prepare(
-			"SELECT id, at, kind, actor, agent_id, tool, model, decision, reason, detail, telemetry
+			"SELECT at, kind, decision, reason, detail
 			 FROM audit_events ORDER BY at ASC",
 		)?;
 		let mut rows = statement.query([])?;
 		let mut stats = crate::evidence::MonthlyStats::default();
 		while let Some(row) = rows.next()? {
-			let event = read_audit(row)?;
+			let at_str: String = row.get(0)?;
+			let at = DateTime::parse_from_rfc3339(&at_str)
+				.map_err(|error| Error::Msg(error.to_string()))?
+				.with_timezone(&Utc);
 			if let Some(start) = from
-				&& event.at < start
+				&& at < start
 			{
 				continue;
 			}
 			if let Some(end) = to
-				&& event.at > end
+				&& at > end
 			{
 				continue;
 			}
-			match event.kind.as_str() {
+			let kind: String = row.get(1)?;
+			let decision: String = row.get(2)?;
+			let reason: String = row.get(3)?;
+			match kind.as_str() {
 				"decision" | "llm" | "mcp" | "pool" => {
 					stats.requests += 1;
-					let denied = matches!(event.decision.as_str(), "block" | "deny" | "reject");
+					let denied = matches!(decision.as_str(), "block" | "deny" | "reject");
 					if denied {
 						stats.blocks += 1;
 					}
-					if let Some(hits) = event.detail.get("hits").and_then(|v| v.as_array()) {
+					let detail_str: String = row.get(4)?;
+					let detail: Value = serde_json::from_str(&detail_str)?;
+					if let Some(hits) = detail.get("hits").and_then(|v| v.as_array()) {
 						stats.dlp_hits += hits.len() as u64;
 					}
 					if denied {
-						let lower = event.reason.to_ascii_lowercase();
+						let lower = reason.to_ascii_lowercase();
 						if lower.contains("sovereign")
 							|| lower.contains("australia")
 							|| lower.contains("protected")
@@ -759,7 +767,7 @@ impl Store {
 						}
 					}
 				},
-				"policy" | "settings" | "access" | "alerts" | "sinks" => {
+				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" => {
 					stats.policy_changes += 1;
 				},
 				"approval" => {
@@ -769,7 +777,7 @@ impl Store {
 					stats.logins += 1;
 				},
 				_ => {
-					if event.reason.to_ascii_lowercase().contains("login") {
+					if reason.to_ascii_lowercase().contains("login") {
 						stats.logins += 1;
 					}
 				},
@@ -1081,6 +1089,73 @@ mod tests {
 		assert_eq!(stats.dlp_hits, 1);
 		assert_eq!(stats.sovereign_denies, 1);
 		assert_eq!(stats.logins, 1);
+	}
+
+	#[test]
+	fn monthly_stats_counts_account_changes_and_applies_date_bounds() {
+		let store = Store::open_memory().unwrap();
+		let mut early = AuditEvent::new(
+			"decision",
+			"alex@example.gov.au",
+			"agent-1",
+			"",
+			"example-au",
+			"allow",
+			"allowed",
+			json!({"hits": [{"kind": "email"}]}),
+		);
+		early.at = DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		store.append_audit(&early).unwrap();
+
+		let mut mid_account = AuditEvent::new(
+			"account",
+			"alex@example.gov.au",
+			"",
+			"",
+			"codex",
+			"allow",
+			"linked personal subscription",
+			json!({}),
+		);
+		mid_account.at = DateTime::parse_from_rfc3339("2026-02-15T12:00:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		store.append_audit(&mid_account).unwrap();
+
+		let mut late_decision = AuditEvent::new(
+			"decision",
+			"alex@example.gov.au",
+			"agent-1",
+			"",
+			"example-au",
+			"block",
+			"blocked",
+			json!({"hits": [{"kind": "abn"}]}),
+		);
+		late_decision.at = DateTime::parse_from_rfc3339("2026-03-20T00:00:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		store.append_audit(&late_decision).unwrap();
+
+		let from = DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		let to = DateTime::parse_from_rfc3339("2026-02-28T23:59:59Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		let feb = store.monthly_stats(Some(from), Some(to)).unwrap();
+		assert_eq!(feb.requests, 0);
+		assert_eq!(feb.blocks, 0);
+		assert_eq!(feb.dlp_hits, 0);
+		assert_eq!(feb.policy_changes, 1);
+
+		let all = store.monthly_stats(None, None).unwrap();
+		assert_eq!(all.requests, 2);
+		assert_eq!(all.blocks, 1);
+		assert_eq!(all.dlp_hits, 2);
+		assert_eq!(all.policy_changes, 1);
 	}
 
 	#[test]
