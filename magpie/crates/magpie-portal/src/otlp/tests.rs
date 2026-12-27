@@ -170,12 +170,49 @@ async fn exports_new_events_once_and_retries_unavailable_collectors() {
 	*status.lock().unwrap() = StatusCode::OK;
 	assert_eq!(export_once(&state, &exporter).await.unwrap(), 1);
 	assert_eq!(export_once(&state, &exporter).await.unwrap(), 0);
-	let received = received.lock().unwrap();
-	assert_eq!(received.len(), 3);
-	let (auth, body) = &received[2];
-	assert_eq!(auth.as_deref(), Some("Bearer collector"));
-	let text = body.to_string();
-	assert!(text.contains("gen_ai.provider.name"));
-	assert!(text.contains("gen_ai.usage.input_tokens"));
-	assert!(!text.contains("secret text"));
+	{
+		let received = received.lock().unwrap();
+		assert_eq!(received.len(), 3);
+		let (auth, body) = &received[2];
+		assert_eq!(auth.as_deref(), Some("Bearer collector"));
+		let text = body.to_string();
+		assert!(text.contains("gen_ai.provider.name"));
+		assert!(text.contains("gen_ai.usage.input_tokens"));
+		assert!(!text.contains("secret text"));
+	}
+
+	// 408/429 retry without advancing the cursor; non-retryable 400 skips the rejected batch.
+	let second = AuditEvent::new(
+		"subscription-pool",
+		"owner",
+		"key",
+		"",
+		"model",
+		"complete",
+		"done",
+		json!({}),
+	);
+	state
+		.inner
+		.store
+		.lock()
+		.unwrap()
+		.append_audit(&second)
+		.unwrap();
+	*status.lock().unwrap() = StatusCode::TOO_MANY_REQUESTS;
+	assert!(export_once(&state, &exporter).await.is_err());
+	*status.lock().unwrap() = StatusCode::REQUEST_TIMEOUT;
+	assert!(export_once(&state, &exporter).await.is_err());
+	*status.lock().unwrap() = StatusCode::BAD_REQUEST;
+	assert!(export_once(&state, &exporter).await.is_err());
+	*status.lock().unwrap() = StatusCode::OK;
+	// Cursor advanced past the 400-rejected batch.
+	assert_eq!(export_once(&state, &exporter).await.unwrap(), 0);
+}
+
+#[test]
+fn redacted_endpoint_strips_query_and_fragment_secrets() {
+	let safe = redacted_endpoint("https://collector.example/v1/logs?api_key=supersecret#frag");
+	assert_eq!(safe, "https://collector.example/v1/logs");
+	assert!(!safe.contains("supersecret"));
 }

@@ -194,12 +194,17 @@ fn scan_additional(text: &str, hits: &mut Vec<AuHit>) {
 	static DVA: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let dva = DVA.get_or_init(|| {
 		regex::Regex::new(
-			r"(?i)\b(?:DVA|veterans? affairs)(?:\s+(?:file|number|no|card))*[\s:#-]+([A-Z][A-Z0-9]{5,9})\b",
+			r"(?i)\b(?:DVA|veterans? affairs)(?:\s+(?:file|number|no\.?|card))*[\s:#-]+([A-Z][A-Z0-9]{5,9})\b",
 		)
 		.unwrap()
 	});
 	for c in dva.captures_iter(text) {
 		let m = c.get(1).unwrap();
+		// Australian DVA file numbers combine a state prefix with digits; skip
+		// plain English words like "Veterans Affairs department" or "DVA review".
+		if m.as_str().bytes().filter(u8::is_ascii_digit).count() < 3 {
+			continue;
+		}
 		hits.push(AuHit {
 			kind: IdentifierKind::Dva,
 			start: m.start(),
@@ -393,6 +398,26 @@ fn contains_any(window: &str, words: &[&str]) -> bool {
 	words.iter().any(|word| window.contains(word))
 }
 
+/// Match an alphabetic label or acronym without matching inside a longer word
+/// (for example "ABN:" or "ABN12..." match, while "abnormal" does not).
+fn contains_label(window: &str, words: &[&str]) -> bool {
+	let bytes = window.as_bytes();
+	words.iter().any(|word| {
+		let mut from = 0;
+		while let Some(offset) = window[from..].find(word) {
+			let start = from + offset;
+			let end = start + word.len();
+			let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+			let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+			if before_ok && after_ok {
+				return true;
+			}
+			from = end;
+		}
+		false
+	})
+}
+
 fn contains_word(window: &str, words: &[&str]) -> bool {
 	let bytes = window.as_bytes();
 	words.iter().any(|word| {
@@ -447,7 +472,7 @@ fn scan_run(
 	let digits: Vec<u8> = run.digits.bytes().map(|byte| byte - b'0').collect();
 	if digits.len() == 11
 		&& abn_valid(&digits)
-		&& (run.separated || contains_any(&around, &["abn", "australian business number"]))
+		&& (run.separated || contains_label(&around, &["abn", "australian business number"]))
 	{
 		push_hit(
 			hits,
@@ -460,7 +485,7 @@ fn scan_run(
 	if digits.len() == 9
 		&& acn_valid(&digits)
 		&& ((!sub_window && run.separated)
-			|| contains_any(&around, &["acn", "australian company number"]))
+			|| contains_label(&around, &["acn", "australian company number"]))
 	{
 		push_hit(
 			hits,
@@ -479,7 +504,7 @@ fn scan_run(
 			"Medicare check digit from the ADHA conformance profile, Appendix E",
 		);
 	}
-	let labelled_tfn = contains_any(&around, &["tfn", "tax file"]);
+	let labelled_tfn = contains_label(&around, &["tfn", "tax file"]);
 	if (digits.len() == 8 || digits.len() == 9)
 		&& (labelled_tfn || (!sub_window && tfn_candidate(&digits)))
 	{
@@ -496,8 +521,8 @@ fn scan_run(
 		);
 	}
 	if digits.len() == 6
-		&& (run.separated || contains_any(&around, &["bsb"]))
-		&& contains_any(&around, &["bsb", "bank state branch"])
+		&& (run.separated || contains_label(&around, &["bsb"]))
+		&& contains_label(&around, &["bsb", "bank state branch"])
 	{
 		push_hit(
 			hits,
@@ -603,7 +628,7 @@ fn scan_crn_run(text: &str, run: &Run, around_base: &str, hits: &mut Vec<AuHit>)
 	}
 	let _ = around_base;
 	let around = window(text, run.start, end);
-	if contains_any(&around, &["crn", "centrelink", "customer reference"])
+	if contains_label(&around, &["crn", "centrelink", "customer reference"])
 		&& !hits
 			.iter()
 			.any(|hit| hit.kind == IdentifierKind::Crn && hit.start == run.start && hit.end == end)
@@ -647,7 +672,7 @@ fn scan_passport(text: &str, hits: &mut Vec<AuHit>) {
 						note: "Printed passport number shape. DFAT cites ICAO 9303. The check digit applies to the MRZ, not this printed form.",
 					});
 				}
-				if number_end + 1 < bytes.len()
+				if number_end < bytes.len()
 					&& (bytes[number_end] == b'<' || bytes[number_end].is_ascii_digit())
 				{
 					let field_end = if bytes[number_end] == b'<' {
@@ -663,13 +688,16 @@ fn scan_passport(text: &str, hits: &mut Vec<AuHit>) {
 						} else {
 							field.to_string()
 						};
+						let hit_end = field_end + 1;
 						if padded.chars().count() == 9
 							&& mrz_check_digit(&padded.to_ascii_uppercase()) == Some(bytes[field_end] - b'0')
-						{
+							&& !hits.iter().any(|hit| {
+								hit.kind == IdentifierKind::PassportMrz && hit.start == index && hit.end == hit_end
+							}) {
 							hits.push(AuHit {
 								kind: IdentifierKind::PassportMrz,
 								start: index,
-								end: field_end + 1,
+								end: hit_end,
 								confidence: Confidence::Checksum,
 								note: "ICAO Doc 9303 modulus 10 check digit, weights 7, 3, 1.",
 							});
@@ -702,15 +730,22 @@ fn scan_mrz(text: &str, hits: &mut Vec<AuHit>) {
 		if field_ok
 			&& check.is_ascii_digit()
 			&& field.contains('<')
+			&& field_bytes.iter().any(u8::is_ascii_digit)
 			&& mrz_check_digit(field) == Some(check - b'0')
 		{
-			hits.push(AuHit {
-				kind: IdentifierKind::PassportMrz,
-				start: index,
-				end: index + 10,
-				confidence: Confidence::Checksum,
-				note: "ICAO Doc 9303 modulus 10 check digit, weights 7, 3, 1.",
-			});
+			let end = index + 10;
+			if !hits
+				.iter()
+				.any(|hit| hit.kind == IdentifierKind::PassportMrz && hit.start == index && hit.end == end)
+			{
+				hits.push(AuHit {
+					kind: IdentifierKind::PassportMrz,
+					start: index,
+					end,
+					confidence: Confidence::Checksum,
+					note: "ICAO Doc 9303 modulus 10 check digit, weights 7, 3, 1.",
+				});
+			}
 			index += 10;
 			continue;
 		}
@@ -1190,5 +1225,75 @@ mod australian_privacy_tests {
 				"expected address match for {addr}"
 			);
 		}
+	}
+
+	#[test]
+	fn dva_mrz_and_acronym_labels_avoid_false_positives_and_duplicate_hits() {
+		// English prose after "Veterans Affairs" / "DVA" must not match as a DVA file number.
+		for prose in [
+			"Department of Veterans Affairs contact details",
+			"Veterans Affairs department review",
+			"DVA number required before submission",
+		] {
+			assert!(
+				!scan(prose).iter().any(|h| h.kind == IdentifierKind::Dva),
+				"unexpected DVA hit for prose: {prose}"
+			);
+		}
+		// Labelled "DVA No. ..." with a dot still matches real digit-bearing DVA numbers.
+		let dva_dot = "DVA No. N123456A";
+		assert!(
+			scan(dva_dot)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Dva && &dva_dot[h.start..h.end] == "N123456A")
+		);
+
+		// 9-character passport MRZ + check digit at the very end of string matches.
+		let check = mrz_check_digit("PA1234567").unwrap();
+		let mrz_end = format!("PA1234567{check}");
+		assert!(
+			scan(&mrz_end).iter().any(
+				|h| h.kind == IdentifierKind::PassportMrz && &mrz_end[h.start..h.end] == mrz_end.as_str()
+			),
+			"expected PassportMrz hit at end of string for {mrz_end}"
+		);
+
+		// 8-char passport + '<' + check digit produces exactly one PassportMrz hit (no duplicate).
+		let check8 = mrz_check_digit("N1234567<").unwrap();
+		let mrz8 = format!("N1234567<{check8}");
+		let mrz_hits: Vec<_> = scan(&mrz8)
+			.into_iter()
+			.filter(|h| h.kind == IdentifierKind::PassportMrz)
+			.collect();
+		assert_eq!(
+			mrz_hits.len(),
+			1,
+			"expected single MRZ hit, got {mrz_hits:?}"
+		);
+
+		// Pure angle-bracket filler with trailing 0 must not trigger PassportMrz.
+		assert!(
+			!scan("<<<<<<<<<0")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::PassportMrz)
+		);
+
+		// Acronym labels do not match inside longer words like "abnormal" or "acne",
+		// while direct prefixes like "ABN12000000041" still match.
+		assert!(
+			!scan("An abnormal value 12000000041 was observed.")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Abn)
+		);
+		assert!(
+			!scan("Treatment for acne 123456780 completed.")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Acn)
+		);
+		assert!(
+			scan("ABN12000000041")
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Abn)
+		);
 	}
 }

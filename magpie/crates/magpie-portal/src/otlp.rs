@@ -72,6 +72,23 @@ fn percent_decode(value: &str) -> Result<String, &'static str> {
 	String::from_utf8(out).map_err(|_| "OTLP header values must be UTF-8.")
 }
 
+fn redacted_endpoint(endpoint: &str) -> String {
+	match reqwest::Url::parse(endpoint) {
+		Ok(mut url) => {
+			url.set_query(None);
+			url.set_fragment(None);
+			let _ = url.set_username("");
+			let _ = url.set_password(None);
+			url.to_string()
+		},
+		Err(_) => endpoint
+			.split(['?', '#'])
+			.next()
+			.unwrap_or(endpoint)
+			.to_string(),
+	}
+}
+
 pub fn start(state: AppState) {
 	let exporter = match configure(|name| std::env::var(name).ok()) {
 		Ok(Some(exporter)) => exporter,
@@ -81,7 +98,10 @@ pub fn start(state: AppState) {
 			return;
 		},
 	};
-	eprintln!("Audit OTLP export to {}.", exporter.endpoint);
+	eprintln!(
+		"Audit OTLP export to {}.",
+		redacted_endpoint(&exporter.endpoint)
+	);
 	tokio::spawn(async move {
 		loop {
 			let delay = match export_once(&state, &exporter).await {

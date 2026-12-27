@@ -120,8 +120,8 @@ replacing credentials.
 
 Every request runs Magpie governance using the key owner's identity, key ID,
 requested model and a global provider destination. Client-supplied Magpie
-identity or region headers are ignored. The `x-magpie-marking` classification
-header is preserved and can raise the request's required protection level.
+identity or region headers are ignored. The `x-magpie-marking` and `x-magpie-caveat`
+classification headers are preserved and can raise the request's required protection level.
 In enforcement mode, approve the model
 and permit the global destination in the organisation's residency settings.
 Sovereign mode blocks these global destinations. Trial mode follows the same

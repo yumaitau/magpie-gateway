@@ -50,7 +50,7 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 ## 3. Identity, authentication, and RBAC model
 
 - **Zero implicit access:** Newly authenticated Entra users with no matching role or group claim receive **zero permissions**; there is no default Viewer fallback.
-- **Per-action RBAC:** 27 distinct `Permission` grants separate operational duties cleanly. For example, an operator can hold `ChangeEnforcement` without `ManageSettings`, or `Approve` without `EditDlp`, or `ReadAudit`/`ExportAudit` without `ReadGatewayConfig` (preventing auditors from viewing upstream provider credentials).
+- **Per-action RBAC:** 25 distinct `Permission` grants separate operational duties cleanly. For example, an operator can hold `ChangeEnforcement` without `ManageSettings`, or `Approve` without `EditDlp`, or `ReadAudit`/`ExportAudit` without `ReadGatewayConfig` (preventing auditors from viewing upstream provider credentials).
 - **Separation of duties:** Enforced on the server for all staged policy/DLP/settings revisions (`change::approve`) and all model/tool/MCP approvals (`control_centre.rs` / `lib.rs`).
 - **Live revocation:** Role edits, manual user disabling, and SCIM `active: false` updates take effect immediately and purge matching rows from the `sessions` table.
 - **SAML 2.0 deliberately disabled:** Magpie refuses SAML assertions rather than implementing partial XML signature handling; Microsoft Entra ID uses standard OIDC + PKCE.
@@ -61,7 +61,7 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 
 | Data class | How Magpie handles it |
 |---|---|
-| **Raw prompts & model responses** | Inspected in memory only; **never written** to `audit_events`, SIEM sinks (unless `capturePayloads` is explicitly enabled), or Teams/Slack/Email alerts |
+| **Raw prompts & model responses** | Inspected in memory only; **never written** to `audit_events`, SIEM sinks, or Teams/Slack/Email alerts (`capturePayloads` only controls whether full structured `audit_events.detail` metadata is forwarded to SIEM/OTLP sinks instead of the redacted metadata summary) |
 | **DLP preview samples (`/api/magpie/dlp/preview`)** | Evaluated in memory and discarded; response returns sanitised preview only |
 | **Exact-value DLP exceptions** | Stored exclusively as keyed **HMAC-SHA256 fingerprints** (bound to detector kind + `MAGPIE_SESSION_SECRET`); raw exception values are never persisted or echoed back |
 | **Secrets (OIDC, SCIM, SIEM, SMTP, Teams webhooks, Subscription Pools)** | Stored outside policy documents; excluded from `/api/export`, `/api/magpie/evidence-pack.json`, and audit logs; write-only in UI (`hasSecret: true` only) |
@@ -73,7 +73,7 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 
 | Threat | Mitigation in Magpie Gateway | Residual agency responsibility |
 |---|---|---|
-| **Unintentional citizen PII / TFN / Medicare leakage to LLMs** | 20 built-in checksum-validated AU DLP detectors; blocks enforced LLM requests cleanly without corrupting agent tool calls | Tune false positives in Trial mode; educate staff not to paste RESTRICTED/SECRET material |
+| **Unintentional citizen PII / TFN / Medicare leakage to LLMs** | 19 built-in local AU DLP, secret and PSPF detectors (plus optional Presidio); blocks enforced LLM requests cleanly without corrupting agent tool calls | Tune false positives in Trial mode; educate staff not to paste RESTRICTED/SECRET material |
 | **Data sovereignty breach (APP 8 / PSPF)** | Sovereign Mode restricts destinations to AU regions; built-in PSPF engine enforces AU residency on `OFFICIAL: Sensitive`, explicit allow-list on `PROTECTED`, and hard refusal on `SECRET`/`TOP SECRET` | Verify cloud provider region contracts and avoid Global/Data Zone SKUs for sovereign workloads |
 | **Unapproved MCP tool invocation or prompt injection** | Default-deny tool allow list driven by time-bounded approvals; prompt-injection scanner; per-tool rate limits; immediate per-agent and global kill switches | Configure MCP routes to call `/mcp/check`; review high-impact tools before approval |
 | **Single insider tampering with policy or disabling guardrails** | Second-person approval gate on all policy, DLP, and settings edits; stale-revision rejection; immutable audit trail streamed to Sentinel | Enforce separate Entra accounts/roles for Policy Editors vs. Approvers; monitor Sentinel alerts |
@@ -90,7 +90,7 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 | **ISM-1988** *(Searchable log retention >= 12 months)* | Configurable 365-day retention target in UI + Azure Log Analytics `retention_in_days = 365` in Terraform | Interpretive |
 | **ISM-1815 / ISM-1985** *(Protect logs from modification, deletion, and unauthorised access)* | SQLite immutability triggers + `ReadAudit` RBAC separation + central export to Sentinel | Interpretive |
 | **Essential Eight: MFA** | Portal login uses Entra ID OIDC + PKCE; phishing-resistant MFA enforced via Entra Conditional Access | Interpretive |
-| **Essential Eight: Restrict admin privileges** | 27 granular RBAC actions; break-glass off by default and audited; separation of duties | Partial (portal only) |
+| **Essential Eight: Restrict admin privileges** | 25 granular RBAC actions; break-glass off by default and audited; separation of duties | Partial (portal only) |
 | **Essential Eight: Application control, patching, macros, hardening, backups** | Outside the gateway; Windows endpoint guide and Intune scripts support workstation rollout | Outside Magpie |
 | **DTA Responsible AI Policy 2.0 (Standard for accountability 2.0)** | Use-case register CSV/JSON export using published DTA field list | Direct (field list only) |
 | **DTA Agentic AI Addendum: AGT.3 / AGT.4 / AGT.7 / AGT.8** | Default-deny tool allow list, approvals, kill switches (`AGT.3`), PSPF & AU sovereignty routing (`AGT.4`), MCP tool audit (`AGT.7`), Sentinel KQL & DLP review (`AGT.8`) | Interpretive |

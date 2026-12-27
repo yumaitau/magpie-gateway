@@ -94,8 +94,9 @@ information beyond identifiable numbers.
   1985 and 1815 respectively. Configure and prove central collection, monitoring,
   backup protection and searchable retention (1988). A saved retention value is
   not evidence of actual retention or disposal.
-- **PSPF 2026 sections 9.2–9.6:** marking/caveat recognition, destination approval
-  and access groups support handling decisions. The entity must classify and
+- **PSPF 2026 sections 9.2–9.6:** marking/caveat recognition (including spaceless
+  `OFFICIAL:SENSITIVE` metadata/text markings and uppercase PSPF information markers),
+  destination approval and access groups support handling decisions. The entity must classify and
   authorise the system, enforce need-to-know and caveats, assess suppliers and
   meet handling requirements. Magpie is not a cross-domain solution. The
   Australian residency rule is Magpie product policy, not a claim that PSPF

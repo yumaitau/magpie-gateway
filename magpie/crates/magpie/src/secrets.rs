@@ -54,7 +54,7 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 				SecretKind::BearerOrApiKey,
 			),
 			(
-				r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b",
+				r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
 				SecretKind::BearerOrApiKey,
 			),
 			(
@@ -73,14 +73,21 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 	let mut hits = Vec::new();
 	for (expression, kind) in patterns {
 		for found in expression.find_iter(text) {
-			hits.push(SecretHit {
-				kind: *kind,
-				start: found.start(),
-				end: found.end(),
-			});
+			let start = found.start();
+			let end = found.end();
+			if !hits
+				.iter()
+				.any(|hit: &SecretHit| hit.kind == *kind && hit.start == start && hit.end == end)
+			{
+				hits.push(SecretHit {
+					kind: *kind,
+					start,
+					end,
+				});
+			}
 		}
 	}
-	hits.sort_by_key(|hit| hit.start);
+	hits.sort_by_key(|hit| (hit.start, hit.end));
 	hits
 }
 
@@ -140,5 +147,18 @@ mod tests {
 			&encrypted_pem[enc_hits[0].start..enc_hits[0].end],
 			encrypted_pem
 		);
+
+		// Base64-padded Bearer tokens capture trailing '=' padding completely.
+		let padded = "Authorization: Bearer Y2xpZW50OnNlY3JldF90b2tlbl92YWx1ZQ==";
+		let padded_hits = scan(padded);
+		assert_eq!(padded_hits.len(), 1);
+		assert_eq!(
+			&padded[padded_hits[0].start..padded_hits[0].end],
+			"Bearer Y2xpZW50OnNlY3JldF90b2tlbl92YWx1ZQ=="
+		);
+
+		// Overlapping sk-ant- and sk- patterns produce a single deduplicated hit.
+		let ant = "sk-ant-api03-1234567890abcdefghijklmnop";
+		assert_eq!(scan(ant).len(), 1);
 	}
 }

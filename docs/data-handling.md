@@ -34,9 +34,10 @@ the OpenTelemetry GenAI conventions: operation, provider, the client's
 conversation ID (its `x-<agent>-session-id`, `session-id`, `thread-id`,
 `conversation_id` or `x-session-id` header), the W3C `traceparent`
 trace and span IDs, and, for subscription pools, input and output
-token counts. These are identifiers and counts, never prompt text. It does not store the raw identifier unless
-`capturePayloads` is turned on. That switch is off in the seed data and
-the settings form does not turn it on.
+token counts. These are identifiers and counts, never prompt text or raw DLP matches.
+`capturePayloads` controls only whether full structured `audit_events.detail` metadata
+is forwarded to SIEM and OTLP sinks instead of the redacted metadata summary. That
+switch is off in the seed data and the settings form does not turn it on.
 
 ## Tokenisation
 
