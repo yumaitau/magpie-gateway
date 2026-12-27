@@ -1,6 +1,6 @@
 # Australian DLP, PSPF markings and false-positive tuning
 
-Magpie Gateway ships with 20 built-in detectors tailored for Australian enterprises and government agencies, covering Australian Privacy Principles (APPs 3, 9, and 11), financial and healthcare identifiers, credentials/secrets, and Protective Security Policy Framework (PSPF) markings and handling caveats.
+Magpie Gateway ships with 19 built-in local detectors (plus optional Presidio) tailored for Australian enterprises and government agencies, covering Australian Privacy Principles (APPs 3, 9, and 11), financial and healthcare identifiers, credentials/secrets, and Protective Security Policy Framework (PSPF) markings and handling caveats.
 
 The **Tune DLP** screen (`/ui/dlp-tuning`) follows a safe four-step workflow: **Choose → Adjust → Compare → Save**. Preview samples are never stored, and exact-value exceptions are stored only as keyed HMAC fingerprints.
 
@@ -19,7 +19,7 @@ The **Tune DLP** screen (`/ui/dlp-tuning`) follows a safe four-step workflow: **
 | **Healthcare identifiers** | Medicare number, Individual Healthcare Identifier (IHI) | Supports APP 9 and health-sector privacy controls |
 | **Identity & contact** | Australian Passport, Passport MRZ (ICAO check digit), Driver Licence (all states/territories), Email, Phone, Street address | Commonly tuned to `Log` for commercial email/phone while keeping `Redact`/`Block` on identity documents |
 | **Financial & credentials** | Payment card (Luhn), BSB, Bank account number, Secrets & API keys | Detects AWS, GCP, Azure, GitHub, GitLab, Slack, and Magpie pool/SCIM tokens, JWTs, bearer/API key assignments, and standard or encrypted PEM private keys |
-| **PSPF markings & caveats** | Protective marking (`OFFICIAL`, `OFFICIAL: Sensitive`, `PROTECTED`, `SECRET`, `TOP SECRET`), Handling caveat (`CABINET`, `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`, etc.) | **Built-in routing enforcement:** `OFFICIAL: Sensitive` and above require an AU destination; `PROTECTED` also requires `MAGPIE_APPROVED_PROTECTED` (empty / fail-closed by default); `SECRET`/`TOP SECRET` are always refused. Metadata markings (`x-magpie-marking`, case-insensitive) honour both DLP rules and classification routing; disabling the marking *DLP detector* never removes PSPF routing protection. |
+| **PSPF markings & caveats** | Protective marking (`OFFICIAL`, `OFFICIAL: Sensitive` / `OFFICIAL:SENSITIVE`, `PROTECTED`, `SECRET`, `TOP SECRET`), Handling caveat (`CABINET`, `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`, etc., including uppercase PSPF information markers) | **Built-in routing enforcement:** `OFFICIAL: Sensitive` and above require an AU destination; `PROTECTED` also requires `MAGPIE_APPROVED_PROTECTED` (empty / fail-closed by default); `SECRET`/`TOP SECRET` are always refused. Metadata headers (`x-magpie-marking` and `x-magpie-caveat`, case-insensitive) honour both DLP rules and classification routing; disabling the marking *DLP detector* never removes PSPF routing protection. |
 | **Optional external NLP** | External Presidio analyser | Off unless an administrator configures an internal Presidio URL in **Control Centre → Governance & residency settings** |
 
 ::: important

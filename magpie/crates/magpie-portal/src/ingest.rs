@@ -213,7 +213,7 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 		.iter()
 		.filter_map(|record| event(record, signal))
 		.collect();
-	{
+	if !events.is_empty() {
 		let store = state.inner.store.lock().expect("db");
 		if store.append_audit_batch(&events).is_err() {
 			return (StatusCode::SERVICE_UNAVAILABLE, "Audit store unavailable").into_response();
@@ -272,7 +272,8 @@ fn first(record: &Record, keys: &[&str]) -> String {
 				Value::Number(value) => value.to_string(),
 				_ => return None,
 			};
-			(!value.is_empty() && value.len() <= 256).then_some(value)
+			(!value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
+				.then_some(value)
 		})
 		.unwrap_or_default()
 }
@@ -337,12 +338,14 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 		return None;
 	}
 	let source = source(record);
+	let mut omitted = Vec::new();
 	// Claude Code's `event.name` drops the documented `claude_code.` prefix.
-	let name = if source == Source::ClaudeCode && !record.name.contains('.') {
+	let raw_name = if source == Source::ClaudeCode && !record.name.contains('.') {
 		format!("claude_code.{}", record.name)
 	} else {
 		record.name.clone()
 	};
+	let name = sanitise_event_name(&raw_name, signal, &mut omitted);
 	let model = first(
 		record,
 		&[
@@ -402,7 +405,6 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 		_ => Utc::now(),
 	};
 	let failed = failed(record);
-	let mut omitted = Vec::new();
 	let attributes = keep(&record.attributes, &mut omitted);
 	let resource = keep(&record.resource, &mut omitted);
 	if record.body.is_some() {
@@ -497,6 +499,35 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 	Some(event)
 }
 
+fn sanitise_event_name(raw: &str, signal: Signal, omitted: &mut Vec<String>) -> String {
+	let fallback = if signal == Signal::Trace {
+		"span"
+	} else {
+		"log"
+	};
+	if !magpie::secrets::scan(raw).is_empty() {
+		omitted.push("name".to_string());
+		return fallback.to_string();
+	}
+	let cleaned: String = raw
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.collect();
+	let trimmed = cleaned.trim();
+	if trimmed.is_empty() {
+		return fallback.to_string();
+	}
+	if trimmed.len() <= 128 {
+		return trimmed.to_string();
+	}
+	let mut end = 128;
+	while end > 0 && !trimmed.is_char_boundary(end) {
+		end -= 1;
+	}
+	omitted.push("name".to_string());
+	trimmed[..end].trim_end().to_string()
+}
+
 /// Metadata attributes only. Content keys, secret-named keys, values matching
 /// secret patterns and long values go to `omitted`.
 fn keep(map: &BTreeMap<String, Value>, omitted: &mut Vec<String>) -> Value {
@@ -564,8 +595,17 @@ fn is_sensitive_key(key: &str) -> bool {
 		"oauth-token",
 		"bearer_token",
 		"bearer-token",
+		"bearertoken",
+		"webhook_token",
+		"webhook-token",
+		"scim_token",
+		"scim-token",
 		"client_secret",
 		"client-secret",
+		"clientsecret",
+		"privatekey",
+		"accesstoken",
+		"refreshtoken",
 		"set-cookie",
 	]
 	.iter()
@@ -580,6 +620,7 @@ fn is_sensitive_key(key: &str) -> bool {
 				| "cookie"
 				| "password"
 				| "passwd"
+				| "passphrase"
 				| "secret"
 				| "bearer"
 				| "credential"
@@ -950,7 +991,15 @@ mod proto {
 				Value::Array(v.values.iter().map(|item| value(item, depth + 1)).collect())
 			},
 			Some(Any::Map(v)) => Value::Object(attributes(&v.values, depth + 1).into_iter().collect()),
-			Some(Any::Bytes(v)) => json!(hex(v)),
+			Some(Any::Bytes(v)) => {
+				// Avoid multi-megabyte hex allocations for oversized byte blobs that
+				// `keep()` will immediately discard as > MAX_VALUE.
+				if v.len().saturating_mul(2) > MAX_VALUE {
+					json!("x".repeat(MAX_VALUE + 1))
+				} else {
+					json!(hex(v))
+				}
+			},
 			None => Value::Null,
 		}
 	}

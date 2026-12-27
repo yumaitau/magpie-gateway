@@ -647,3 +647,75 @@ fn telemetry_accepts_case_insensitive_headers_and_omits_oversized_status_and_ses
 	assert!(omitted.iter().any(|v| v == "aws.access_key"));
 	assert!(omitted.iter().any(|v| v == "statusMessage"));
 }
+
+#[test]
+fn telemetry_sanitises_secret_or_oversized_span_names_control_chars_and_large_byte_blobs() {
+	let state = state(TOKEN);
+	let s_secret = span(
+		"call with Bearer sk-ant-api03-1234567890abcdefghijklmnop",
+		2,
+		vec![
+			s("user.email", "evil\r\nactor@example.gov.au"),
+			s("gen_ai.tool.name", "safe_tool"),
+			s("webhook_token", "wh-secret-999"),
+			s("vault.passphrase", "correct-horse-battery"),
+			kv("raw.blob", Any::Bytes(vec![0xAB; 128 * 1024])),
+		],
+	);
+	let s_long = span(&format!("{}\nmore", "a".repeat(200)), 1, vec![]);
+	let body = Traces {
+		resource_spans: vec![ResourceSpans {
+			resource: Some(Resource {
+				attributes: vec![s("service.name", "claude-platform")],
+			}),
+			scope_spans: vec![ScopeSpans {
+				scope: Some(Scope {
+					name: "com.anthropic.claude-platform".into(),
+				}),
+				spans: vec![s_secret, s_long],
+			}],
+		}],
+	}
+	.encode_to_vec();
+	let response = receive(
+		&state,
+		&headers(TOKEN, "application/x-protobuf"),
+		&body,
+		Signal::Trace,
+	);
+	assert_eq!(response.status(), StatusCode::OK);
+	let events = telemetry(&state);
+	assert_eq!(events.len(), 2);
+
+	let first_ev = events
+		.iter()
+		.find(|e| e.tool == "safe_tool")
+		.expect("secret-name span");
+	assert_eq!(first_ev.detail["name"], "span");
+	assert_eq!(first_ev.actor, "claude-platform");
+	let stored = serde_json::to_string(first_ev).unwrap();
+	assert!(!stored.contains("sk-ant-api03"));
+	assert!(!stored.contains("wh-secret-999"));
+	assert!(!stored.contains("correct-horse-battery"));
+	assert!(!stored.contains("ababababab"));
+	let omitted = first_ev.detail["contentOmitted"].as_array().unwrap();
+	assert!(omitted.iter().any(|v| v == "name"));
+	assert!(omitted.iter().any(|v| v == "webhook_token"));
+	assert!(omitted.iter().any(|v| v == "vault.passphrase"));
+	assert!(omitted.iter().any(|v| v == "raw.blob"));
+
+	let long_ev = events
+		.iter()
+		.find(|e| e.tool.is_empty())
+		.expect("long-name span");
+	let long_name = long_ev.detail["name"].as_str().unwrap();
+	assert_eq!(long_name.len(), 128);
+	assert!(!long_name.contains('\n'));
+	assert!(
+		long_ev.detail["contentOmitted"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|v| v == "name")
+	);
+}

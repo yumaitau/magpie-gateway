@@ -213,9 +213,10 @@ fn parse(bytes: &[u8]) -> Result<Snapshot, String> {
 				_ => &id,
 			}
 			.to_string();
+			let display_name = sanitise_provider_name(&source.name, &provider);
 			Some(CatalogProvider {
 				provider,
-				name: source.name,
+				name: display_name,
 				models,
 			})
 		})
@@ -238,6 +239,22 @@ fn valid_id(id: &str) -> bool {
 		&& id
 			.bytes()
 			.all(|c| c.is_ascii_alphanumeric() || b"-_.:/@+".contains(&c))
+}
+
+fn sanitise_provider_name(raw: &str, fallback: &str) -> String {
+	let cleaned: String = raw
+		.chars()
+		.filter(|c| !c.is_control())
+		.collect::<String>()
+		.trim()
+		.chars()
+		.take(128)
+		.collect();
+	if cleaned.is_empty() {
+		fallback.to_string()
+	} else {
+		cleaned
+	}
 }
 
 #[cfg(test)]
@@ -280,6 +297,17 @@ mod tests {
 		let mut source = fixture();
 		source["anthropic"]["models"] = json!({"bad\nmodel":{}});
 		assert!(parse(&serde_json::to_vec(&source).unwrap()).is_err());
+
+		let mut messy = fixture();
+		messy["anthropic"]["name"] = json!(format!("Anthropic\r\n{}", "x".repeat(200)));
+		let parsed = parse(&serde_json::to_vec(&messy).unwrap()).unwrap();
+		let ant = parsed
+			.providers
+			.iter()
+			.find(|p| p.provider == "anthropic")
+			.unwrap();
+		assert!(!ant.name.contains('\n'));
+		assert_eq!(ant.name.chars().count(), 128);
 	}
 	#[test]
 	fn cached_snapshot_survives_reload() {

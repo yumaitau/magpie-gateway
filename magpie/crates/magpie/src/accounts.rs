@@ -86,10 +86,13 @@ impl Store {
 		rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
 	}
 	pub fn issue_account_link(&self, link: &AccountLink, token: &str, actor: &str) -> Result<()> {
+		let email = link.email.trim().to_lowercase();
+		let mut link = link.clone();
+		link.email = email.clone();
 		let tx = self.conn.unchecked_transaction()?;
 		self.conn.execute(
-			"DELETE FROM account_links WHERE email=?1 OR subject=?2",
-			params![link.email, link.subject],
+			"DELETE FROM account_links WHERE lower(email)=?1 OR subject=?2",
+			params![email, link.subject],
 		)?;
 		self.conn.execute(
 			"INSERT INTO account_links (token_hash,id,subject,email,body) VALUES (?1,?2,?3,?4,?5)",
@@ -97,8 +100,8 @@ impl Store {
 				token_hash(token),
 				link.id,
 				link.subject,
-				link.email,
-				serde_json::to_string(link)?
+				email,
+				serde_json::to_string(&link)?
 			],
 		)?;
 		self.append_audit(&AuditEvent::new(
@@ -184,7 +187,8 @@ impl Store {
 			return Err(Error::Unauthorised);
 		}
 		let mut account = if link.kind == "invite" {
-			if self.local_login(&link.email)?.is_some() {
+			let email = link.email.trim().to_lowercase();
+			if self.local_login(&email)?.is_some() {
 				return Err(Error::Unauthorised);
 			}
 			let mut access = self.access_control()?.ok_or(Error::Forbidden)?;
@@ -206,15 +210,15 @@ impl Store {
 			self.remember_portal_user(&PortalUser {
 				subject: link.subject.clone(),
 				name: link.name.clone(),
-				email: link.email.clone(),
+				email: email.clone(),
 				last_login: String::new(),
 				disabled: false,
 			})?;
 			LocalAccount {
 				subject: link.subject.clone(),
-				login: link.email.clone(),
+				login: email.clone(),
 				name: link.name.clone(),
-				email: link.email.clone(),
+				email,
 				password_hash: String::new(),
 				recovery: false,
 			}
@@ -327,5 +331,20 @@ mod tests {
 		s.redeem_account_link("token", "hash").unwrap();
 		assert!(s.redeem_account_link("token", "other").is_err());
 		assert!(!s.local_login(&l.email).unwrap().unwrap().recovery);
+
+		// Mixed-case email links normalise login so case-insensitive sign-in succeeds.
+		let mut upper = link();
+		upper.id = "link-upper".into();
+		upper.subject = "local:mixed".into();
+		upper.email = "Mixed.Case@Example.Gov.AU".into();
+		s.issue_account_link(&upper, "mixed-token", "owner")
+			.unwrap();
+		s.redeem_account_link("mixed-token", "hash2").unwrap();
+		let stored = s
+			.local_login("mixed.case@example.gov.au")
+			.unwrap()
+			.expect("lowercased login");
+		assert_eq!(stored.login, "mixed.case@example.gov.au");
+		assert_eq!(stored.email, "mixed.case@example.gov.au");
 	}
 }

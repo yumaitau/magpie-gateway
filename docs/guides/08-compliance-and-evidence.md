@@ -22,7 +22,7 @@ Every row in Magpie's evidence output is explicitly labelled **Direct** or **Int
 | **ASD Essential Eight (Nov 2023 model)** | Multi-factor authentication, Application control, Restrict administrative privileges | **Interpretive / Partial.** Portal login uses Entra OIDC (MFA enforced by Entra Conditional Access) and per-action RBAC restricts portal admin privileges. Workstation application control (WDAC), OS/app patching, macro hardening, and tested backups remain outside the gateway. |
 | **DTA Policy for the responsible use of AI in government 2.0** | AI use-case accountability (*Standard for accountability 2.0*) | **Direct on field list only.** Magpie exports approvals using the DTA field structure; the agency retains ownership of the register, accountable official, and impact assessments. |
 | **DTA Agentic AI Addendum (June 2026)** | `AGT.3` (Design: guardrails, kill switches, high-impact approvals), `AGT.4` (Data: classification & sovereignty), `AGT.7` (Integrate: tool allow lists & audit), `AGT.8` (Monitor: continuous monitoring & DLP review) | **Interpretive.** Magpie supplies technical enforcement and telemetry; workflow design and SOC monitoring remain agency responsibilities. |
-| **PSPF & Australian Privacy Principles (APPs 3, 8, 9, 11)** | Sovereign routing, protective marking enforcement, 20 AU PII/secret detectors | **Operational control.** Verified in **Protection → Controls** and **Control Centre**. |
+| **PSPF & Australian Privacy Principles (APPs 3, 8, 9, 11)** | Sovereign routing, protective marking enforcement, 19 built-in local AU PII, secret and PSPF detectors (plus optional Presidio) | **Operational control.** Verified in **Protection → Controls** and **Control Centre**. |
 
 ## Steps
 
