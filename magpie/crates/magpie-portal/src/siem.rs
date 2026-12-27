@@ -523,6 +523,15 @@ async fn save_sink(
 	} else {
 		sink.id = sink.id.trim().to_string();
 	}
+	sink.name = sink.name.trim().to_string();
+	sink.kind = sink.kind.trim().to_string();
+	sink.endpoint = sink.endpoint.trim().to_string();
+	sink.dcr_immutable_id = sink.dcr_immutable_id.trim().to_string();
+	sink.stream_name = sink.stream_name.trim().to_string();
+	sink.auth_mode = sink.auth_mode.trim().to_string();
+	sink.tenant_id = sink.tenant_id.trim().to_string();
+	sink.client_id = sink.client_id.trim().to_string();
+	sink.secret = sink.secret.trim().to_string();
 	if sink.kind == "sentinel" {
 		if sink.stream_name.trim().is_empty() {
 			sink.stream_name = "Custom-MagpieAudit_CL".into();
@@ -719,6 +728,7 @@ async fn sentinel_pack(State(state): State<AppState>, headers: HeaderMap) -> Res
 				header::CONTENT_DISPOSITION,
 				"attachment; filename=\"magpie-sentinel-pack.json\"",
 			),
+			(header::CACHE_CONTROL, "no-store"),
 		],
 		serde_json::to_string_pretty(&pack).unwrap_or_default(),
 	)

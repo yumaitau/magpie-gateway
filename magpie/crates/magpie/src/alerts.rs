@@ -66,17 +66,16 @@ impl Destination {
 					)
 			},
 			"blocked" => matches!(decision, "block" | "deny" | "reject" | "require approval"),
-			"changes" => matches!(
-				event.kind.as_str(),
-				"settings"
-					| "policy"
-					| "access"
-					| "config"
-					| "gateway-config"
-					| "account"
-					| "sinks"
-					| "subscription-pool"
-			),
+			"changes" => {
+				if event.kind == "subscription-pool" {
+					!matches!(event.decision.as_str(), "forward" | "complete")
+				} else {
+					matches!(
+						event.kind.as_str(),
+						"settings" | "policy" | "access" | "config" | "gateway-config" | "account" | "sinks"
+					)
+				}
+			},
 			_ => false,
 		}
 	}
@@ -438,5 +437,21 @@ mod tests {
 			"",
 			json!({})
 		)));
+		// Per-request subscription-pool traffic events must not spam "changes" alerts.
+		for traffic_decision in ["forward", "complete"] {
+			assert!(
+				!d.matches(&AuditEvent::new(
+					"subscription-pool",
+					"dev",
+					"key-1",
+					"",
+					"claude-sonnet",
+					traffic_decision,
+					"Request assigned to subscription pool.",
+					json!({})
+				)),
+				"changes trigger must ignore subscription-pool {traffic_decision} traffic"
+			);
+		}
 	}
 }

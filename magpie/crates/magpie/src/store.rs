@@ -578,7 +578,7 @@ impl Store {
 			 WHERE (?1 IS NULL OR kind = ?1)
 			   AND (?2 IS NULL OR agent_id = ?2)
 			   AND (?3 IS NULL OR decision = ?3)
-			 ORDER BY at DESC",
+			 ORDER BY at DESC, rowid DESC",
 		)?;
 		let mut rows = statement.query(params![
 			query.kind.as_deref(),
@@ -604,13 +604,16 @@ impl Store {
 		// blocks them on purpose. Operators export, then drop and recreate the
 		// table in a maintenance window. This function reports how many rows
 		// are older than the cutoff and does not delete them.
-		let cutoff = before.to_rfc3339();
-		let count: i64 = self.conn.query_row(
-			"SELECT COUNT(*) FROM audit_events WHERE at < ?1",
-			params![cutoff],
-			|row| row.get(0),
-		)?;
-		Ok(count as usize)
+		let mut statement = self.conn.prepare("SELECT at FROM audit_events")?;
+		let mut rows = statement.query([])?;
+		let mut count = 0usize;
+		while let Some(row) = rows.next()? {
+			let at_str: String = row.get(0)?;
+			if DateTime::parse_from_rfc3339(&at_str).is_ok_and(|dt| dt.with_timezone(&Utc) < before) {
+				count += 1;
+			}
+		}
+		Ok(count)
 	}
 
 	pub fn put_session(
@@ -786,9 +789,13 @@ impl Store {
 						}
 					}
 				},
-				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" | "subscription-pool"
-				| "gateway-config" => {
+				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" | "gateway-config" => {
 					stats.policy_changes += 1;
+				},
+				"subscription-pool" => {
+					if !matches!(decision.as_str(), "forward" | "complete") {
+						stats.policy_changes += 1;
+					}
 				},
 				"approval" => {
 					stats.approvals += 1;
@@ -1274,5 +1281,66 @@ mod tests {
 		assert_eq!(store.prune_expired_sessions(now).unwrap(), 1);
 		assert!(store.get_session("expired").unwrap().is_none());
 		assert!(store.get_session("active").unwrap().is_some());
+	}
+
+	#[test]
+	fn subscription_pool_traffic_does_not_inflate_policy_changes_and_prune_handles_offsets() {
+		let store = Store::open_memory().unwrap();
+		// Subscription pool management event counts as a policy change; forward/complete traffic do not.
+		store
+			.append_audit(&AuditEvent::new(
+				"subscription-pool",
+				"admin",
+				"",
+				"",
+				"",
+				"allow",
+				"Saved subscription pool.",
+				json!({}),
+			))
+			.unwrap();
+		for decision in ["forward", "complete"] {
+			store
+				.append_audit(&AuditEvent::new(
+					"subscription-pool",
+					"dev",
+					"key-1",
+					"",
+					"claude-sonnet",
+					decision,
+					"Pool traffic event.",
+					json!({}),
+				))
+				.unwrap();
+		}
+		let stats = store.monthly_stats(None, None).unwrap();
+		assert_eq!(stats.policy_changes, 1);
+
+		// Mixed RFC 3339 offsets (+11:00 vs Z) are compared by instant rather than raw string order.
+		store
+			.conn
+			.execute(
+				"INSERT INTO audit_events (id, at, kind, actor, agent_id, tool, model, decision, reason, detail, telemetry)
+				 VALUES ('aedt-old', '2026-01-01T10:30:00+11:00', 'login', 'a', '', '', '', 'allow', 'ok', '{}', '{}')",
+				[],
+			)
+			.unwrap();
+		store
+			.conn
+			.execute(
+				"INSERT INTO audit_events (id, at, kind, actor, agent_id, tool, model, decision, reason, detail, telemetry)
+				 VALUES ('utc-exact', '2026-01-01T00:00:00Z', 'login', 'a', '', '', '', 'allow', 'ok', '{}', '{}')",
+				[],
+			)
+			.unwrap();
+		// 2026-01-01T10:30:00+11:00 == 2025-12-31T23:30:00Z (< cutoff), while 00:00:00Z == cutoff (not <).
+		let cutoff = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.500+00:00")
+			.unwrap()
+			.with_timezone(&Utc);
+		assert_eq!(store.prune_audit_before(cutoff).unwrap(), 2);
+		let earlier = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
+			.unwrap()
+			.with_timezone(&Utc);
+		assert_eq!(store.prune_audit_before(earlier).unwrap(), 1);
 	}
 }

@@ -466,10 +466,10 @@ pub(super) async fn post(
 		},
 		smtp_port: if !is_email {
 			0
-		} else if get("smtp_port").is_empty() {
+		} else if get("smtp_port").trim().is_empty() {
 			587
 		} else {
-			get("smtp_port").parse().unwrap_or(0)
+			get("smtp_port").trim().parse().unwrap_or(0)
 		},
 		smtp_username: if is_email {
 			get("smtp_username").into()

@@ -348,7 +348,9 @@ fn otlp_record(event: &AuditEvent, capture_payloads: bool) -> Value {
 	});
 	if !t.trace_id.is_empty() {
 		record["traceId"] = json!(t.trace_id);
-		record["spanId"] = json!(t.span_id);
+		if !t.span_id.is_empty() {
+			record["spanId"] = json!(t.span_id);
+		}
 	}
 	record
 }
@@ -694,5 +696,21 @@ mod tests {
 		sink.auth_mode = "managed-identity".into();
 		store.save_audit_sink(&sink, "admin").unwrap();
 		assert!(store.audit_sinks().unwrap()[0].secret.is_empty());
+	}
+
+	#[test]
+	fn otlp_log_omits_empty_span_id_when_trace_id_is_present() {
+		let mut ev = event();
+		ev.telemetry.trace_id = "4bf92f3577b34da6a3ce929d0e0e4736".into();
+		ev.telemetry.span_id.clear();
+		let payload = otlp_log(&ev, false);
+		let record = &payload["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+		assert_eq!(record["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+		assert!(record.get("spanId").is_none(), "{record}");
+
+		ev.telemetry.span_id = "00f067aa0ba902b7".into();
+		let payload = otlp_log(&ev, false);
+		let record = &payload["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+		assert_eq!(record["spanId"], "00f067aa0ba902b7");
 	}
 }
