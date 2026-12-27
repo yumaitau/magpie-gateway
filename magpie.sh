@@ -400,16 +400,21 @@ bootstrap_models() {
 }
 
 # Destination strings the guardrail compares for PROTECTED and above.
+# Only Australian destinations are eligible for PROTECTED traffic.
 approved_protected() {
 	local pair out=""
 	IFS=',' read -r -a pairs <<<"${BEDROCK_MODELS:-}"
 	for pair in ${pairs[@]+"${pairs[@]}"}; do
 		[[ -n $pair ]] && out+="bedrock:${pair#*=},"
 	done
-	IFS=',' read -r -a pairs <<<"${AZURE_OPENAI_MODELS:-}"
-	for pair in ${pairs[@]+"${pairs[@]}"}; do
-		[[ -n $pair && -n ${AZURE_OPENAI_RESOURCE:-} ]] && out+="azure-openai:${AZURE_OPENAI_RESOURCE}/${pair#*=},"
-	done
+	case "${AZURE_OPENAI_REGION:-}" in
+	australiaeast | australiasoutheast | australiacentral | australiacentral2 | on-prem-au | au)
+		IFS=',' read -r -a pairs <<<"${AZURE_OPENAI_MODELS:-}"
+		for pair in ${pairs[@]+"${pairs[@]}"}; do
+			[[ -n $pair && -n ${AZURE_OPENAI_RESOURCE:-} ]] && out+="azure-openai:${AZURE_OPENAI_RESOURCE}/${pair#*=},"
+		done
+		;;
+	esac
 	printf '%s' "${out%,}"
 }
 
@@ -594,7 +599,7 @@ cmd_up() {
 	base="$(url)"
 	step "Waiting for the gateway to answer (CloudFront can take 10 to 15 minutes the first time)"
 	local tries=0
-	until curl -fs -o /dev/null "$base/healthz"; do
+	until curl -fs --max-time 15 -o /dev/null "$base/healthz"; do
 		tries=$((tries + 1))
 		((tries < 90)) || die "No answer from $base/healthz after 15 minutes. Check the EKS deployment with ./magpie.sh kubectl $CLIENT get pods and ./magpie.sh kubectl $CLIENT logs deploy/magpie -c portal."
 		sleep 10
@@ -653,6 +658,7 @@ first_model() { # first_model PATTERN
 
 cmd_connect() {
 	load "${1:-}"
+	need jq
 	local person="${2:-}"
 	[[ -n $person && -e "$DIR/keys/$person.key" ]] || die "Usage: ./magpie.sh connect $CLIENT <person>. People: $(people | tr '\n' ' ')"
 	local base key out opus sonnet haiku codex
@@ -707,10 +713,15 @@ EOF
 			 models: [$models[] | select(.url | endswith("/chat/completions"))]}
 		] | map(select(.models | length > 0))' >"$out/copilot-chatLanguageModels.json"
 
+		local copilot_type="anthropic" copilot_base="$base"
+		if [[ -z $sonnet && -n $codex ]]; then
+			copilot_type="openai"
+			copilot_base="$base/v1"
+		fi
 		cat >"$out/copilot-cli.env" <<EOF
 # Source this before running copilot: . ./copilot-cli.env
-export COPILOT_PROVIDER_BASE_URL="$base"
-export COPILOT_PROVIDER_TYPE="anthropic"
+export COPILOT_PROVIDER_BASE_URL="$copilot_base"
+export COPILOT_PROVIDER_TYPE="$copilot_type"
 export COPILOT_PROVIDER_API_KEY="$key"
 export COPILOT_MODEL="${sonnet:-$codex}"
 EOF
@@ -804,12 +815,12 @@ live_guardrail_mode() (
 	jar="$(mktemp)"
 	trap 'rm -f "$jar"' EXIT
 	code="$(jq -rn --arg p "$MAGPIE_ADMIN_PASSWORD" '"username=admin&password=" + ($p|@uri)' |
-		curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
+		curl -s --max-time 30 -o /dev/null -w '%{http_code}' -c "$jar" \
 			-H 'Content-Type: application/x-www-form-urlencoded' \
 			--data-binary @- \
 			"$base/api/auth/break-glass")"
 	[[ $code == 303 || $code == 307 || $code == 302 ]] || die "Admin sign-in failed (HTTP $code)."
-	mode="$(curl -fsS -b "$jar" "$base/settings/guardrail-mode" | jq -er '.mode | select(. == "enforce" or . == "log-only")')" || die "Cannot read the live guardrail mode."
+	mode="$(curl -fsS --max-time 30 -b "$jar" "$base/settings/guardrail-mode" | jq -er '.mode | select(. == "enforce" or . == "log-only")')" || die "Cannot read the live guardrail mode."
 	printf '%s' "$mode"
 )
 
@@ -833,35 +844,35 @@ cmd_check() {
 	mode="$(live_guardrail_mode "$base")"
 	step "Checking $base as $person with $model ($mode)"
 
-	code="$(curl -s -o /dev/null -w '%{http_code}' "$base/healthz")"
+	code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$base/healthz")"
 	[[ $code == 200 ]] && result "portal answers" ok || result "portal answers" fail "HTTP $code"
 
-	code="$(curl -sL --max-redirs 5 -o /dev/null -w '%{http_code}' "$base/")"
+	code="$(curl -sL --max-time 30 --max-redirs 5 -o /dev/null -w '%{http_code}' "$base/")"
 	[[ $code == 200 ]] && result "bare address opens the portal" ok || result "bare address opens the portal" fail "HTTP $code"
 
-	code="$(curl -s -o /dev/null -w '%{http_code}' "$base/v1/models")"
+	code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$base/v1/models")"
 	[[ $code == 401 || $code == 403 ]] && result "gateway refuses a request without a key" ok || result "gateway refuses a request without a key" fail "HTTP $code"
 
-	body="$(curl -s -H "Authorization: Bearer $key" "$base/v1/models")"
+	body="$(curl -s --max-time 30 -H "Authorization: Bearer $key" "$base/v1/models")"
 	jq -e '.data | length > 0' >/dev/null 2>&1 <<<"$body" && result "models listed: $(jq -r '[.data[].id] | join(", ")' <<<"$body")" ok || result "models listed" fail "$body"
 
-	body="$(curl -s -w '\n%{http_code}' "$base/v1/messages" \
+	body="$(curl -s --max-time 60 -w '\n%{http_code}' "$base/v1/messages" \
 		-H "Authorization: Bearer $key" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
 		-d "{\"model\":\"$model\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ready.\"}]}")"
 	[[ ${body##*$'\n'} == 200 ]] && result "Anthropic Messages API (Claude Code)" ok || result "Anthropic Messages API (Claude Code)" fail "${body:0:300}"
 
-	body="$(curl -s -w '\n%{http_code}' "$base/v1/chat/completions" \
+	body="$(curl -s --max-time 60 -w '\n%{http_code}' "$base/v1/chat/completions" \
 		-H "Authorization: Bearer $key" -H 'content-type: application/json' \
 		-d "{\"model\":\"$model\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ready.\"}]}")"
 	[[ ${body##*$'\n'} == 200 ]] && result "OpenAI Chat Completions API (Copilot)" ok || result "OpenAI Chat Completions API (Copilot)" fail "${body:0:300}"
 
-	body="$(curl -s -w '\n%{http_code}' "$base/v1/responses" \
+	body="$(curl -s --max-time 60 -w '\n%{http_code}' "$base/v1/responses" \
 		-H "Authorization: Bearer $key" -H 'content-type: application/json' \
 		-d "{\"model\":\"$model\",\"max_output_tokens\":20,\"input\":\"Reply with the word ready.\"}")"
 	[[ ${body##*$'\n'} == 200 ]] && result "OpenAI Responses API (Codex)" ok || result "OpenAI Responses API (Codex)" fail "${body:0:300}"
 
 	# A synthetic ABN with a valid checksum tests the configured rollout mode.
-	body="$(curl -s -w '\n%{http_code}' "$base/v1/messages" \
+	body="$(curl -s --max-time 60 -w '\n%{http_code}' "$base/v1/messages" \
 		-H "Authorization: Bearer $key" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
 		-d "{\"model\":\"$model\",\"max_tokens\":20,\"messages\":[{\"role\":\"user\",\"content\":\"Example only. Our ABN is 12 000 000 041.\"}]}")"
 	if [[ $mode == log-only ]]; then
@@ -872,7 +883,7 @@ cmd_check() {
 
 	local private_path
 	for private_path in /guardrails/request /guardrails/response /mcp/check; do
-		code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base$private_path")"
+		code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$base$private_path")"
 		[[ $code == 404 ]] && result "$private_path is not public" ok || result "$private_path is not public" fail "HTTP $code"
 	done
 
@@ -1050,7 +1061,7 @@ cmd_use() {
 	need jq curl
 	local base keyfile opus sonnet haiku extra=""
 	base="$(url)"
-	curl -fs -o /dev/null "$base/healthz" || die "$base is not answering. Fix the gateway before pointing agents at it."
+	curl -fs --max-time 20 -o /dev/null "$base/healthz" || die "$base is not answering. Fix the gateway before pointing agents at it."
 	if ! gateway_accepts_key "$base" "$DIR/keys/$person.key"; then
 		if [[ -f $MAGPIE_HOME/$CLIENT.key ]] && [[ $(sha256 "$(<"$MAGPIE_HOME/$CLIENT.key")") != $(sha256 "$(<"$DIR/keys/$person.key")") ]]; then
 			extra=" This machine's copy in $MAGPIE_HOME/$CLIENT.key is a different key and was left in place."
@@ -1066,11 +1077,16 @@ cmd_use() {
 	keyfile="$MAGPIE_HOME/$CLIENT.key"
 	(umask 077 && cp "$DIR/keys/$person.key" "$keyfile")
 
+	local keyfile_sh keyfile_toml
+	keyfile_sh="${keyfile//\'/\'\\\'\'}"
+	keyfile_toml="${keyfile//\\/\\\\}"
+	keyfile_toml="${keyfile_toml//\"/\\\"}"
+
 	step "Claude Code ($CLAUDE_SETTINGS)"
 	mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
 	preserve_current "$CLAUDE_SETTINGS" "$base"
 	backup_once "$CLAUDE_SETTINGS"
-	json_edit "$CLAUDE_SETTINGS" --arg base "$base" --arg helper "cat '$keyfile'" --arg client "$CLIENT" \
+	json_edit "$CLAUDE_SETTINGS" --arg base "$base" --arg helper "cat '$keyfile_sh'" --arg client "$CLIENT" \
 		--arg opus "$opus" --arg sonnet "$sonnet" --arg haiku "$haiku" '
 		.env = ((.env // {}) + {ANTHROPIC_BASE_URL: $base, MAGPIE_GATEWAY: $client}
 			+ (if $opus != "" then {ANTHROPIC_DEFAULT_OPUS_MODEL: $opus} else {} end)
@@ -1098,7 +1114,7 @@ cmd_use() {
 					top && /^(model|model_provider)[[:space:]]*=/ { print "# magpie-was: " $0; next }
 					{ print }' "$CODEX_CONFIG"
 				printf '# >>> magpie providers\n[model_providers.magpie]\nname = "Magpie Gateway (%s)"\nbase_url = "%s/v1"\nwire_api = "responses"\n\n[model_providers.magpie.auth]\ncommand = "cat"\nargs = ["%s"]\n# <<< magpie providers\n' \
-					"$CLIENT" "$base" "$keyfile"
+					"$CLIENT" "$base" "$keyfile_toml"
 			} >"$tmp" && cat "$tmp" >"$CODEX_CONFIG"
 		)
 		say "  model $sonnet through provider magpie"
@@ -1203,14 +1219,14 @@ cmd_report() {
 		jar="$(mktemp)"
 		trap 'rm -f "$jar"' EXIT
 		code="$(jq -rn --arg p "$MAGPIE_ADMIN_PASSWORD" '"username=admin&password=" + ($p|@uri)' |
-			curl -s -o /dev/null -w '%{http_code}' -c "$jar" \
+			curl -s --max-time 30 -o /dev/null -w '%{http_code}' -c "$jar" \
 				-H 'Content-Type: application/x-www-form-urlencoded' \
 				--data-binary @- \
 				"$base/api/auth/break-glass")"
 		[[ $code == 303 || $code == 307 || $code == 302 ]] || die "Admin sign-in failed (HTTP $code)."
-		curl -fsS -b "$jar" "$base/audit.csv" -o "$out/audit-log.csv"
-		curl -fsS -b "$jar" "$base/use-cases.csv" -o "$out/ai-use-case-register.csv"
-		curl -fsS -b "$jar" "$base/api/export" -o "$out/policy-export.json"
+		curl -fsS --max-time 60 -b "$jar" "$base/audit.csv" -o "$out/audit-log.csv"
+		curl -fsS --max-time 60 -b "$jar" "$base/use-cases.csv" -o "$out/ai-use-case-register.csv"
+		curl -fsS --max-time 60 -b "$jar" "$base/api/export" -o "$out/policy-export.json"
 	)
 	cp "$DIR/agentgateway.yaml" "$out/gateway-config.yaml"
 	step "Report written to $out"

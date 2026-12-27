@@ -11,7 +11,7 @@ PROXY="${MAGPIE_PROXY_URL:-http://127.0.0.1:3000/mcp}"
 PORTAL="${MAGPIE_PORTAL_URL:-http://127.0.0.1:8088/healthz}"
 
 i=0
-until curl -fsS "$PORTAL" >/dev/null; do
+until curl -fsS --max-time 15 "$PORTAL" >/dev/null; do
 	i=$((i + 1))
 	if [ "$i" -gt 60 ]; then
 		echo "portal did not become ready" >&2
@@ -24,7 +24,7 @@ done
 headers=""
 i=0
 while [ "$i" -lt 60 ]; do
-	headers="$(curl -si "$PROXY" \
+	headers="$(curl -si --max-time 15 "$PROXY" \
 		-H 'content-type: application/json' \
 		-H 'accept: application/json, text/event-stream' \
 		-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"magpie-smoke","version":"0"}}}' || true)"
@@ -42,7 +42,7 @@ if [ -z "${session:-}" ]; then
 	exit 1
 fi
 
-curl -fsS -o /dev/null "$PROXY" \
+curl -fsS --max-time 15 -o /dev/null "$PROXY" \
 	-H 'content-type: application/json' \
 	-H 'accept: application/json, text/event-stream' \
 	-H "mcp-session-id: $session" \
@@ -50,7 +50,7 @@ curl -fsS -o /dev/null "$PROXY" \
 
 call() {
 	name="$1"
-	curl -sS "$PROXY" \
+	curl -sS --max-time 15 "$PROXY" \
 		-H 'content-type: application/json' \
 		-H 'accept: application/json, text/event-stream' \
 		-H "mcp-session-id: $session" \

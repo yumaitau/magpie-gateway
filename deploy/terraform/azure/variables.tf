@@ -58,12 +58,22 @@ variable "entra_tenant_id" {
   description = "Microsoft Entra ID tenant GUID for OIDC single sign-on."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.entra_tenant_id == "" || can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.entra_tenant_id))
+    error_message = "entra_tenant_id must be empty or a valid Microsoft Entra tenant GUID."
+  }
 }
 
 variable "entra_client_id" {
   description = "Microsoft Entra ID Application (Client) ID."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.entra_client_id == "" || can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", var.entra_client_id))
+    error_message = "entra_client_id must be empty or a valid Microsoft Entra application GUID."
+  }
 }
 
 variable "entra_client_secret" {
@@ -78,6 +88,11 @@ variable "admin_password" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = var.admin_password == "" || (length(var.admin_password) >= 16 && !contains(["magpie-demo-password-change-me", "magpie-demo-pass", "MagpieDemoAdmin2026!"], var.admin_password))
+    error_message = "admin_password must be empty or at least 16 characters and not a published default."
+  }
 }
 
 variable "session_secret" {
@@ -85,6 +100,11 @@ variable "session_secret" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = var.session_secret == "" || (length(var.session_secret) >= 32 && !contains(["change-me", "dev-only-change-me", "magpie-example-key"], var.session_secret))
+    error_message = "session_secret must be empty or at least 32 characters and not a default placeholder."
+  }
 }
 
 variable "webhook_token" {
@@ -92,6 +112,11 @@ variable "webhook_token" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = var.webhook_token == "" || length(var.webhook_token) >= 16
+    error_message = "webhook_token must be empty or at least 16 characters."
+  }
 }
 
 variable "scim_token" {
@@ -99,6 +124,11 @@ variable "scim_token" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = var.scim_token == "" || length(var.scim_token) >= 16
+    error_message = "scim_token must be empty or at least 16 characters."
+  }
 }
 
 variable "approved_protected" {
@@ -129,6 +159,11 @@ variable "vnet_cidr" {
   description = "Virtual network address space."
   type        = string
   default     = "10.42.0.0/16"
+
+  validation {
+    condition     = can(cidrsubnet(var.vnet_cidr, 8, 2))
+    error_message = "vnet_cidr must be a valid IPv4 CIDR block large enough for Container Apps and private endpoint subnets (for example /16)."
+  }
 }
 
 variable "retention_days" {

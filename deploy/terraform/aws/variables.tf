@@ -11,6 +11,11 @@ variable "region" {
   description = "AWS Region for the gateway. Bedrock AU inference profiles are called from here."
   type        = string
   default     = "ap-southeast-2"
+
+  validation {
+    condition     = contains(["ap-southeast-2", "ap-southeast-4"], var.region)
+    error_message = "region must be an Australian AWS Region (ap-southeast-2 or ap-southeast-4)."
+  }
 }
 
 variable "existing_cluster_name" {
@@ -52,6 +57,11 @@ variable "cluster_endpoint_public_access_cidrs" {
 variable "vpc_cidr" {
   type    = string
   default = "10.42.0.0/16"
+
+  validation {
+    condition     = can(cidrsubnet(var.vpc_cidr, 8, 201))
+    error_message = "vpc_cidr must be a valid IPv4 CIDR block large enough for the private and public subnets (for example /16)."
+  }
 }
 
 variable "chart_path" {
@@ -96,6 +106,11 @@ variable "bedrock_regions" {
   description = "Regions an AU inference profile may route to."
   type        = list(string)
   default     = ["ap-southeast-2", "ap-southeast-4"]
+
+  validation {
+    condition     = length(var.bedrock_regions) > 0 && alltrue([for r in var.bedrock_regions : contains(["ap-southeast-2", "ap-southeast-4"], r)])
+    error_message = "bedrock_regions must contain only Australian AWS Regions (ap-southeast-2, ap-southeast-4)."
+  }
 }
 
 variable "dedicated_edge_enabled" {
