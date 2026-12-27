@@ -422,19 +422,18 @@ async fn map_scim_group(
 			return Err(magpie::Error::Msg("Choose an existing role.".into()));
 		}
 		let can_enforce = access.allows(&session, Permission::ChangeEnforcement);
+		let matches_unpinned_base = |g: &magpie::rbac::UserGroup| {
+			g.id == base_group_id
+				&& (g.identity_groups.is_empty() || g.identity_groups.iter().all(|c| c == &display))
+		};
 		let matched_idx = if !external_id.is_empty() {
 			access
 				.groups
 				.iter()
 				.position(|g| g.identity_groups.contains(&external_id))
-				.or_else(|| {
-					access.groups.iter().position(|g| {
-						g.id == base_group_id
-							&& (g.identity_groups.is_empty() || g.identity_groups.contains(&display))
-					})
-				})
+				.or_else(|| access.groups.iter().position(matches_unpinned_base))
 		} else {
-			access.groups.iter().position(|g| g.id == base_group_id)
+			access.groups.iter().position(matches_unpinned_base)
 		};
 		let resolved_id = if let Some(idx) = matched_idx {
 			let existing = &mut access.groups[idx];
