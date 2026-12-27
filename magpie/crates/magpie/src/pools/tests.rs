@@ -378,3 +378,44 @@ fn removing_subscription_waits_for_leases_and_rejects_missing_id() {
 			.is_err()
 	);
 }
+#[test]
+fn cross_pool_subscription_overwrite_and_lease_oracle_are_blocked() {
+	let store = setup();
+	store
+		.save_subscription_pool(
+			&Pool {
+				id: "other-pool".into(),
+				name: "Other".into(),
+				owner: "owner".into(),
+				shared: false,
+				enabled: true,
+			},
+			"owner",
+		)
+		.unwrap();
+	store
+		.save_pool_subscription(&member("a", "claude", 1), "a", "owner")
+		.unwrap();
+	let now = chrono::Utc::now().timestamp();
+	let (_, lease) = store
+		.claim_pool_subscription("pool", "claude", "model", &[], now)
+		.unwrap()
+		.unwrap();
+
+	// Removing from the wrong pool must report "not found" rather than active lease status.
+	let err = store
+		.remove_pool_subscription("a", "other-pool", "owner")
+		.unwrap_err()
+		.to_string();
+	assert!(err.contains("not found"), "unexpected error: {err}");
+
+	// Overwriting an existing subscription ID under a different pool must be rejected.
+	store.release_pool_lease(&lease).unwrap();
+	let mut cross = member("a", "claude", 1);
+	cross.pool_id = "other-pool".into();
+	let err = store
+		.save_pool_subscription(&cross, "a-other", "owner")
+		.unwrap_err()
+		.to_string();
+	assert!(err.contains("another pool"), "unexpected error: {err}");
+}

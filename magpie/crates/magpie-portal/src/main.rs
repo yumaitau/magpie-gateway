@@ -48,14 +48,21 @@ async fn main() {
 	// MAGPIE_ADMIN_PASSWORD turns on the local administrator. MAGPIE_BREAK_GLASS=1
 	// is the older switch and now needs MAGPIE_BREAK_GLASS_PASSWORD as well.
 	let mut break_glass = BreakGlassConfig::default();
-	let password = match (env("MAGPIE_ADMIN_PASSWORD"), flag("MAGPIE_BREAK_GLASS")) {
+	let password = match (
+		env_secret("MAGPIE_ADMIN_PASSWORD"),
+		flag("MAGPIE_BREAK_GLASS"),
+	) {
 		(Some(password), _) => {
 			break_glass.username = env_trimmed("MAGPIE_ADMIN_USER").unwrap_or_else(|| "admin".into());
 			Some(password)
 		},
-		(None, true) => Some(env("MAGPIE_BREAK_GLASS_PASSWORD").unwrap_or_else(|| {
-			fail("MAGPIE_BREAK_GLASS=1 needs MAGPIE_BREAK_GLASS_PASSWORD. There is no default password.")
-		})),
+		(None, true) => Some(
+			env_secret("MAGPIE_BREAK_GLASS_PASSWORD").unwrap_or_else(|| {
+				fail(
+					"MAGPIE_BREAK_GLASS=1 needs MAGPIE_BREAK_GLASS_PASSWORD. There is no default password.",
+				)
+			}),
+		),
 		(None, false) => None,
 	};
 	if let Some(password) = password {

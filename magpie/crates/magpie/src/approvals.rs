@@ -54,6 +54,35 @@ pub fn validate(approval: &Approval) -> crate::Result<()> {
 			"An approval needs a data classification.".into(),
 		));
 	}
+	if approval.name.len() > 200
+		|| approval.business_owner.len() > 200
+		|| approval.purpose.len() > 1000
+		|| approval.classification.len() > 100
+		|| approval.use_case.reference.len() > 200
+		|| approval.use_case.owner_email.len() > 254
+	{
+		return Err(crate::Error::Msg(
+			"Approval fields exceed maximum allowed length.".into(),
+		));
+	}
+	if [
+		approval.name.as_str(),
+		approval.business_owner.as_str(),
+		approval.classification.as_str(),
+		approval.use_case.reference.as_str(),
+		approval.use_case.owner_email.as_str(),
+	]
+	.iter()
+	.any(|value| value.chars().any(char::is_control))
+		|| approval
+			.purpose
+			.chars()
+			.any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+	{
+		return Err(crate::Error::Msg(
+			"Approval fields cannot contain control characters.".into(),
+		));
+	}
 	NaiveDate::parse_from_str(&approval.expires_on, "%Y-%m-%d")
 		.map_err(|_| crate::Error::Msg("Expiry must be a date in YYYY-MM-DD form.".into()))?;
 	if approval.use_case.reference.trim().is_empty()
@@ -157,5 +186,23 @@ mod tests {
 			cel_for_approved_tools(&[zebra, alpha, dup], today),
 			"mcp.tool.name in ['alpha_tool', 'zebra_tool']"
 		);
+	}
+
+	#[test]
+	fn rejects_control_characters_and_oversized_fields() {
+		let ok = sample(ApprovalStatus::Pending, "2027-01-01");
+		assert!(validate(&ok).is_ok());
+
+		let mut bad_ctrl = ok.clone();
+		bad_ctrl.name = "tool\nname".into();
+		assert!(validate(&bad_ctrl).is_err());
+
+		let mut bad_null = ok.clone();
+		bad_null.purpose = "notes\0hidden".into();
+		assert!(validate(&bad_null).is_err());
+
+		let mut too_long = ok.clone();
+		too_long.name = "a".repeat(201);
+		assert!(validate(&too_long).is_err());
 	}
 }

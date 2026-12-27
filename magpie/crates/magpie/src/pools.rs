@@ -182,18 +182,24 @@ impl Store {
 			"DELETE FROM pool_leases WHERE expires_at<=?1",
 			[chrono::Utc::now().timestamp()],
 		)?;
-		let previous: Option<String> = self
+		let previous: Option<Subscription> = self
 			.conn
 			.query_row(
 				"SELECT body FROM pool_subscriptions WHERE id=?1",
 				[&subscription.id],
-				|r| r.get(0),
+				|r| r.get::<_, String>(0),
 			)
-			.optional()?;
-		let reconnect = previous
+			.optional()?
 			.map(|s| serde_json::from_str::<Subscription>(&s))
-			.transpose()?
-			.is_none_or(|s| s.credential != subscription.credential);
+			.transpose()?;
+		if let Some(prev) = &previous
+			&& prev.pool_id != subscription.pool_id
+		{
+			return Err(crate::Error::Msg(
+				"Subscription belongs to another pool.".into(),
+			));
+		}
+		let reconnect = previous.is_none_or(|s| s.credential != subscription.credential);
 		if reconnect
 			&& self.conn.query_row(
 				"SELECT COUNT(*) FROM pool_leases WHERE subscription_id=?1",
@@ -232,6 +238,14 @@ impl Store {
 			"DELETE FROM pool_leases WHERE expires_at<=?1",
 			[chrono::Utc::now().timestamp()],
 		)?;
+		let exists_in_pool: i64 = self.conn.query_row(
+			"SELECT COUNT(*) FROM pool_subscriptions WHERE id=?1 AND pool_id=?2",
+			params![id, pool_id],
+			|r| r.get(0),
+		)?;
+		if exists_in_pool == 0 {
+			return Err(crate::Error::Msg("Subscription not found.".into()));
+		}
 		if self.conn.query_row(
 			"SELECT COUNT(*) FROM pool_leases WHERE subscription_id=?1",
 			[id],
@@ -242,13 +256,10 @@ impl Store {
 				"Wait for active requests before removing this subscription.".into(),
 			));
 		}
-		let deleted = self.conn.execute(
+		self.conn.execute(
 			"DELETE FROM pool_subscriptions WHERE id=?1 AND pool_id=?2",
 			params![id, pool_id],
 		)?;
-		if deleted == 0 {
-			return Err(crate::Error::Msg("Subscription not found.".into()));
-		}
 		self
 			.conn
 			.execute("DELETE FROM pool_leases WHERE subscription_id=?1", [id])?;

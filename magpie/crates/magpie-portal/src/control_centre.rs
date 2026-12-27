@@ -967,6 +967,14 @@ async fn apply_preset(
 		);
 	}
 
+	let reason = if applied_immediate.is_empty() && pending_approval.is_empty() {
+		format!(
+			"Posture preset '{}' skipped (changes already pending)",
+			preset.name
+		)
+	} else {
+		format!("Posture preset '{}' applied", preset.name)
+	};
 	let _ = store.append_audit(&AuditEvent::new(
 		"policy",
 		actor,
@@ -974,7 +982,7 @@ async fn apply_preset(
 		"",
 		"",
 		"allow",
-		&format!("Posture preset '{}' applied", preset.name),
+		&reason,
 		json!({
 			"presetId": preset.id,
 			"appliedImmediate": applied_immediate,

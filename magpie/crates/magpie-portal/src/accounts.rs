@@ -35,21 +35,21 @@ fn normalized_origin(raw: &str) -> Option<(String, String, u16)> {
 	Some((url.scheme().to_ascii_lowercase(), host, port))
 }
 
-pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
-	if headers
-		.get("sec-fetch-site")
-		.and_then(|v| v.to_str().ok())
-		.is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
-	{
+fn same_origin_for(expected_raw: &str, headers: &HeaderMap) -> bool {
+	for sfs in headers.get_all("sec-fetch-site") {
+		let Ok(value) = sfs.to_str() else {
+			return false;
+		};
+		if value.trim().eq_ignore_ascii_case("cross-site") {
+			return false;
+		}
+	}
+	let expected = normalized_origin(expected_raw);
+	let origins: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
+	if origins.len() > 1 {
 		return false;
 	}
-	let expected_raw = if state.inner.config.public_url.is_empty() {
-		public_base(headers)
-	} else {
-		state.inner.config.public_url.clone()
-	};
-	let expected = normalized_origin(&expected_raw);
-	if let Some(origin) = headers.get(header::ORIGIN) {
+	if let Some(origin) = origins.first() {
 		let Ok(origin) = origin.to_str() else {
 			return false;
 		};
@@ -58,7 +58,11 @@ pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
 			_ => false,
 		};
 	}
-	if let Some(referer) = headers.get(header::REFERER) {
+	let referers: Vec<_> = headers.get_all(header::REFERER).iter().collect();
+	if referers.len() > 1 {
+		return false;
+	}
+	if let Some(referer) = referers.first() {
 		let Ok(referer) = referer.to_str() else {
 			return false;
 		};
@@ -68,6 +72,15 @@ pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
 		};
 	}
 	true
+}
+
+pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
+	let expected_raw = if state.inner.config.public_url.is_empty() {
+		public_base(headers)
+	} else {
+		state.inner.config.public_url.clone()
+	};
+	same_origin_for(&expected_raw, headers)
 }
 #[allow(clippy::result_large_err)]
 fn mutation_access(
@@ -623,5 +636,34 @@ mod tests {
 		);
 		assert!(normalized_origin("null").is_none());
 		assert!(normalized_origin("javascript:alert(1)").is_none());
+	}
+
+	#[test]
+	fn same_origin_rejects_duplicate_origin_referer_and_sec_fetch_site_headers() {
+		let expected = "https://magpie.example.gov.au";
+
+		let mut ok = HeaderMap::new();
+		ok.insert(header::ORIGIN, expected.parse().unwrap());
+		ok.insert("sec-fetch-site", "same-origin".parse().unwrap());
+		assert!(same_origin_for(expected, &ok));
+
+		let mut dup_origin = ok.clone();
+		dup_origin.append(header::ORIGIN, "https://evil.example".parse().unwrap());
+		assert!(!same_origin_for(expected, &dup_origin));
+
+		let mut dup_sfs = ok.clone();
+		dup_sfs.append("sec-fetch-site", "cross-site".parse().unwrap());
+		assert!(!same_origin_for(expected, &dup_sfs));
+
+		let mut dup_ref = HeaderMap::new();
+		dup_ref.insert(
+			header::REFERER,
+			"https://magpie.example.gov.au/settings".parse().unwrap(),
+		);
+		dup_ref.append(
+			header::REFERER,
+			"https://evil.example/csrf".parse().unwrap(),
+		);
+		assert!(!same_origin_for(expected, &dup_ref));
 	}
 }

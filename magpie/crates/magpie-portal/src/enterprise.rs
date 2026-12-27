@@ -342,21 +342,15 @@ fn scim_group_slug(display: &str) -> String {
 }
 
 fn scim_id_suffix(scim_group_id: &str) -> String {
-	let suffix: String = scim_group_id
-		.to_ascii_lowercase()
-		.chars()
-		.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-		.take(8)
-		.collect();
-	if suffix.is_empty() {
-		magpie::new_id()
+	if scim_group_id.trim().is_empty() {
+		return magpie::new_id()
 			.chars()
 			.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 			.take(8)
-			.collect()
-	} else {
-		suffix
+			.collect();
 	}
+	let digest = Sha256::digest(scim_group_id.as_bytes());
+	digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
 async fn map_scim_group(
@@ -379,11 +373,14 @@ async fn map_scim_group(
 	let Some(scim_group) = scim_group else {
 		return json_error(StatusCode::NOT_FOUND, "Synced SCIM group not found.");
 	};
-	let display_raw = scim_group
+	let display_cleaned: String = scim_group
 		.get("displayName")
 		.and_then(Value::as_str)
 		.unwrap_or("Entra group")
-		.trim();
+		.chars()
+		.filter(|c| !c.is_control())
+		.collect();
+	let display_raw = display_cleaned.trim();
 	let display: String = if display_raw.is_empty() {
 		"Entra group".into()
 	} else {
@@ -396,7 +393,10 @@ async fn map_scim_group(
 		.trim()
 		.to_string();
 	let mut claim_ids = Vec::new();
-	if !external_id.is_empty() {
+	if !external_id.is_empty()
+		&& external_id.len() <= 120
+		&& !external_id.chars().any(char::is_control)
+	{
 		claim_ids.push(external_id.clone());
 	}
 	if !display.is_empty() && !claim_ids.contains(&display) {
@@ -863,5 +863,18 @@ mod tests {
 		assert!(!slug.ends_with('-'));
 		assert!(slug.len() <= 48);
 		assert_eq!(slug, "a".repeat(47));
+	}
+
+	#[test]
+	fn scim_id_suffix_distinguishes_shared_prefix_ids() {
+		let a = scim_id_suffix("group-0001");
+		let b = scim_id_suffix("group-0002");
+		assert_eq!(a.len(), 8);
+		assert_eq!(b.len(), 8);
+		assert!(
+			a.chars()
+				.all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+		);
+		assert_ne!(a, b);
 	}
 }

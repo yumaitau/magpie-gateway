@@ -1536,6 +1536,13 @@ async fn policies_post(
 		Err(response) => return response,
 	};
 	let (expression, note) = if form.mode == "raw" {
+		if form.raw.trim().is_empty() || form.raw.len() > 16_384 {
+			return (
+				StatusCode::BAD_REQUEST,
+				"Provide a CEL expression between 1 byte and 16 KB.",
+			)
+				.into_response();
+		}
 		let tested = magpie::policy::test_expression(
 			&form.raw,
 			&json!({"mcp": {"tool": {"name": "example_search"}}}),
@@ -1862,6 +1869,9 @@ async fn dlp_post(
 ) -> Response {
 	if let Err(response) = require(&state, &headers, Permission::EditDlp) {
 		return response;
+	}
+	if form.text.len() > 65_536 {
+		return (StatusCode::BAD_REQUEST, "Use a sample of at most 64 KB.").into_response();
 	}
 	let outcome = dlp::inspect(
 		&form.text,
@@ -3007,6 +3017,13 @@ async fn import_docs(
 				)
 					.into_response();
 			};
+			if cel.trim().is_empty() || cel.len() > 16_384 {
+				return (
+					StatusCode::BAD_REQUEST,
+					"Policy document CEL expression must be non-empty and at most 16 KB.",
+				)
+					.into_response();
+			}
 			let tested =
 				magpie::policy::test_expression(cel, &json!({"mcp": {"tool": {"name": "example_search"}}}));
 			if !tested.compiled {
