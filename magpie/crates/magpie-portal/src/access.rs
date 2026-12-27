@@ -318,6 +318,10 @@ pub(super) async fn role_post(
 		{
 			return Err(magpie::Error::Msg("Unknown action.".into()));
 		}
+		let existed = access.roles.iter().any(|role| role.id == id);
+		if operation == "delete" && !existed {
+			return Err(magpie::Error::Msg("Role not found.".into()));
+		}
 		access.roles.retain(|role| role.id != id);
 		if operation != "delete" {
 			access.roles.push(AccessRole {
@@ -350,6 +354,9 @@ pub(super) async fn group_post(
 	save(&state, &session, |access| {
 		let id = value(&form, "id");
 		let previous = access.groups.iter().find(|group| group.id == id).cloned();
+		if operation == "delete" && previous.is_none() {
+			return Err(magpie::Error::Msg("Group not found.".into()));
+		}
 		access.groups.retain(|group| group.id != id);
 		if operation != "delete" {
 			let enforcement = match value(&form, "enforcement") {
@@ -414,6 +421,18 @@ pub(super) async fn user_post(
 		_ => return StatusCode::BAD_REQUEST.into_response(),
 	};
 	let store = state.inner.store.lock().expect("db");
+	if store
+		.local_account(subject)
+		.ok()
+		.flatten()
+		.is_some_and(|account| account.recovery)
+	{
+		return (
+			StatusCode::BAD_REQUEST,
+			"You cannot disable yourself or the local recovery administrator.",
+		)
+			.into_response();
+	}
 	if !store
 		.access_control()
 		.ok()

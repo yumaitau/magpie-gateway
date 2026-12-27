@@ -1912,9 +1912,10 @@ async fn audit_csv(
 	headers: HeaderMap,
 	Query(filter): Query<AuditFilter>,
 ) -> Response {
-	if let Err(response) = require(&state, &headers, Permission::ExportAudit) {
-		return response;
-	}
+	let session = match require(&state, &headers, Permission::ExportAudit) {
+		Ok(session) => session,
+		Err(response) => return response,
+	};
 	let events = state
 		.inner
 		.store
@@ -1928,6 +1929,17 @@ async fn audit_csv(
 			..AuditQuery::default()
 		})
 		.unwrap_or_default();
+	let csv = magpie::audit::to_csv(&events);
+	let _ = record_audit(
+		&state,
+		"audit",
+		session_actor(&session),
+		"",
+		"",
+		"",
+		"allow",
+		"Exported audit log CSV",
+	);
 	(
 		[
 			(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -1937,7 +1949,7 @@ async fn audit_csv(
 			),
 			(header::CACHE_CONTROL, "no-store"),
 		],
-		magpie::audit::to_csv(&events),
+		csv,
 	)
 		.into_response()
 }
@@ -2134,11 +2146,12 @@ async fn approvals_post(
 	let purpose = form.purpose.trim().to_string();
 	let classification = form.classification.trim().to_string();
 	let expires_on = form.expires_on.trim().to_string();
+	let actor = session_actor(&session);
 	let use_case = magpie::register::UseCase::for_request(
 		&name,
 		&purpose,
 		&business_owner,
-		&session.email,
+		actor,
 		&expires_on,
 		Utc::now().date_naive(),
 	);
@@ -2163,7 +2176,6 @@ async fn approvals_post(
 		);
 	}
 	let id = approval.id.clone();
-	let actor = session_actor(&session);
 	if save_revision(
 		&state,
 		"approval",
@@ -2688,24 +2700,46 @@ async fn use_cases_import(
 		approvals.push(approval);
 	}
 	let actor = session_actor(&session);
-	for approval in approvals {
-		let id = approval.id.clone();
-		if save_revision(
-			&state,
-			"approval",
-			&id,
-			actor,
-			serde_json::to_value(&approval).unwrap_or(json!({})),
-			false,
-		)
+	let now = Utc::now();
+	let now_rfc3339 = now.to_rfc3339();
+	let changes: Vec<_> = approvals
+		.into_iter()
+		.map(|approval| {
+			let body = serde_json::to_value(&approval).unwrap_or(json!({}));
+			let revision = magpie::change::propose(
+				"approval",
+				&approval.id,
+				actor,
+				json!({}),
+				body.clone(),
+				false,
+				now,
+			);
+			let document = Document {
+				kind: "approval".into(),
+				id: approval.id,
+				body,
+				revision: 1,
+				updated_at: now_rfc3339.clone(),
+				updated_by: actor.to_string(),
+				active: true,
+			};
+			(revision, Some(document))
+		})
+		.collect();
+	if state
+		.inner
+		.store
+		.lock()
+		.expect("db")
+		.save_changes(&changes)
 		.is_err()
-		{
-			return (
-				StatusCode::INTERNAL_SERVER_ERROR,
-				"Could not save imported use-case approval.",
-			)
-				.into_response();
-		}
+	{
+		return (
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save imported use-case approvals. No changes were applied.",
+		)
+			.into_response();
 	}
 	let _ = record_audit(
 		&state,
@@ -2812,6 +2846,33 @@ async fn import_docs(
 				return (
 					StatusCode::BAD_REQUEST,
 					"DLP rules must use their detector's canonical ID.",
+				)
+					.into_response();
+			}
+			if !rule.exceptions.is_empty()
+				&& matches!(rule.kind, dlp::HitKind::Marking | dlp::HitKind::Caveat)
+			{
+				return (
+					StatusCode::BAD_REQUEST,
+					"Exact exceptions are not supported for protective markings or caveats.",
+				)
+					.into_response();
+			}
+			if rule.exceptions.len() > 32
+				|| rule.exceptions.iter().any(|exc| {
+					exc.id.trim().is_empty()
+						|| exc.id.len() > 128
+						|| exc.id.chars().any(char::is_control)
+						|| exc.label.trim().is_empty()
+						|| exc.label.len() > 80
+						|| exc.label.chars().any(char::is_control)
+						|| exc.fingerprint.trim().is_empty()
+						|| exc.fingerprint.len() > 128
+						|| exc.fingerprint.chars().any(char::is_control)
+				}) {
+				return (
+					StatusCode::BAD_REQUEST,
+					"Invalid DLP rule exceptions (at most 32 per detector, valid IDs, labels and fingerprints required).",
 				)
 					.into_response();
 			}
@@ -3139,13 +3200,21 @@ async fn fetch_presidio(
 		.json(&presidio::analyzer_request(text))
 		.send()
 		.await
-		.map_err(|error| error.to_string())?;
+		.map_err(|error| {
+			if error.is_timeout() {
+				"timeout".to_string()
+			} else if error.is_connect() {
+				"connection failed".to_string()
+			} else {
+				"request failed".to_string()
+			}
+		})?;
 	if !response.status().is_success() {
-		return Err(format!("HTTP {}", response.status()));
+		return Err(format!("HTTP {}", response.status().as_u16()));
 	}
 	let bytes = read_body_limited(response, 2 * 1024 * 1024).await?;
-	let body = String::from_utf8(bytes).map_err(|error| error.to_string())?;
-	presidio::parse_analyzer_response(&body).map_err(|error| error.to_string())
+	let body = String::from_utf8(bytes).map_err(|_| "non-UTF-8 response".to_string())?;
+	presidio::parse_analyzer_response(&body).map_err(|_| "invalid analyser response".to_string())
 }
 
 /// Guardrail and MCP check calls come from the proxy, which sends the shared token.
@@ -3168,7 +3237,10 @@ fn scim_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
 	let presented = headers
 		.get(header::AUTHORIZATION)
 		.and_then(|value| value.to_str().ok())
-		.and_then(|value| value.strip_prefix("Bearer "));
+		.and_then(|value| value.trim().split_once([' ', '\t']))
+		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+		.map(|(_, token)| token.trim())
+		.filter(|token| !token.is_empty());
 	let active_token = state
 		.inner
 		.store
@@ -3181,7 +3253,10 @@ fn scim_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
 	if active_token.is_empty()
 		|| !identity::constant_time_eq(presented.unwrap_or("").as_bytes(), active_token.as_bytes())
 	{
-		return Err((StatusCode::UNAUTHORIZED, "SCIM bearer token required").into_response());
+		return Err(scim_error(
+			StatusCode::UNAUTHORIZED,
+			"SCIM bearer token required.",
+		));
 	}
 	Ok(())
 }

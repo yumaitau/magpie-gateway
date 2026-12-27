@@ -4256,3 +4256,202 @@ async fn sink_and_alert_secret_isolation_tuning_label_validation_and_identity_fl
 		.unwrap();
 	assert_eq!(identity["canChangeEnforcement"], true);
 }
+
+#[tokio::test]
+async fn scim_auth_presidio_redaction_audit_export_and_import_guards() {
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// 1. SCIM returns RFC 7644 JSON 401 on invalid auth and accepts case-insensitive padded Bearer.
+	let unauth = reqwest::Client::new()
+		.get(format!("{base}/scim/v2/ServiceProviderConfig"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+	let unauth_json: serde_json::Value = unauth.json().await.unwrap();
+	assert_eq!(
+		unauth_json["schemas"][0],
+		"urn:ietf:params:scim:api:messages:2.0:Error"
+	);
+	let ok_scim = reqwest::Client::new()
+		.get(format!("{base}/scim/v2/ServiceProviderConfig"))
+		.header(reqwest::header::AUTHORIZATION, "  bearer   example-token  ")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(ok_scim.status(), StatusCode::OK);
+
+	// 2. Exporting /audit.csv records an audit export event.
+	let csv_resp = sam.get(format!("{base}/audit.csv")).send().await.unwrap();
+	assert_eq!(csv_resp.status(), StatusCode::OK);
+	let audit_html = sam
+		.get(format!("{base}/audit?kind=audit"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		audit_html.contains("Exported audit log CSV"),
+		"audit export event missing from /audit: {audit_html}"
+	);
+
+	// 3. GitOps /api/import rejects DLP exceptions on markings and malformed exception metadata.
+	let bad_marking_exc = sam
+		.post(format!("{base}/api/import"))
+		.json(&json!({
+			"documents": [{
+				"kind": "dlp_rule",
+				"id": "default-marking",
+				"revision": 1,
+				"updatedAt": "",
+				"updatedBy": "",
+				"active": true,
+				"body": {
+					"id": "default-marking",
+					"kind": "marking",
+					"action": "log",
+					"enabled": true,
+					"exceptions": [{"id": "e1", "label": "Allow", "fingerprint": "abc"}]
+				}
+			}]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_marking_exc.status(), StatusCode::BAD_REQUEST);
+
+	let bad_ctrl_exc = sam
+		.post(format!("{base}/api/import"))
+		.json(&json!({
+			"documents": [{
+				"kind": "dlp_rule",
+				"id": "default-email",
+				"revision": 1,
+				"updatedAt": "",
+				"updatedBy": "",
+				"active": true,
+				"body": {
+					"id": "default-email",
+					"kind": "email",
+					"action": "log",
+					"enabled": true,
+					"exceptions": [{"id": "e1", "label": "Bad\nLabel", "fingerprint": "abc"}]
+				}
+			}]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_ctrl_exc.status(), StatusCode::BAD_REQUEST);
+
+	// 4. Deleting a nonexistent role or group returns 400 Bad Request.
+	let del_role = sam
+		.post(format!("{base}/access/roles"))
+		.form(&[("id", "does-not-exist"), ("operation", "delete")])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(del_role.status(), StatusCode::BAD_REQUEST);
+	let del_group = sam
+		.post(format!("{base}/access/groups"))
+		.form(&[("id", "does-not-exist"), ("operation", "delete")])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(del_group.status(), StatusCode::BAD_REQUEST);
+
+	// 5. Unreachable Presidio URL with query token does not leak the secret into audit_events.
+	let (alex, _) = client(&base);
+	login(&alex, &base, "alex").await;
+	let set_presidio = sam
+		.post(format!("{base}/api/magpie/control-centre/settings"))
+		.json(&json!({
+			"sovereignMode": true,
+			"telemetryEnabled": false,
+			"retentionDays": 365,
+			"presidioAnalyzerUrl": "http://127.0.0.1:1/analyze?token=presidio-secret-xyz"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(set_presidio.status(), StatusCode::OK);
+	let inbox: serde_json::Value = alex
+		.get(format!("{base}/api/magpie/approvals"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	for rev in inbox["revisions"].as_array().unwrap() {
+		let id = rev["id"].as_str().unwrap();
+		let ok = alex
+			.post(format!("{base}/api/magpie/approvals/revisions/{id}/decide"))
+			.json(&json!({"decision": "approve"}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(ok.status(), StatusCode::OK);
+	}
+	// Enable the Presidio detector via tuning and approve it.
+	let tune = sam
+		.post(format!("{base}/api/magpie/dlp/save"))
+		.json(&json!({
+			"kind": "presidio",
+			"action": "log",
+			"enabled": true,
+			"expectedRevision": 0
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(tune.status(), StatusCode::OK);
+	let inbox2: serde_json::Value = alex
+		.get(format!("{base}/api/magpie/approvals"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	for rev in inbox2["revisions"].as_array().unwrap() {
+		let id = rev["id"].as_str().unwrap();
+		let ok = alex
+			.post(format!("{base}/api/magpie/approvals/revisions/{id}/decide"))
+			.json(&json!({"decision": "approve"}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(ok.status(), StatusCode::OK);
+	}
+	let hook = reqwest::Client::new()
+		.post(format!("{base}/guardrails/request"))
+		.header("x-magpie-region", "ap-southeast-2")
+		.header("x-magpie-destination", "example-au")
+		.header("x-magpie-actor", "sam")
+		.json(&json!({"body":{"messages":[{"role":"user","content":"Hello Australia"}]}}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(hook.status(), StatusCode::OK);
+	let dlp_audit = sam
+		.get(format!("{base}/audit?kind=dlp"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		dlp_audit.contains("Presidio did not respond"),
+		"expected Presidio fallback audit row: {dlp_audit}"
+	);
+	assert!(
+		!dlp_audit.contains("presidio-secret-xyz"),
+		"Presidio query secret leaked into audit log: {dlp_audit}"
+	);
+}

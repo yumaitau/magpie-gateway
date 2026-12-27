@@ -494,8 +494,8 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
 		};
 		let mut runtime = match serde_json::from_slice::<Value>(&bytes) {
-			Ok(v) => v,
-			Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+			Ok(v) if v.is_object() => v,
+			_ => return StatusCode::BAD_GATEWAY.into_response(),
 		};
 		runtime["user"] = json!({"subject": session.subject, "name": session.name, "email": session.email, "canLogout": true});
 		let can_edit = magpie::rbac::ACTIONS
