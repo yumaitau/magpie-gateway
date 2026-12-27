@@ -127,7 +127,9 @@ and permit the global destination in the organisation's residency settings.
 Sovereign mode blocks these global destinations. Trial mode follows the same
 existing group enforcement rules as other gateway traffic.
 
-JSON responses are checked before release. SSE events are checked before
+JSON requests and responses are checked before release, including structured string and
+numeric tool arguments while skipping protocol counters. SSE events (including trailing
+EOF-terminated frames) are checked before
 forwarding, including accumulated text/tool deltas so splitting a value across
 events does not evade DLP. A blocked stream ends with an error event; previously
 delivered text cannot be retracted. Structured responses are refused rather than

@@ -19,7 +19,7 @@ by default.
 Security findings cover detected hits and block, deny, reject, redact, mask,
 tokenise, require-approval and error **audit decisions**, including `wouldAction` findings in log-only mode. The
 blocked trigger selects block/deny/reject/require-approval; changes selects policy, settings,
-access, account, sinks, subscription-pool and gateway-config audit events. This does not monitor external service uptime
+access, account, sinks, subscription-pool management (excluding per-request `forward`/`complete` traffic) and gateway-config audit events. This does not monitor external service uptime
 or proxy failures that do not create audit events. Prompts, actor identities
 and free-form audit detail/reasons are excluded from notifications; use the
 event ID to look them up in the gateway.
