@@ -244,7 +244,7 @@ export function ControlCentrePage() {
 				sovereignMode,
 				telemetryEnabled,
 				retentionDays: parsedRetention,
-				presidioAnalyzerUrl: presidioUrl
+				presidioAnalyzerUrl: presidioUrl.trim()
 			});
 			await refreshAll();
 			setNotice(
@@ -627,12 +627,19 @@ export function ControlCentrePage() {
 														placeholder="One virtual key name per line"
 														disabled={!data.permissions.canChangeEnforcement}
 														value={draft.trafficNames}
-														onChange={e =>
+														onChange={e => {
+															const value = e.target.value;
 															setCohortDrafts(prev => ({
 																...prev,
-																[cohort.id]: { ...draft, trafficNames: e.target.value }
-															}))
-														}
+																[cohort.id]: {
+																	...(prev[cohort.id] ?? {
+																		enforcement: cohort.enforcement,
+																		trafficNames: cohort.trafficNames.join('\n')
+																	}),
+																	trafficNames: value
+																}
+															}));
+														}}
 													/>
 												</td>
 												<td>
@@ -643,15 +650,19 @@ export function ControlCentrePage() {
 														id={`cohort-mode-${cohort.id}`}
 														disabled={!data.permissions.canChangeEnforcement}
 														value={draft.enforcement}
-														onChange={e =>
+														onChange={e => {
+															const value = e.target.value as Cohort['enforcement'];
 															setCohortDrafts(prev => ({
 																...prev,
 																[cohort.id]: {
-																	...draft,
-																	enforcement: e.target.value as Cohort['enforcement']
+																	...(prev[cohort.id] ?? {
+																		enforcement: cohort.enforcement,
+																		trafficNames: cohort.trafficNames.join('\n')
+																	}),
+																	enforcement: value
 																}
-															}))
-														}
+															}));
+														}}
 													>
 														<option value="follow">Follow organisation</option>
 														<option value="log-only">Trial (log-only)</option>

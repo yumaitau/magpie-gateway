@@ -11,7 +11,7 @@ function triggerDownload(filename: string, content: string, mime = 'text/plain;c
 	document.body.appendChild(a);
 	a.click();
 	a.remove();
-	URL.revokeObjectURL(url);
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function psSingleQuote(value: string): string {

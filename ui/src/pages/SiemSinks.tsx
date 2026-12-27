@@ -272,7 +272,11 @@ export function SiemSinksPage() {
 											<span
 												className={`cc-pill ${sink.enabled ? (sink.status.lastError ? 'cc-pill-warn' : 'cc-pill-ok') : 'cc-pill-neutral'}`}
 											>
-												{!sink.enabled ? 'Paused' : sink.status.lastError ? 'Retrying' : 'Active'}
+												{!sink.enabled
+													? 'Paused'
+													: sink.status.lastError
+														? 'Check error'
+														: 'Active'}
 											</span>
 											{sink.status.lastError ? (
 												<span className="cc-cell-sub">{sink.status.lastError}</span>

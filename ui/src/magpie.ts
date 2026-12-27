@@ -44,6 +44,15 @@ export async function magpieApi<T>(path: string, body?: unknown): Promise<T> {
 					body: JSON.stringify(body)
 				})
 	});
+	const isAuthSubmit = path === '/api/magpie/login' || path === '/api/magpie/accept-link';
+	const redirectedToLogin =
+		response.redirected &&
+		Boolean(response.url) &&
+		new URL(response.url, location.origin).pathname.includes('/login');
+	if (redirectedToLogin || (response.status === 401 && !isAuthSubmit)) {
+		location.assign('/ui/login');
+		throw new Error('Sign in to continue.');
+	}
 	const text = await response.text();
 	let parsed: unknown;
 	try {
@@ -57,6 +66,9 @@ export async function magpieApi<T>(path: string, body?: unknown): Promise<T> {
 				? parsed.error
 				: text.trim() || response.statusText || 'The request could not be completed.';
 		throw new Error(message);
+	}
+	if (text.trim() !== '' && parsed === undefined) {
+		throw new Error('Unexpected response from the server. Reload and try again.');
 	}
 	return parsed as T;
 }
