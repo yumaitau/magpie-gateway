@@ -478,6 +478,14 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
 	let discovery: Discovery = serde_json::from_slice(&discovery_bytes)
 		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+	for (label, endpoint) in [
+		("authorization_endpoint", &discovery.authorization_endpoint),
+		("token_endpoint", &discovery.token_endpoint),
+		("jwks_uri", &discovery.jwks_uri),
+	] {
+		validate_http_url(endpoint)
+			.map_err(|msg| format!("OIDC discovery {label} is invalid: {msg}"))?;
+	}
 	let jwks_resp = client
 		.get(&discovery.jwks_uri)
 		.send()
@@ -2972,6 +2980,9 @@ async fn mcp_check(
 	if let Some(value) = headers.get("x-magpie-marking") {
 		extra.insert("x-magpie-marking", value.clone());
 	}
+	if let Some(value) = headers.get("x-magpie-caveat") {
+		extra.insert("x-magpie-caveat", value.clone());
+	}
 	if let Some(value) = headers.get("x-magpie-groups") {
 		extra.insert("x-magpie-groups", value.clone());
 	}
@@ -4446,6 +4457,9 @@ fn metadata_from(headers: &HeaderMap) -> std::collections::BTreeMap<String, Stri
 	if let Some(value) = header_str(headers, "x-magpie-marking") {
 		map.insert("classification".into(), value.to_string());
 	}
+	if let Some(value) = header_str(headers, "x-magpie-caveat") {
+		map.insert("caveat".into(), value.to_string());
+	}
 	map
 }
 
@@ -4574,5 +4588,15 @@ mod tests {
 			h.insert("traceparent", bad.parse().unwrap());
 			assert!(trace_context(&h).is_none(), "expected rejection for {bad}");
 		}
+
+		let mut marked = HeaderMap::new();
+		marked.insert("x-magpie-marking", "PROTECTED".parse().unwrap());
+		marked.insert("x-magpie-caveat", "CABINET".parse().unwrap());
+		let meta = metadata_from(&marked);
+		assert_eq!(
+			meta.get("classification").map(String::as_str),
+			Some("PROTECTED")
+		);
+		assert_eq!(meta.get("caveat").map(String::as_str), Some("CABINET"));
 	}
 }

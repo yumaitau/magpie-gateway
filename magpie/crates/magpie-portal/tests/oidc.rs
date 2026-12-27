@@ -23,10 +23,21 @@ use sha2::{Digest, Sha256};
 const KEY_PEM: &str = include_str!("../../magpie/tests/fixtures/oidc-test-key.pem");
 const KEY_N: &str = include_str!("../../magpie/tests/fixtures/oidc-test-key.n");
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Idp {
 	base: Arc<Mutex<String>>,
 	codes: Arc<Mutex<HashMap<String, (String, String)>>>,
+	active_kid: Arc<Mutex<String>>,
+}
+
+impl Default for Idp {
+	fn default() -> Self {
+		Self {
+			base: Arc::new(Mutex::new(String::new())),
+			codes: Arc::new(Mutex::new(HashMap::new())),
+			active_kid: Arc::new(Mutex::new("k1".into())),
+		}
+	}
 }
 
 async fn discovery(State(idp): State<Idp>) -> Json<Value> {
@@ -39,8 +50,9 @@ async fn discovery(State(idp): State<Idp>) -> Json<Value> {
 	}))
 }
 
-async fn keys() -> Json<Value> {
-	Json(json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "n": KEY_N.trim(), "e": "AQAB"}]}))
+async fn keys(State(idp): State<Idp>) -> Json<Value> {
+	let kid = idp.active_kid.lock().unwrap().clone();
+	Json(json!({"keys": [{"kty": "RSA", "kid": kid, "use": "sig", "n": KEY_N.trim(), "e": "AQAB"}]}))
 }
 
 async fn token(
@@ -60,8 +72,9 @@ async fn token(
 		return Err(refuse("invalid_grant"));
 	}
 	let base = idp.base.lock().unwrap().clone();
+	let kid = idp.active_kid.lock().unwrap().clone();
 	let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-	header.kid = Some("k1".into());
+	header.kid = Some(kid);
 	let claims = json!({
 		"sub": "entra-object-1",
 		"name": "Jordan Lee",
@@ -427,4 +440,104 @@ async fn oidc_backchannel_logout_verifies_jwks_and_rejects_hmac_or_nonce() {
 			.unwrap()
 			.contains("/login")
 	);
+}
+
+#[tokio::test]
+async fn oidc_refreshes_jwks_when_idp_rotates_signing_kid_for_login_and_logout() {
+	let (issuer, idp) = spawn_idp().await;
+	let portal = spawn_portal(portal_config(issuer.clone(), "")).await;
+	let client = http();
+
+	// 1. Prime the cached provider JWKS with initial kid "k1".
+	let start1 = client
+		.get(format!("{portal}/api/auth/start"))
+		.send()
+		.await
+		.unwrap();
+	let q1: HashMap<_, _> = Url::parse(start1.headers()[LOCATION].to_str().unwrap())
+		.unwrap()
+		.query_pairs()
+		.into_owned()
+		.collect();
+	idp.codes.lock().unwrap().insert(
+		"code-k1".into(),
+		(q1["code_challenge"].clone(), q1["nonce"].clone()),
+	);
+	let cb1 = client
+		.get(format!(
+			"{portal}/api/auth/callback?code=code-k1&state={}",
+			q1["state"]
+		))
+		.send()
+		.await
+		.unwrap();
+	assert!(cb1.status().is_redirection());
+
+	// 2. Rotate IdP active kid to "k2": login must refresh JWKS and succeed.
+	*idp.active_kid.lock().unwrap() = "k2".into();
+	let client2 = http();
+	let start2 = client2
+		.get(format!("{portal}/api/auth/start"))
+		.send()
+		.await
+		.unwrap();
+	let q2: HashMap<_, _> = Url::parse(start2.headers()[LOCATION].to_str().unwrap())
+		.unwrap()
+		.query_pairs()
+		.into_owned()
+		.collect();
+	idp.codes.lock().unwrap().insert(
+		"code-k2".into(),
+		(q2["code_challenge"].clone(), q2["nonce"].clone()),
+	);
+	let cb2 = client2
+		.get(format!(
+			"{portal}/api/auth/callback?code=code-k2&state={}",
+			q2["state"]
+		))
+		.send()
+		.await
+		.unwrap();
+	assert!(cb2.status().is_redirection(), "{}", cb2.status());
+	assert_eq!(cb2.headers()[LOCATION], "/dashboard");
+	assert_eq!(
+		client2
+			.get(format!("{portal}/settings"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		reqwest::StatusCode::OK
+	);
+
+	// 3. Rotate IdP active kid again to "k3": back-channel logout must refresh JWKS and revoke.
+	*idp.active_kid.lock().unwrap() = "k3".into();
+	let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+	header.kid = Some("k3".into());
+	let rsa_key = jsonwebtoken::EncodingKey::from_rsa_pem(KEY_PEM.as_bytes()).unwrap();
+	let rotated_logout = jsonwebtoken::encode(
+		&header,
+		&json!({
+			"sub": "entra-object-1",
+			"iss": issuer,
+			"aud": "client-1",
+			"exp": chrono_like_exp(),
+			"events": { magpie::identity::BACK_CHANNEL_EVENT: {} },
+		}),
+		&rsa_key,
+	)
+	.unwrap();
+	let bcl = client2
+		.post(format!("{portal}/api/auth/backchannel"))
+		.form(&[("logout_token", rotated_logout)])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bcl.status(), reqwest::StatusCode::OK);
+	let after = client2
+		.get(format!("{portal}/settings"))
+		.send()
+		.await
+		.unwrap();
+	assert!(after.status().is_redirection());
 }

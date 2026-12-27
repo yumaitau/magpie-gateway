@@ -977,6 +977,9 @@ async fn forward(
 	if let Some(marking) = headers.get("x-magpie-marking") {
 		governance.insert("x-magpie-marking", marking.clone());
 	}
+	if let Some(caveat) = headers.get("x-magpie-caveat") {
+		governance.insert("x-magpie-caveat", caveat.clone());
+	}
 	crate::copy_correlation(&headers, &mut governance);
 	if !governance.contains_key("x-magpie-actor") {
 		return api_error(

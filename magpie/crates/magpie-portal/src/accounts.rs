@@ -38,7 +38,8 @@ fn normalized_origin(raw: &str) -> Option<(String, String, u16)> {
 pub(super) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
 	if headers
 		.get("sec-fetch-site")
-		.is_some_and(|v| v == "cross-site")
+		.and_then(|v| v.to_str().ok())
+		.is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
 	{
 		return false;
 	}

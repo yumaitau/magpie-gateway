@@ -348,40 +348,19 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 		return serve_frontend(&state, &path, &cookie);
 	}
 	if method != Method::GET {
-		if let Some(origin) = request
-			.headers()
-			.get(header::ORIGIN)
-			.and_then(|v| v.to_str().ok())
-		{
-			let expected = &state.inner.config.public_url;
-			let valid = if !expected.is_empty() {
-				origin.trim_end_matches('/') == expected.trim_end_matches('/')
-			} else {
-				reqwest::Url::parse(origin).ok().is_some_and(|u| {
-					let authority = match u.port() {
-						Some(port) => format!("{}:{port}", u.host_str().unwrap_or_default()),
-						None => u.host_str().unwrap_or_default().to_string(),
-					};
-					request
-						.headers()
-						.get(header::HOST)
-						.and_then(|h| h.to_str().ok())
-						== Some(authority.as_str())
-				})
-			};
-			if !valid {
-				return (
-					StatusCode::FORBIDDEN,
-					"Cross-origin management requests are not allowed.",
-				)
-					.into_response();
-			}
+		if !crate::accounts::same_origin(&state, request.headers()) {
+			return (
+				StatusCode::FORBIDDEN,
+				"Cross-origin management requests are not allowed.",
+			)
+				.into_response();
 		}
 		if !request
 			.headers()
 			.get(header::CONTENT_TYPE)
 			.and_then(|h| h.to_str().ok())
-			.is_some_and(|s| s.starts_with("application/json"))
+			.and_then(|s| s.split(';').next())
+			.is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
 			&& method != Method::DELETE
 		{
 			return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use application/json.").into_response();
@@ -493,7 +472,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			.expect("db")
 			.append_audit(&AuditEvent::new(
 				"gateway-config",
-				&session.subject,
+				crate::session_actor(&session),
 				"",
 				"",
 				"",
@@ -503,13 +482,18 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			));
 	}
 	let response_body = if path.starts_with("/ui") && is_html && status.is_success() {
-		let html = match upstream.text().await {
-			Ok(s) => s,
+		let bytes = match crate::read_body_limited(upstream, 16 * 1024 * 1024).await {
+			Ok(b) => b,
 			Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
 		};
+		let html = String::from_utf8_lossy(&bytes);
 		Body::from(brand_html(&html))
 	} else if path == "/api/runtime" && status.is_success() {
-		let mut runtime = match upstream.json::<Value>().await {
+		let bytes = match crate::read_body_limited(upstream, 4 * 1024 * 1024).await {
+			Ok(b) => b,
+			Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+		};
+		let mut runtime = match serde_json::from_slice::<Value>(&bytes) {
 			Ok(v) => v,
 			Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
 		};
@@ -580,8 +564,12 @@ fn serve_frontend(state: &AppState, path: &str, cookie: &str) -> Response {
 		"js" => "text/javascript",
 		"css" => "text/css",
 		"svg" => "image/svg+xml",
+		"webp" => "image/webp",
+		"png" => "image/png",
+		"ico" => "image/x-icon",
 		"woff2" => "font/woff2",
 		"woff" => "font/woff",
+		"ttf" => "font/ttf",
 		"json" => "application/json",
 		_ => "application/octet-stream",
 	};

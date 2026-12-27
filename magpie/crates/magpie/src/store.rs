@@ -775,7 +775,8 @@ impl Store {
 						}
 					}
 				},
-				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" | "subscription-pool" => {
+				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" | "subscription-pool"
+				| "gateway-config" => {
 					stats.policy_changes += 1;
 				},
 				"approval" => {

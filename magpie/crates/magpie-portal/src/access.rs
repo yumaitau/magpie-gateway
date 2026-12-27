@@ -442,6 +442,7 @@ pub(super) fn enforcement_forms(state: &AppState, headers: &HeaderMap) -> String
 	let users = store.portal_users().unwrap_or_default();
 	let recent = store
 		.search_audit(&magpie::audit::AuditQuery {
+			kind: Some("decision".into()),
 			limit: 200,
 			..magpie::audit::AuditQuery::default()
 		})

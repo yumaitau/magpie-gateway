@@ -108,7 +108,7 @@ fn main() -> ExitCode {
 	if opts.show_help {
 		let _ = writeln!(
 			stderr,
-			"Usage: evidence [--db <path-to-magpie.sqlite>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [output.pdf]"
+			"Usage: magpie-evidence [--db <path-to-magpie.sqlite>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [output.pdf]"
 		);
 		return ExitCode::SUCCESS;
 	}
