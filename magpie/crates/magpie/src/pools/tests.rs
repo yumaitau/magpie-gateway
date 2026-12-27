@@ -350,6 +350,7 @@ fn deleting_a_pool_waits_for_leases_and_removes_members_and_keys() {
 			.unwrap()
 			.is_none()
 	);
+	assert!(store.delete_subscription_pool("pool", "owner").is_err());
 }
 #[test]
 fn removing_subscription_waits_for_leases_and_rejects_missing_id() {

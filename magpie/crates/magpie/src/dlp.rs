@@ -302,6 +302,29 @@ pub fn inspect(
 			token_key,
 		));
 	}
+	for hit in meta_markings.markings {
+		let note = hit.marking.as_str();
+		if spans
+			.iter()
+			.any(|span| span.kind == HitKind::Marking && span.note == note)
+		{
+			continue;
+		}
+		let action = action_for(&rules, HitKind::Marking);
+		let replacement = if matches!(action, Action::Allow | Action::Log) {
+			String::new()
+		} else {
+			"[redacted]".to_string()
+		};
+		spans.push(Span {
+			start: 0,
+			end: 0,
+			kind: HitKind::Marking,
+			action,
+			note: note.to_string(),
+			replacement,
+		});
+	}
 	for caveat in text_markings.caveats {
 		spans.push(Span {
 			start: 0,
@@ -310,6 +333,29 @@ pub fn inspect(
 			action: action_for(&rules, HitKind::Caveat),
 			note: caveat.as_str().to_string(),
 			replacement: caveat.as_str().to_string(),
+		});
+	}
+	for caveat in meta_markings.caveats {
+		let note = caveat.as_str();
+		if spans
+			.iter()
+			.any(|span| span.kind == HitKind::Caveat && span.note == note)
+		{
+			continue;
+		}
+		let action = action_for(&rules, HitKind::Caveat);
+		let replacement = if matches!(action, Action::Allow | Action::Log) {
+			String::new()
+		} else {
+			"[redacted]".to_string()
+		};
+		spans.push(Span {
+			start: 0,
+			end: 0,
+			kind: HitKind::Caveat,
+			action,
+			note: note.to_string(),
+			replacement,
 		});
 	}
 	if !presidio.is_empty() {
@@ -850,5 +896,29 @@ mod overlap_privacy_tests {
 		assert_eq!(outcome.action, Action::Allow);
 		assert!(outcome.hits.is_empty());
 		assert_eq!(outcome.output, "hello world");
+	}
+
+	#[test]
+	fn metadata_markings_and_caveats_honour_dlp_rules_without_mangling_text() {
+		let mut metadata = std::collections::BTreeMap::new();
+		metadata.insert("classification".into(), "PROTECTED//CABINET".into());
+
+		let logged = inspect("clean summary text", &metadata, &default_rules(), &[], b"k");
+		assert_eq!(logged.highest_marking, Some(Marking::Protected));
+		assert_eq!(logged.action, Action::Log);
+		assert_eq!(logged.output, "clean summary text");
+		assert!(logged.hits.iter().any(|h| h.kind == HitKind::Marking));
+		assert!(logged.hits.iter().any(|h| h.kind == HitKind::Caveat));
+
+		let mut rules = default_rules();
+		rules
+			.iter_mut()
+			.find(|r| r.kind == HitKind::Caveat)
+			.unwrap()
+			.action = Action::Block;
+		let blocked = inspect("clean summary text", &metadata, &rules, &[], b"k");
+		assert_eq!(blocked.action, Action::Block);
+		assert!(blocked.output.is_empty());
+		assert!(blocked.hits.iter().any(|h| h.kind == HitKind::Caveat));
 	}
 }

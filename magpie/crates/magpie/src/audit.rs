@@ -92,11 +92,12 @@ pub fn matches(event: &AuditEvent, query: &AuditQuery) -> bool {
 	if query.kind.as_ref().is_some_and(|kind| kind != &event.kind) {
 		return false;
 	}
-	if query
-		.actor
-		.as_ref()
-		.is_some_and(|actor| !event.actor.contains(actor))
-	{
+	if query.actor.as_ref().is_some_and(|actor| {
+		!event
+			.actor
+			.to_ascii_lowercase()
+			.contains(&actor.to_ascii_lowercase())
+	}) {
 		return false;
 	}
 	if query
@@ -181,5 +182,29 @@ mod tests {
 		assert_eq!(&row[7], "block");
 		assert_eq!(&row[8], "'\t=1+1");
 		assert_eq!(&row[9], r#"{"note":"ok"}"#);
+	}
+
+	#[test]
+	fn actor_query_filter_is_ascii_case_insensitive() {
+		let event = AuditEvent::new(
+			"decision",
+			"Alex.Nguyen@example.gov.au",
+			"agent-1",
+			"",
+			"example-au",
+			"allow",
+			"ok",
+			json!({}),
+		);
+		let query = AuditQuery {
+			actor: Some("alex.nguyen".into()),
+			..AuditQuery::default()
+		};
+		assert!(matches(&event, &query));
+		let miss = AuditQuery {
+			actor: Some("sam".into()),
+			..AuditQuery::default()
+		};
+		assert!(!matches(&event, &miss));
 	}
 }

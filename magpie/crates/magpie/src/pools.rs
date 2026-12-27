@@ -124,15 +124,18 @@ impl Store {
 				"Wait for active requests before deleting the pool.".into(),
 			));
 		}
+		let deleted = self
+			.conn
+			.execute("DELETE FROM subscription_pools WHERE id=?1", [id])?;
+		if deleted == 0 {
+			return Err(crate::Error::Msg("Subscription pool not found.".into()));
+		}
 		self
 			.conn
 			.execute("DELETE FROM pool_keys WHERE pool_id=?1", [id])?;
 		self
 			.conn
 			.execute("DELETE FROM pool_subscriptions WHERE pool_id=?1", [id])?;
-		self
-			.conn
-			.execute("DELETE FROM subscription_pools WHERE id=?1", [id])?;
 		self.pool_audit(actor, "pool deleted", id)?;
 		tx.commit()?;
 		Ok(())

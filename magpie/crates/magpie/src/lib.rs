@@ -81,7 +81,9 @@ pub fn new_id() -> String {
 
 /// Neutralise leading spreadsheet formula characters in exported CSV cells.
 pub(crate) fn csv_cell(value: &str) -> std::borrow::Cow<'_, str> {
-	if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+	if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+		|| value.trim_start().starts_with(['=', '+', '-', '@'])
+	{
 		std::borrow::Cow::Owned(format!("'{value}"))
 	} else {
 		std::borrow::Cow::Borrowed(value)
@@ -114,5 +116,13 @@ mod tests {
 			resolve_session_secret(Some("a-real-secret"), false).unwrap(),
 			"a-real-secret"
 		);
+	}
+
+	#[test]
+	fn csv_cell_neutralises_leading_newlines_and_padded_formulas() {
+		assert_eq!(csv_cell("\n=1+1"), "'\n=1+1");
+		assert_eq!(csv_cell("  =HYPERLINK(\"x\")"), "'  =HYPERLINK(\"x\")");
+		assert_eq!(csv_cell(" +cmd"), "' +cmd");
+		assert_eq!(csv_cell("normal value"), "normal value");
 	}
 }

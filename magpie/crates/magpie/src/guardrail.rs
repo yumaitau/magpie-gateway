@@ -204,6 +204,9 @@ fn evaluate(input: &Inspect<'_>, policy: &PolicySet<'_>) -> Outcome {
 		}
 		if args_dlp.action.rank() > dlp.action.rank() {
 			dlp.action = args_dlp.action;
+			if matches!(dlp.action, Action::Block | Action::RequireApproval) {
+				dlp.output.clear();
+			}
 		}
 		dlp.hits.extend(args_dlp.hits);
 	}
@@ -717,5 +720,18 @@ mod tests {
 		input.arguments = Some(&inj_args);
 		let inj_outcome = decide(&input, &policy);
 		assert_eq!(inj_outcome.action, Action::Block);
+
+		let mut block_rules = default_rules();
+		block_rules
+			.iter_mut()
+			.find(|r| r.kind == crate::dlp::HitKind::Abn)
+			.unwrap()
+			.action = Action::Block;
+		let mut block_policy = policy.clone();
+		block_policy.rules = &block_rules;
+		input.arguments = Some(&dlp_args);
+		let blocked = decide(&input, &block_policy);
+		assert_eq!(blocked.action, Action::Block);
+		assert!(blocked.output.is_empty());
 	}
 }

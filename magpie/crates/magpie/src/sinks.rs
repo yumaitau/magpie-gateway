@@ -122,9 +122,12 @@ impl Store {
 
 	pub fn delete_audit_sink(&self, id: &str, actor: &str) -> Result<()> {
 		let tx = self.conn.unchecked_transaction()?;
-		self
+		let deleted = self
 			.conn
 			.execute("DELETE FROM audit_sinks WHERE id = ?1", [id])?;
+		if deleted == 0 {
+			return Err(crate::Error::Msg("Audit sink not found.".into()));
+		}
 		self
 			.conn
 			.execute("DELETE FROM audit_sink_cursors WHERE sink_id = ?1", [id])?;
@@ -635,5 +638,18 @@ mod tests {
 			batch.iter().all(|(_, ev)| ev.kind != "dlp"),
 			"re-enabled sink replayed paused backlog: {batch:?}"
 		);
+	}
+
+	#[test]
+	fn deleting_missing_audit_sink_errors_without_writing_audit_event() {
+		let store = Store::open_memory().unwrap();
+		assert!(store.delete_audit_sink("missing-sink", "admin").is_err());
+		let events = store
+			.search_audit(&crate::audit::AuditQuery {
+				kind: Some("sinks".into()),
+				..Default::default()
+			})
+			.unwrap();
+		assert!(events.is_empty());
 	}
 }

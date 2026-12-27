@@ -594,3 +594,56 @@ fn telemetry_rejects_batches_exceeding_record_limit() {
 	assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 	assert!(telemetry(&state).is_empty());
 }
+
+#[test]
+fn telemetry_accepts_case_insensitive_headers_and_omits_oversized_status_and_session_keys() {
+	let state = state(TOKEN);
+	let long_status = "x".repeat(MAX_VALUE + 10);
+	let body = json!({
+		"resourceSpans": [{
+			"resource": { "attributes": [
+				{ "key": "service.name", "value": { "stringValue": "claude-platform" } }
+			]},
+			"scopeSpans": [{
+				"scope": { "name": "com.anthropic.claude-platform" },
+				"spans": [{
+					"name": "anthropic.messages.create",
+					"kind": 2,
+					"startTimeUnixNano": "1790000000000000000",
+					"endTimeUnixNano": "1790000001000000000",
+					"status": { "code": 2, "message": long_status },
+					"attributes": [
+						{ "key": "session_token", "value": { "stringValue": "sess-secret-123" } },
+						{ "key": "aws.access_key", "value": { "stringValue": "key-secret-456" } }
+					]
+				}]
+			}]
+		}]
+	});
+	let mut hdrs = HeaderMap::new();
+	hdrs.insert(
+		header::AUTHORIZATION,
+		format!("bearer {TOKEN}").parse().unwrap(),
+	);
+	hdrs.insert(
+		header::CONTENT_TYPE,
+		"Application/JSON; charset=utf-8".parse().unwrap(),
+	);
+	hdrs.insert(header::CONTENT_ENCODING, "GZIP".parse().unwrap());
+	let response = receive(
+		&state,
+		&hdrs,
+		&gzip(body.to_string().as_bytes()),
+		Signal::Trace,
+	);
+	assert_eq!(response.status(), StatusCode::OK);
+	let events = telemetry(&state);
+	assert_eq!(events.len(), 1);
+	let stored = serde_json::to_string(&events[0]).unwrap();
+	assert!(!stored.contains("sess-secret-123"));
+	assert!(!stored.contains("key-secret-456"));
+	let omitted = events[0].detail["contentOmitted"].as_array().unwrap();
+	assert!(omitted.iter().any(|v| v == "session_token"));
+	assert!(omitted.iter().any(|v| v == "aws.access_key"));
+	assert!(omitted.iter().any(|v| v == "statusMessage"));
+}

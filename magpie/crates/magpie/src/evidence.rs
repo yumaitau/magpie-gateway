@@ -157,6 +157,7 @@ pub fn to_pdf(title: &str, rows: &[EvidenceRow]) -> Vec<u8> {
 	];
 	for row in rows {
 		lines.push(format!("{} {}", row.framework, row.reference));
+		lines.push(format!("Control: {}", row.magpie_control));
 		lines.push(row.observation.clone());
 		lines.push(format!("Relationship: {}", row.relationship));
 		lines.push(format!("Source: {}", row.source));
@@ -325,6 +326,7 @@ mod tests {
 		let text = String::from_utf8_lossy(&pdf);
 		assert!(text.contains("%%EOF"));
 		assert!(text.contains("ISM-2159") || text.contains("ISM"));
+		assert!(text.contains("Control:"));
 	}
 
 	#[test]

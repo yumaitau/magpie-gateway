@@ -19,6 +19,8 @@ const MAX_BODY: usize = 16 << 20;
 const MAX_VALUE: usize = 1024;
 /// Maximum spans or log records accepted in a single OTLP request.
 const MAX_RECORDS: usize = 5_000;
+/// Maximum nested attribute value depth decoded from OTLP JSON or protobuf.
+const MAX_VALUE_DEPTH: usize = 16;
 
 pub(super) fn routes() -> Router<AppState> {
 	Router::new()
@@ -142,18 +144,21 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 		return (StatusCode::NOT_FOUND, "OTLP ingest is off").into_response();
 	}
 	let presented = header_str(headers, "authorization")
-		.and_then(|value| value.strip_prefix("Bearer "))
+		.and_then(|value| value.trim().split_once(' '))
+		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+		.map(|(_, tok)| tok.trim())
 		.unwrap_or("");
-	if !identity::constant_time_eq(presented.trim().as_bytes(), token.as_bytes()) {
+	if !identity::constant_time_eq(presented.as_bytes(), token.as_bytes()) {
 		return (StatusCode::UNAUTHORIZED, "OTLP bearer token required").into_response();
 	}
-	let json = match header_str(headers, "content-type")
+	let media_type = header_str(headers, "content-type")
 		.unwrap_or("")
 		.split(';')
 		.next()
 		.unwrap_or("")
 		.trim()
-	{
+		.to_ascii_lowercase();
+	let json = match media_type.as_str() {
 		"application/x-protobuf" | "application/protobuf" => false,
 		"application/json" => true,
 		_ => {
@@ -164,13 +169,16 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 				.into_response();
 		},
 	};
-	let body = match header_str(headers, "content-encoding").map(str::trim) {
-		None | Some("" | "identity") => body.to_vec(),
-		Some("gzip") => match gunzip(body) {
+	let encoding = header_str(headers, "content-encoding")
+		.map(|v| v.trim().to_ascii_lowercase())
+		.unwrap_or_default();
+	let body = match encoding.as_str() {
+		"" | "identity" => body.to_vec(),
+		"gzip" => match gunzip(body) {
 			Ok(body) => body,
 			Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
 		},
-		Some(_) => {
+		_ => {
 			return (
 				StatusCode::UNSUPPORTED_MEDIA_TYPE,
 				"Only gzip encoding is supported",
@@ -428,8 +436,10 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 			detail["durationMs"] = json!((record.end_ns - record.start_ns) / 1_000_000);
 		}
 	}
-	if !record.status_message.is_empty() && record.status_message.len() <= MAX_VALUE {
-		if magpie::secrets::scan(&record.status_message).is_empty() {
+	if !record.status_message.is_empty() {
+		if record.status_message.len() <= MAX_VALUE
+			&& magpie::secrets::scan(&record.status_message).is_empty()
+		{
 			detail["statusMessage"] = json!(record.status_message);
 		} else {
 			omitted.push("statusMessage".to_string());
@@ -534,6 +544,12 @@ fn is_sensitive_key(key: &str) -> bool {
 		"api-key",
 		"private_key",
 		"private-key",
+		"access_key",
+		"access-key",
+		"secret_key",
+		"secret-key",
+		"signing_key",
+		"signing-key",
 		"access_token",
 		"access-token",
 		"refresh_token",
@@ -542,6 +558,12 @@ fn is_sensitive_key(key: &str) -> bool {
 		"id-token",
 		"auth_token",
 		"auth-token",
+		"session_token",
+		"session-token",
+		"oauth_token",
+		"oauth-token",
+		"bearer_token",
+		"bearer-token",
 		"client_secret",
 		"client-secret",
 		"set-cookie",
@@ -603,12 +625,18 @@ fn from_json(value: &Value, signal: Signal) -> Vec<Record> {
 	};
 	let mut records = Vec::new();
 	for resource in list(value, resources) {
-		let resource_attributes = json_attributes(&resource["resource"]["attributes"]);
+		let resource_attributes = json_attributes(&resource["resource"]["attributes"], 0);
 		for scope in list(&resource, scopes) {
 			let scope_name = scope["scope"]["name"].as_str().unwrap_or("").to_string();
 			for item in list(&scope, items) {
-				let attributes = json_attributes(&item["attributes"]);
-				let body = item.get("body").map(json_any).filter(|v| !v.is_null());
+				if records.len() > MAX_RECORDS {
+					return records;
+				}
+				let attributes = json_attributes(&item["attributes"], 0);
+				let body = item
+					.get("body")
+					.map(|v| json_any(v, 0))
+					.filter(|v| !v.is_null());
 				let name = match signal {
 					Signal::Trace | Signal::Metric => item["name"].as_str().unwrap_or("").to_string(),
 					Signal::Log => log_name(
@@ -675,16 +703,27 @@ fn json_enum(value: &Value, prefix: &str, names: &[&str]) -> i32 {
 	}
 }
 
-fn json_attributes(value: &Value) -> BTreeMap<String, Value> {
+fn json_attributes(value: &Value, depth: usize) -> BTreeMap<String, Value> {
+	if depth > MAX_VALUE_DEPTH {
+		return BTreeMap::new();
+	}
 	value
 		.as_array()
 		.into_iter()
 		.flatten()
-		.filter_map(|kv| Some((kv["key"].as_str()?.to_string(), json_any(&kv["value"]))))
+		.filter_map(|kv| {
+			Some((
+				kv["key"].as_str()?.to_string(),
+				json_any(&kv["value"], depth + 1),
+			))
+		})
 		.collect()
 }
 
-fn json_any(value: &Value) -> Value {
+fn json_any(value: &Value, depth: usize) -> Value {
+	if depth > MAX_VALUE_DEPTH {
+		return Value::Null;
+	}
 	if let Some(v) = value.get("stringValue") {
 		v.clone()
 	} else if let Some(v) = value.get("boolValue") {
@@ -702,11 +741,15 @@ fn json_any(value: &Value) -> Value {
 				.as_array()
 				.into_iter()
 				.flatten()
-				.map(json_any)
+				.map(|item| json_any(item, depth + 1))
 				.collect(),
 		)
 	} else if let Some(v) = value.get("kvlistValue") {
-		Value::Object(json_attributes(&v["values"]).into_iter().collect())
+		Value::Object(
+			json_attributes(&v["values"], depth + 1)
+				.into_iter()
+				.collect(),
+		)
 	} else if let Some(v) = value.get("bytesValue") {
 		v.clone()
 	} else {
@@ -894,26 +937,37 @@ mod proto {
 		pub values: Vec<KeyValue>,
 	}
 
-	fn value(any: &AnyValue) -> Value {
+	fn value(any: &AnyValue, depth: usize) -> Value {
+		if depth > MAX_VALUE_DEPTH {
+			return Value::Null;
+		}
 		match &any.value {
 			Some(Any::String(v)) => json!(v),
 			Some(Any::Bool(v)) => json!(v),
 			Some(Any::Int(v)) => json!(v),
 			Some(Any::Double(v)) => json!(v),
-			Some(Any::Array(v)) => Value::Array(v.values.iter().map(value).collect()),
-			Some(Any::Map(v)) => Value::Object(attributes(&v.values).into_iter().collect()),
+			Some(Any::Array(v)) => {
+				Value::Array(v.values.iter().map(|item| value(item, depth + 1)).collect())
+			},
+			Some(Any::Map(v)) => Value::Object(attributes(&v.values, depth + 1).into_iter().collect()),
 			Some(Any::Bytes(v)) => json!(hex(v)),
 			None => Value::Null,
 		}
 	}
 
-	fn attributes(list: &[KeyValue]) -> BTreeMap<String, Value> {
+	fn attributes(list: &[KeyValue], depth: usize) -> BTreeMap<String, Value> {
+		if depth > MAX_VALUE_DEPTH {
+			return BTreeMap::new();
+		}
 		list
 			.iter()
 			.map(|kv| {
 				(
 					kv.key.clone(),
-					kv.value.as_ref().map(value).unwrap_or(Value::Null),
+					kv.value
+						.as_ref()
+						.map(|v| value(v, depth + 1))
+						.unwrap_or(Value::Null),
 				)
 			})
 			.collect()
@@ -922,7 +976,7 @@ mod proto {
 	fn resource(resource: &Option<Resource>) -> BTreeMap<String, Value> {
 		resource
 			.as_ref()
-			.map(|r| attributes(&r.attributes))
+			.map(|r| attributes(&r.attributes, 0))
 			.unwrap_or_default()
 	}
 
@@ -938,6 +992,9 @@ mod proto {
 				for scope_spans in &resource_spans.scope_spans {
 					let scope = scope(&scope_spans.scope);
 					for span in &scope_spans.spans {
+						if records.len() > MAX_RECORDS {
+							return records;
+						}
 						let status = span.status.clone().unwrap_or_default();
 						records.push(Record {
 							resource: resource.clone(),
@@ -950,7 +1007,7 @@ mod proto {
 							span_id: hex_id(&span.span_id),
 							status: status.code,
 							status_message: status.message,
-							attributes: attributes(&span.attributes),
+							attributes: attributes(&span.attributes, 0),
 							body: None,
 						});
 					}
@@ -968,8 +1025,15 @@ mod proto {
 				for scope_logs in &resource_logs.scope_logs {
 					let scope = scope(&scope_logs.scope);
 					for log in &scope_logs.log_records {
-						let attributes = attributes(&log.attributes);
-						let body = log.body.as_ref().map(value).filter(|v| !v.is_null());
+						if records.len() > MAX_RECORDS {
+							return records;
+						}
+						let attributes = attributes(&log.attributes, 0);
+						let body = log
+							.body
+							.as_ref()
+							.map(|v| value(v, 0))
+							.filter(|v| !v.is_null());
 						records.push(Record {
 							resource: resource.clone(),
 							scope: scope.clone(),

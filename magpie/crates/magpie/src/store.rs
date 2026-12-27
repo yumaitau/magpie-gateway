@@ -563,9 +563,17 @@ impl Store {
 	pub fn search_audit(&self, query: &AuditQuery) -> Result<Vec<AuditEvent>> {
 		let mut statement = self.conn.prepare(
 			"SELECT id, at, kind, actor, agent_id, tool, model, decision, reason, detail, telemetry
-			 FROM audit_events ORDER BY at DESC",
+			 FROM audit_events
+			 WHERE (?1 IS NULL OR kind = ?1)
+			   AND (?2 IS NULL OR agent_id = ?2)
+			   AND (?3 IS NULL OR decision = ?3)
+			 ORDER BY at DESC",
 		)?;
-		let mut rows = statement.query([])?;
+		let mut rows = statement.query(params![
+			query.kind.as_deref(),
+			query.agent_id.as_deref(),
+			query.decision.as_deref(),
+		])?;
 		let mut events = Vec::new();
 		let limit = if query.limit == 0 { 200 } else { query.limit };
 		while let Some(row) = rows.next()? {
@@ -767,7 +775,7 @@ impl Store {
 						}
 					}
 				},
-				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" => {
+				"policy" | "settings" | "access" | "account" | "alerts" | "sinks" | "subscription-pool" => {
 					stats.policy_changes += 1;
 				},
 				"approval" => {
@@ -1156,6 +1164,18 @@ mod tests {
 		assert_eq!(all.blocks, 1);
 		assert_eq!(all.dlp_hits, 2);
 		assert_eq!(all.policy_changes, 1);
+
+		let filtered = store
+			.search_audit(&AuditQuery {
+				kind: Some("decision".into()),
+				agent_id: Some("agent-1".into()),
+				decision: Some("block".into()),
+				actor: Some("ALEX".into()),
+				..AuditQuery::default()
+			})
+			.unwrap();
+		assert_eq!(filtered.len(), 1);
+		assert_eq!(filtered[0].decision, "block");
 	}
 
 	#[test]
