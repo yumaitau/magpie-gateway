@@ -4117,3 +4117,142 @@ async fn approval_register_hygiene_evidence_no_store_and_kill_switch_dedup() {
 		.unwrap();
 	assert_eq!(overview["readiness"]["recentDecisions"], 0, "{overview}");
 }
+
+#[tokio::test]
+async fn sink_and_alert_secret_isolation_tuning_label_validation_and_identity_flags() {
+	let base = spawn(false).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// 1. SIEM sink secret must not carry across kind/authMode transitions.
+	let saved_otlp: serde_json::Value = sam
+		.post(format!("{base}/api/magpie/sinks"))
+		.json(&json!({
+			"name": "OTLP Sink",
+			"kind": "otlp",
+			"enabled": false,
+			"endpoint": "https://collector.example.gov.au/v1/logs",
+			"secret": "otlp-only-secret"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(saved_otlp["hasSecret"], true);
+	let sink_id = saved_otlp["id"].as_str().unwrap();
+
+	// Switching kind to sentinel client-credentials with blank secret must be rejected (400).
+	let switched_cc = sam
+		.post(format!("{base}/api/magpie/sinks"))
+		.json(&json!({
+			"id": sink_id,
+			"name": "Sentinel Sink",
+			"kind": "sentinel",
+			"enabled": false,
+			"endpoint": "https://dce.australiaeast-1.ingest.monitor.azure.com",
+			"dcrImmutableId": "dcr-0123456789abcdef0123456789abcdef",
+			"authMode": "client-credentials",
+			"tenantId": "11111111-1111-1111-1111-111111111111",
+			"clientId": "22222222-2222-2222-2222-222222222222",
+			"secret": ""
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(switched_cc.status(), StatusCode::BAD_REQUEST);
+
+	// Switching to managed-identity clears hasSecret.
+	let switched_mi: serde_json::Value = sam
+		.post(format!("{base}/api/magpie/sinks"))
+		.json(&json!({
+			"id": sink_id,
+			"name": "Sentinel Sink",
+			"kind": "sentinel",
+			"enabled": false,
+			"endpoint": "https://dce.australiaeast-1.ingest.monitor.azure.com",
+			"dcrImmutableId": "dcr-0123456789abcdef0123456789abcdef",
+			"authMode": "managed-identity",
+			"tenantId": "stale-tenant",
+			"secret": "stale-secret"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(switched_mi["hasSecret"], false);
+	assert_eq!(switched_mi["tenantId"], "");
+
+	// 2. Alert destination switching from slack to teams with blank url must not reuse Slack URL.
+	let created_alert = sam
+		.post(format!("{base}/alerts"))
+		.form(&[
+			("name", "Ops Slack"),
+			("kind", "slack"),
+			("trigger", "security"),
+			("url", "https://hooks.slack.example/services/T0/B0/XXX"),
+			("action", "save"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert!(created_alert.status().is_redirection());
+	let alerts_html = sam
+		.get(format!("{base}/alerts"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	let dest_id = alerts_html
+		.split("name='id' value='")
+		.nth(1)
+		.and_then(|s| s.split('\'').next())
+		.expect("saved alert destination id")
+		.to_string();
+	let switched_alert = sam
+		.post(format!("{base}/alerts"))
+		.form(&[
+			("id", dest_id.as_str()),
+			("name", "Ops Teams"),
+			("kind", "teams"),
+			("trigger", "security"),
+			("url", ""),
+			("action", "save"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(switched_alert.status(), StatusCode::BAD_REQUEST);
+
+	// 3. DLP tuning rejects control characters in exception labels.
+	let bad_label = sam
+		.post(format!("{base}/api/magpie/dlp/save"))
+		.json(&json!({
+			"kind": "email",
+			"action": "log",
+			"enabled": true,
+			"expectedRevision": 0,
+			"exactValue": "fixture@example.com",
+			"exceptionLabel": "Bad\nLabel"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_label.status(), StatusCode::BAD_REQUEST);
+
+	// 4. Identity overview reports canChangeEnforcement accurately.
+	let identity: serde_json::Value = sam
+		.get(format!("{base}/api/magpie/identity"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(identity["canChangeEnforcement"], true);
+}

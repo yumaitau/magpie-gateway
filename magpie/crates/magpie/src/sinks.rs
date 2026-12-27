@@ -76,8 +76,12 @@ impl Store {
 			.into_iter()
 			.find(|item| item.id == sink.id);
 		let mut saved = sink.clone();
-		if saved.secret.is_empty()
+		if saved.kind == "sentinel" && saved.auth_mode == "managed-identity" {
+			saved.secret.clear();
+		} else if saved.secret.is_empty()
 			&& let Some(prev) = &existing
+			&& prev.kind == saved.kind
+			&& prev.auth_mode == saved.auth_mode
 		{
 			saved.secret = prev.secret.clone();
 		}
@@ -651,5 +655,44 @@ mod tests {
 			})
 			.unwrap();
 		assert!(events.is_empty());
+	}
+
+	#[test]
+	fn changing_sink_kind_or_auth_mode_does_not_carry_forward_old_secret() {
+		let store = Store::open_memory().unwrap();
+		let mut sink = AuditSink {
+			id: "sink-1".into(),
+			name: "Collector".into(),
+			kind: "otlp".into(),
+			enabled: true,
+			endpoint: "https://collector.example.gov.au/v1/logs".into(),
+			secret: "otlp-bearer-secret".into(),
+			..Default::default()
+		};
+		store.save_audit_sink(&sink, "admin").unwrap();
+
+		// Same kind + auth_mode preserves secret when left empty.
+		sink.secret.clear();
+		store.save_audit_sink(&sink, "admin").unwrap();
+		assert_eq!(store.audit_sinks().unwrap()[0].secret, "otlp-bearer-secret");
+
+		// Switching kind to splunk without a new secret must NOT carry over the OTLP bearer token.
+		sink.kind = "splunk".into();
+		store.save_audit_sink(&sink, "admin").unwrap();
+		assert!(store.audit_sinks().unwrap()[0].secret.is_empty());
+
+		// Switching Sentinel from client-credentials to managed-identity clears the stored secret.
+		sink.kind = "sentinel".into();
+		sink.auth_mode = "client-credentials".into();
+		sink.secret = "entra-client-secret".into();
+		store.save_audit_sink(&sink, "admin").unwrap();
+		assert_eq!(
+			store.audit_sinks().unwrap()[0].secret,
+			"entra-client-secret"
+		);
+
+		sink.auth_mode = "managed-identity".into();
+		store.save_audit_sink(&sink, "admin").unwrap();
+		assert!(store.audit_sinks().unwrap()[0].secret.is_empty());
 	}
 }

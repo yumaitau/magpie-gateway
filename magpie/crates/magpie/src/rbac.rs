@@ -366,6 +366,16 @@ impl AccessControl {
 					"Gateway key names use letters, numbers and . _ - @, with at most 40 names of up to 100 characters.",
 				));
 			}
+			if group.identity_groups.len() > 64
+				|| group
+					.identity_groups
+					.iter()
+					.any(|id| id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control))
+			{
+				return Err(fail(
+					"Identity-provider group claims support at most 64 entries, each 1 to 200 characters without control characters.",
+				));
+			}
 		}
 		Ok(())
 	}
@@ -567,5 +577,17 @@ mod tests {
 		assert_eq!(parsed.len(), 40);
 		lines.push_str("key-40\n");
 		assert!(traffic_names_from_lines(&lines).is_err());
+
+		let mut access = AccessControl::defaults(&RoleMap::default());
+		access.groups.push(UserGroup {
+			id: "bad-idp".into(),
+			name: "Bad IdP".into(),
+			roles: vec![],
+			members: vec![],
+			identity_groups: vec!["ok-group".into(), "bad\r\ngroup".into()],
+			traffic_names: vec![],
+			enforcement: GroupEnforcement::Follow,
+		});
+		assert!(access.validate().is_err());
 	}
 }

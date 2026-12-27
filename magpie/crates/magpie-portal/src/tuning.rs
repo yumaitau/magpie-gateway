@@ -125,6 +125,7 @@ fn apply_draft(state: &AppState, mut rule: DlpRule, draft: &Draft) -> Result<Dlp
 		.retain(|e| !draft.remove_exceptions.contains(&e.id));
 	if !draft.exact_value.is_empty() {
 		if draft.exception_label.trim().is_empty()
+			|| draft.exception_label.chars().any(char::is_control)
 			|| draft
 				.exception_label
 				.to_lowercase()
@@ -132,7 +133,7 @@ fn apply_draft(state: &AppState, mut rule: DlpRule, draft: &Draft) -> Result<Dlp
 		{
 			return Err(error(
 				StatusCode::BAD_REQUEST,
-				"Give the exception a short label without the original value.",
+				"Give the exception a short label without control characters or the original value.",
 			));
 		}
 		let Some(fingerprint) = dlp::exception_fingerprint(

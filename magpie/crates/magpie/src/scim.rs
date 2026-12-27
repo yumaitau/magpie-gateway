@@ -404,8 +404,13 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 				target["externalId"] = json!(text);
 			},
 			("replace", "members", PatchTarget::Group) => {
-				if !value.is_array() {
+				let Some(arr) = value.as_array() else {
 					return Err(Error::Msg("SCIM group members must be a list.".into()));
+				};
+				if arr.iter().any(|item| !item.is_object()) {
+					return Err(Error::Msg(
+						"Every SCIM group member entry must be an object.".into(),
+					));
 				}
 				target["members"] = value;
 			},
@@ -413,19 +418,24 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 				let Some(obj) = target.as_object_mut() else {
 					return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
 				};
+				let incoming: Vec<Value> = if let Some(arr) = value.as_array() {
+					if arr.iter().any(|item| !item.is_object()) {
+						return Err(Error::Msg(
+							"Every SCIM group member entry must be an object.".into(),
+						));
+					}
+					arr.clone()
+				} else if value.is_object() {
+					vec![value]
+				} else if value.is_null() {
+					vec![]
+				} else {
+					return Err(Error::Msg(
+						"SCIM group member entry must be an object or list.".into(),
+					));
+				};
 				let members = obj.entry("members").or_insert_with(|| json!([]));
 				if let Some(list) = members.as_array_mut() {
-					let incoming: Vec<Value> = if let Some(arr) = value.as_array() {
-						arr.clone()
-					} else if value.is_object() {
-						vec![value]
-					} else if value.is_null() {
-						vec![]
-					} else {
-						return Err(Error::Msg(
-							"SCIM group member entry must be an object or list.".into(),
-						));
-					};
 					for item in incoming {
 						let item_val = item.get("value").and_then(Value::as_str);
 						let already = item_val.is_some_and(|v| {
@@ -453,23 +463,35 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 								.is_none_or(|v| !ids.contains(&v))
 						});
 					}
-				} else {
+				} else if let Some(single) = value.as_object() {
+					if let Some(wanted) = single.get("value").and_then(Value::as_str)
+						&& let Some(list) = target.get_mut("members").and_then(Value::as_array_mut)
+					{
+						list.retain(|member| member.get("value").and_then(Value::as_str) != Some(wanted));
+					}
+				} else if value.is_null() {
 					target["members"] = json!([]);
+				} else {
+					return Err(Error::Msg(
+						"SCIM group member removal value must be an object, list or omitted.".into(),
+					));
 				}
 			},
 			("remove", path, PatchTarget::Group)
 				if path.starts_with("members[") && path.ends_with(']') =>
 			{
-				let inner = &path["members[".len()..path.len() - 1].trim();
-				let Some(rest) = inner
-					.strip_prefix("value eq ")
-					.or_else(|| inner.strip_prefix("value EQ "))
-				else {
+				let inner = path["members[".len()..path.len() - 1].trim();
+				let Some((attr, raw_wanted)) = parse_eq_filter(inner) else {
 					return Err(Error::Msg(format!(
 						"Unsupported SCIM patch {op} on {path}."
 					)));
 				};
-				let wanted = rest.trim().trim_matches('"');
+				if !attr.eq_ignore_ascii_case("value") {
+					return Err(Error::Msg(format!(
+						"Unsupported SCIM patch {op} on {path}."
+					)));
+				}
+				let wanted = raw_wanted.trim_matches('\'');
 				if let Some(list) = target.get_mut("members").and_then(Value::as_array_mut) {
 					list.retain(|member| member.get("value").and_then(Value::as_str) != Some(wanted));
 				}
@@ -785,5 +807,48 @@ mod tests {
 		let by_ext = dir.list_groups_filtered(Some("externalId eq \"EXT-AUDIT\""), 1, 50);
 		assert_eq!(by_ext["totalResults"], 1);
 		assert_eq!(by_ext["Resources"][0]["displayName"], "AI Auditors");
+	}
+
+	#[test]
+	fn scim_group_member_remove_handles_single_object_and_case_insensitive_filter() {
+		let mut dir = Directory::default();
+		let group = dir
+			.create_group(json!({
+				"displayName": "Engineering",
+				"members": [{"value": "u1"}, {"value": "u2"}, {"value": "u3"}]
+			}))
+			.unwrap();
+		let gid = group["id"].as_str().unwrap().to_string();
+
+		// Single-object remove must only remove u1, not clear the entire group.
+		dir
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "remove", "path": "members", "value": {"value": "u1"}}]}),
+			)
+			.unwrap();
+		let after_obj = dir.get_group(&gid).unwrap()["members"].as_array().unwrap();
+		assert_eq!(after_obj.len(), 2);
+
+		// Mixed-case path filter removes u2 and preserves u3.
+		dir
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "remove", "path": "members[Value Eq 'u2']"}]}),
+			)
+			.unwrap();
+		let after_filter = dir.get_group(&gid).unwrap()["members"].as_array().unwrap();
+		assert_eq!(after_filter.len(), 1);
+		assert_eq!(after_filter[0]["value"], "u3");
+
+		// Non-object member entry is rejected cleanly.
+		assert!(
+			dir
+				.patch_group(
+					&gid,
+					&json!({"Operations": [{"op": "add", "path": "members", "value": [123]}]}),
+				)
+				.is_err()
+		);
 	}
 }

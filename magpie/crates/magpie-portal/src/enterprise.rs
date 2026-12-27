@@ -67,6 +67,7 @@ async fn identity_overview(State(state): State<AppState>, headers: HeaderMap) ->
 		);
 	}
 	let can_manage = access::allows(&state, &session, Permission::ManageAccess);
+	let can_change_enforcement = access::allows(&state, &session, Permission::ChangeEnforcement);
 	let base = public_base(&state, &headers);
 	let cfg = &state.inner.config;
 	let resolved_issuer = if cfg.oidc_enabled() {
@@ -177,6 +178,7 @@ async fn identity_overview(State(state): State<AppState>, headers: HeaderMap) ->
 		"roles": available_roles,
 		"appRoles": app_roles,
 		"canManageAccess": can_manage,
+		"canChangeEnforcement": can_change_enforcement,
 	}))
 	.into_response()
 }

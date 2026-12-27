@@ -428,6 +428,7 @@ pub(super) async fn post(
 	let clear_secrets = get("clear_secrets") == "1";
 	let is_email = kind == "email";
 	let is_webhook = kind == "webhook";
+	let url_input = get("url").trim();
 	let d = Destination {
 		after_event: 0,
 		id: if prior.id.is_empty() {
@@ -441,8 +442,12 @@ pub(super) async fn post(
 		enabled: get("enabled") == "1",
 		url: if is_email {
 			String::new()
+		} else if !url_input.is_empty() {
+			url_input.to_owned()
+		} else if prior.kind == kind {
+			prior.url.clone()
 		} else {
-			keep("url", &prior.url)
+			String::new()
 		},
 		bearer: if !is_webhook || clear_secrets {
 			String::new()
@@ -492,12 +497,13 @@ pub(super) async fn post(
 		)
 			.into_response();
 	}
+	let actor = session_actor(&session);
 	let result = (|| -> magpie::Result<()> {
-		store.save_alert_destination(&d, session_actor(&session))?;
+		store.save_alert_destination(&d, actor)?;
 		if action == "test" {
 			store.enqueue_alert(
 				&d.id,
-				&AuditEvent::new("test", "", "", "", "", "test", "", json!({})),
+				&AuditEvent::new("test", actor, "", "", "", "test", "", json!({})),
 			)?;
 		}
 		Ok(())

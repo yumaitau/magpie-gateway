@@ -49,8 +49,25 @@ async fn main() {
 
 	// MAGPIE_ENTRA_TENANT_ID is a shortcut for the Entra v2.0 issuer.
 	let (oidc_kind, issuer) = match (env("MAGPIE_ENTRA_TENANT_ID"), env("MAGPIE_OIDC_ISSUER")) {
-		(Some(tenant), _) => (OidcProviderKind::Entra, tenant),
-		(None, Some(issuer)) => (OidcProviderKind::Generic, issuer),
+		(Some(tenant), _) => {
+			let tenant = tenant.trim().to_string();
+			if tenant.is_empty()
+				|| tenant.len() > 200
+				|| tenant.contains("..")
+				|| tenant
+					.chars()
+					.any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\'))
+			{
+				fail("MAGPIE_ENTRA_TENANT_ID is invalid.");
+			}
+			(OidcProviderKind::Entra, tenant)
+		},
+		(None, Some(issuer)) => {
+			if let Err(msg) = magpie_portal::validate_http_url(&issuer) {
+				fail(&format!("MAGPIE_OIDC_ISSUER is invalid: {msg}"));
+			}
+			(OidcProviderKind::Generic, issuer)
+		},
 		(None, None) if mock_idp => (
 			OidcProviderKind::Generic,
 			"https://login.example/mock".into(),
@@ -147,13 +164,16 @@ async fn main() {
 		);
 	}
 	let listen = config.listen.clone();
-	let state = magpie_portal::state(config).expect("database");
+	let state = magpie_portal::state(config)
+		.unwrap_or_else(|error| fail(&format!("Could not initialise database: {error}")));
 	magpie_portal::alerts::start(state.clone());
 	magpie_portal::model_catalog::start(state.clone());
 	magpie_portal::otlp::start(state.clone());
 	magpie_portal::siem::start(state.clone());
 	let app = magpie_portal::router(state);
-	let listener = tokio::net::TcpListener::bind(&listen).await.expect("bind");
+	let listener = tokio::net::TcpListener::bind(&listen)
+		.await
+		.unwrap_or_else(|error| fail(&format!("Could not bind {listen}: {error}")));
 	println!(
 		"Magpie Gateway portal listening on {}",
 		listener.local_addr().expect("addr")

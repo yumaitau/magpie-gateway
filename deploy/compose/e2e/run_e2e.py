@@ -168,7 +168,7 @@ def ensure_approver_client(admin: PortalClient) -> PortalClient:
 
 def ensure_approved(admin: PortalClient, approver: PortalClient, kind: str, name: str, classification: str, check_four_eyes: bool = False):
     _, inbox, _, _ = admin.req("GET", "/api/magpie/approvals", expect_status=200)
-    items = (inbox or {}).get("approvals", [])
+    items = (inbox or {}).get("items", [])
     existing = next((it for it in items if it.get("name") == name and it.get("status") == "approved"), None)
     if existing:
         return
@@ -363,7 +363,7 @@ def main():
     assert_true("not approved" not in blk_msg, f"Expected DLP block, not model approval block: {blk_json}")
     _, llm_after_block = http_json(f"{MOCK_LLM}/stats")
     assert_eq(llm_after_block["count"], count_before, "blocked ABN/TFN prompt must NEVER reach upstream mock-llm")
-    ok(f"Enforced cohort blocked ABN/TFN via Australian DLP (HTTP {blk_json['status']}) — 0 upstream leaks!")
+    ok(f"Enforced cohort blocked ABN/TFN via Australian DLP (HTTP {blk_json['status']}) with 0 upstream leaks!")
 
     # Meanwhile agent-trial (in ai-trial-observe) sends the SAME ABN/TFN -> STILL ALLOWED!
     res_trial = agent_exec("agent-trial", "chat", abn_prompt, "--allow-http-error")

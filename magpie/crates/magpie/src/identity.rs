@@ -364,6 +364,14 @@ pub fn verify_with_jwks(
 		None => None,
 	}
 	.ok_or_else(|| Error::Msg("No identity provider key matches the token.".into()))?;
+	if matches!(
+		jwk.common.public_key_use,
+		Some(jsonwebtoken::jwk::PublicKeyUse::Encryption)
+	) {
+		return Err(Error::Msg(
+			"Encryption keys cannot be used to verify ID or logout tokens.".into(),
+		));
+	}
 	let key =
 		jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|error| Error::Msg(error.to_string()))?;
 	let mut validation = jsonwebtoken::Validation::new(header.alg);
@@ -458,8 +466,7 @@ impl SessionCodec {
 		Ok((record, cookie))
 	}
 
-	pub fn open(&self, cookie: &str, now: DateTime<Utc>) -> Result<SessionRecord> {
-		let record = self.unseal(cookie)?;
+	fn check_window(&self, record: &SessionRecord, now: DateTime<Utc>) -> Result<()> {
 		if now > record.absolute_expiry {
 			return Err(Error::Msg(
 				"The session has passed its absolute timeout.".into(),
@@ -472,6 +479,12 @@ impl SessionCodec {
 				"The session has passed its idle timeout.".into(),
 			));
 		}
+		Ok(())
+	}
+
+	pub fn open(&self, cookie: &str, now: DateTime<Utc>) -> Result<SessionRecord> {
+		let record = self.unseal(cookie)?;
+		self.check_window(&record, now)?;
 		Ok(record)
 	}
 
@@ -480,7 +493,7 @@ impl SessionCodec {
 		mut record: SessionRecord,
 		now: DateTime<Utc>,
 	) -> Result<(SessionRecord, String)> {
-		let _ = self.open(&self.seal(&record)?, now)?;
+		self.check_window(&record, now)?;
 		record.last_seen = now;
 		let cookie = self.seal(&record)?;
 		Ok((record, cookie))
@@ -814,6 +827,24 @@ mod tests {
 		)
 		.unwrap_err();
 		assert!(error.to_string().contains("not accepted"), "{error}");
+	}
+
+	#[test]
+	fn jwks_verification_refuses_encryption_use_keys() {
+		let enc_jwks: JwkSet = serde_json::from_value(serde_json::json!({
+			"keys": [{"kty": "RSA", "kid": "k1", "use": "enc", "alg": "RS256", "n": TEST_RSA_N.trim(), "e": "AQAB"}]
+		}))
+		.unwrap();
+		let token = signed(&entra_claims(), "k1");
+		let error = verify_with_jwks(
+			&token,
+			&enc_jwks,
+			"https://login.example/tenant/v2.0",
+			"client-1",
+			Some("nonce-1"),
+		)
+		.unwrap_err();
+		assert!(error.to_string().contains("Encryption keys"), "{error}");
 	}
 
 	#[test]

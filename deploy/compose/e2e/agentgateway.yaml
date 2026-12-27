@@ -53,6 +53,9 @@ llm:
                 - name: x-magpie-marking
                   value:
                     regex: ".+"
+                - name: x-magpie-caveat
+                  value:
+                    regex: ".+"
               headers:
                 ":path": "'/guardrails/request'"
                 x-magpie-webhook-token: "'e2e-webhook-token-0123456789'"
@@ -93,6 +96,9 @@ llm:
               failureMode: failClosed
               forwardHeaderMatches:
                 - name: x-magpie-marking
+                  value:
+                    regex: ".+"
+                - name: x-magpie-caveat
                   value:
                     regex: ".+"
               headers:

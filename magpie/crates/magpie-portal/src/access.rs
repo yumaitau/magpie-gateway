@@ -370,17 +370,19 @@ pub(super) async fn group_post(
 					.map(|group| group.traffic_names)
 					.unwrap_or_default()
 			};
+			let mut identity_groups: Vec<String> = Vec::new();
+			for raw in value(&form, "identity_groups").lines() {
+				let item = raw.trim();
+				if !item.is_empty() && !identity_groups.iter().any(|existing| existing == item) {
+					identity_groups.push(item.to_string());
+				}
+			}
 			access.groups.push(UserGroup {
 				id: id.into(),
 				name: value(&form, "name").into(),
 				roles: checked(&form, "role."),
 				members: checked(&form, "member."),
-				identity_groups: value(&form, "identity_groups")
-					.lines()
-					.map(str::trim)
-					.filter(|s| !s.is_empty())
-					.map(str::to_string)
-					.collect(),
+				identity_groups,
 				traffic_names,
 				enforcement,
 			});

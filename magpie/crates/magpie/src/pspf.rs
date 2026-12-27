@@ -129,6 +129,7 @@ const MARKING_PATTERNS: &[(&str, Marking, bool)] = &[
 	("OFFICIAL: Sensitive", Marking::OfficialSensitive, false),
 	("OFFICIAL: SENSITIVE", Marking::OfficialSensitive, false),
 	("OFFICIAL:Sensitive", Marking::OfficialSensitive, true),
+	("OFFICIAL:SENSITIVE", Marking::OfficialSensitive, true),
 	("TOP SECRET", Marking::TopSecret, false),
 	("PROTECTED", Marking::Protected, false),
 	("SECRET", Marking::Secret, false),
@@ -209,11 +210,24 @@ fn scan_info_markers(text: &str) -> Vec<InfoMarker> {
 	let mut found = Vec::new();
 	for (pattern, marker) in [
 		("Legal Privilege", InfoMarker::LegalPrivilege),
+		("LEGAL PRIVILEGE", InfoMarker::LegalPrivilege),
 		("Legislative Secrecy", InfoMarker::LegislativeSecrecy),
+		("LEGISLATIVE SECRECY", InfoMarker::LegislativeSecrecy),
 		("Personal Privacy", InfoMarker::PersonalPrivacy),
+		("PERSONAL PRIVACY", InfoMarker::PersonalPrivacy),
 	] {
-		if text.contains(pattern) {
-			found.push(marker);
+		if found.contains(&marker) {
+			continue;
+		}
+		let mut from = 0;
+		while let Some(offset) = text[from..].find(pattern) {
+			let start = from + offset;
+			let end = start + pattern.len();
+			if boundary_ok(text, start, end) {
+				found.push(marker);
+				break;
+			}
+			from = end;
 		}
 	}
 	found
@@ -364,5 +378,15 @@ mod tests {
 				.markings
 				.is_empty()
 		);
+	}
+
+	#[test]
+	fn spaceless_caps_official_sensitive_and_uppercase_info_markers_are_detected() {
+		let found = scan_text("SEC=OFFICIAL:SENSITIVE // PERSONAL PRIVACY // LEGAL PRIVILEGE");
+		assert_eq!(found.markings.len(), 1);
+		assert_eq!(found.highest(), Some(Marking::OfficialSensitive));
+		assert!(found.markings[0].spacing_variant);
+		assert!(found.info_markers.contains(&InfoMarker::PersonalPrivacy));
+		assert!(found.info_markers.contains(&InfoMarker::LegalPrivilege));
 	}
 }

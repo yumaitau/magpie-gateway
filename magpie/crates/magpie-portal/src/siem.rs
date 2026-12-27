@@ -387,7 +387,10 @@ fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 	) {
 		return Err("Choose sentinel, otlp, splunk, or syslog.");
 	}
-	validate_http_url(&sink.endpoint)?;
+	let url = validate_http_url(&sink.endpoint)?;
+	if sink.kind == "sentinel" && url.query().is_some() {
+		return Err("Microsoft Sentinel DCE endpoint must not include query parameters.");
+	}
 	if sink.secret.chars().any(char::is_control) {
 		return Err("Sink secret must not contain control characters.");
 	}
@@ -448,6 +451,10 @@ async fn save_sink(
 		if sink.auth_mode.trim().is_empty() {
 			sink.auth_mode = "managed-identity".into();
 		}
+		if sink.auth_mode == "managed-identity" {
+			sink.tenant_id.clear();
+			sink.secret.clear();
+		}
 	} else {
 		sink.dcr_immutable_id.clear();
 		sink.stream_name.clear();
@@ -467,8 +474,9 @@ async fn save_sink(
 	if sink.kind == "sentinel"
 		&& sink.auth_mode == "client-credentials"
 		&& sink.secret.trim().is_empty()
-		&& prior.is_none_or(|prev| prev.secret.trim().is_empty())
-	{
+		&& prior.is_none_or(|prev| {
+			prev.kind != sink.kind || prev.auth_mode != sink.auth_mode || prev.secret.trim().is_empty()
+		}) {
 		return json_error(
 			StatusCode::BAD_REQUEST,
 			"Client credentials authentication requires a client secret.",
@@ -669,5 +677,20 @@ mod tests {
 		sink.name = "SIEM".into();
 		sink.secret = "tok\x00en".into();
 		assert!(validate_sink(&sink).is_err());
+
+		let mut sentinel = AuditSink {
+			id: "sentinel-1".into(),
+			name: "Sentinel AU".into(),
+			kind: "sentinel".into(),
+			enabled: true,
+			endpoint: "https://dce.australiaeast-1.ingest.monitor.azure.com".into(),
+			dcr_immutable_id: "dcr-0123456789abcdef0123456789abcdef".into(),
+			stream_name: "Custom-MagpieAudit_CL".into(),
+			auth_mode: "managed-identity".into(),
+			..Default::default()
+		};
+		assert!(validate_sink(&sentinel).is_ok());
+		sentinel.endpoint = "https://dce.australiaeast-1.ingest.monitor.azure.com?foo=bar".into();
+		assert!(validate_sink(&sentinel).is_err());
 	}
 }
