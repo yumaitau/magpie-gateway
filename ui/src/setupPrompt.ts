@@ -5,7 +5,7 @@ export function setupPrompt(context: {
 	catalogProvider?: string;
 }) {
 	const selection = context.catalogProvider
-		? `I want catalog model ${JSON.stringify(context.model)} from ${JSON.stringify(context.catalogProvider)}. It has no matching configured gateway route yet. Check available gateway routes; if none serves this model, tell me exactly which connection an administrator must add at ${context.gateway}/ui/llm/models. Do not pretend the catalog ID is a working route.`
+		? `I want catalogue model ${JSON.stringify(context.model)} from ${JSON.stringify(context.catalogProvider)}. It has no matching configured gateway route yet. Check available gateway routes; if none serves this model, tell me exactly which connection an administrator must add at ${context.gateway}/ui/llm/models. Do not pretend the catalogue ID is a working route.`
 		: context.model.includes('*')
 			? `Discover an available concrete model matching gateway route pattern ${JSON.stringify(context.model)}; do not send the wildcard itself.`
 			: context.model
@@ -40,13 +40,13 @@ export function rolloutGuide(gateway: string) {
 Gateway: ${JSON.stringify(gateway)}
 
 1. Inventory target OS versions, coding clients and versions, device owners, network access and the management tool already used by the organisation. Choose a supported client/version baseline. Keep the gateway hosted centrally; workstation clients do not need their own gateway deployment.
-2. In Magpie, configure and test the required routes. Apply model access, budgets, approval and DLP policy for the intended users. Confirm each client's required API (Messages, Responses or Chat Completions), streaming and tool use. A model in the public catalog is not evidence of entitlement or protocol compatibility.
+2. In Magpie, configure and test the required routes. Apply model access, budgets, approval and DLP policy for the intended users. Confirm each client's required API (Messages, Responses or Chat Completions), streaming and tool use. A model in the public catalogue is not evidence of entitlement or protocol compatibility.
 3. Version a secret-free package containing prompt.md, the gateway URL, approved route names, per-client settings templates, an installation/version manifest, health checks and rollback instructions. For every OS, build a repeatable script with a check-only mode, atomic configuration writes, backups and non-zero exit on failure. Run it twice on a test machine to confirm it does not duplicate or destroy settings. Do not distribute the gateway database, provider credentials or browser session.
 4. Issue a separate virtual API key per user/device (or approved workload identity where supported). Deliver credentials through the organisation's existing secret manager/device-management channel into its OS credential store. Record owner, device and key identifier, never the raw key, in the rollout inventory. Test rotation and revocation on the pilot before scaling. Do not bake one shared fleet key into an image or script.
 5. Pilot on at least one machine per OS/client combination. Use prompt.md for assisted setup. For unattended deployment, have the endpoint administrator package the verified scripts for the existing management platform, such as Jamf/Intune/Ansible. Run user-scoped configuration as the intended user, not the management service account. A management agent setting an environment variable does not automatically make it available to existing GUI apps: supply a supported launcher or managed client settings and restart the client.
 6. Verify from each client: TLS/network reachability, key accepted, approved model returns “ready”, streaming and harmless tool calls work, and Magpie logs show the request under the expected key. Test a disallowed model and a synthetic policy denial without disabling protection. Record package/client versions, device, timestamp and result without prompts or secrets.
 7. Roll out in small groups only after pilot results pass. Stop on repeated failures; retain the previous package and configuration backup. Restore only settings owned by this package; do not overwrite subsequent unrelated user edits. Revoke the device key when retiring a machine. Keep a rotation and support owner.
 
-Client setup alone does not enforce gateway-only traffic. Where required, the endpoint/network administrators must also configure supported managed client settings and egress controls, then test direct-provider bypass attempts. Magpie's current download is a setup aid and rollout plan, not a fleet enrollment service or a ready-made MDM installer.
+Client setup alone does not enforce gateway-only traffic. Where required, the endpoint/network administrators must also configure supported managed client settings and egress controls, then test direct-provider bypass attempts. Magpie's current download is a setup aid and rollout plan, not a fleet enrolment service or a ready-made MDM installer.
 `;
 }

@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useRouterState } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { PageHeader, StatusBanner } from '@/components/Primitives';
 import { magpieApi } from '@/magpie';
@@ -113,6 +113,9 @@ export function DlpTuningPage() {
 	const [chosen, setChosen] = useState('');
 	const [notice, setNotice] = useState('');
 	const initial = new URLSearchParams(searchStr).get('detector');
+	useEffect(() => {
+		if (initial) setChosen('');
+	}, [initial]);
 	const rule =
 		query.data?.rules.find(r => r.kind === (chosen || initial)) ||
 		query.data?.rules.find(r => r.kind === 'email') ||

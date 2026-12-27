@@ -164,7 +164,7 @@ export function SetupPromptDownload() {
 						type="button"
 						className="button"
 						disabled={!validUrl}
-						onClick={() => download('rollout.md', rolloutGuide(origin))}
+						onClick={() => download('rollout.md', rolloutGuide(origin.replace(/\/$/, '')))}
 					>
 						Download rollout.md
 					</button>

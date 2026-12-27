@@ -135,7 +135,8 @@ export function IdentityEntraPage() {
 	async function handleMapGroup(
 		scimGroupId: string,
 		displayName: string,
-		defaultRoleId: string,
+		effectiveRoleId: string,
+		effectiveMode: string,
 		allowEnforcement: boolean
 	) {
 		setError('');
@@ -144,8 +145,8 @@ export function IdentityEntraPage() {
 		try {
 			await magpieApi('/api/magpie/identity/map-scim-group', {
 				scimGroupId,
-				roleId: mapRole[scimGroupId] || defaultRoleId,
-				enforcement: allowEnforcement ? mapMode[scimGroupId] || 'follow' : 'follow'
+				roleId: mapRole[scimGroupId] || effectiveRoleId,
+				enforcement: allowEnforcement ? mapMode[scimGroupId] || effectiveMode : effectiveMode
 			});
 			await queryClient.invalidateQueries({ queryKey: ['magpie-identity'] });
 			await queryClient.invalidateQueries({ queryKey: ['magpie-control-centre'] });
@@ -408,67 +409,91 @@ Write-Host "SCIM Tenant URL: $ScimUrl"
 								</tr>
 							</thead>
 							<tbody>
-								{data.scimGroups.map(group => (
-									<tr key={group.id}>
-										<th scope="row">{group.displayName}</th>
-										<td>
-											<code>{group.externalId || group.id}</code>
-										</td>
-										<td>{group.memberCount}</td>
-										<td>
-											<select
-												aria-label={`Role for ${group.displayName}`}
-												disabled={!data.canManageAccess}
-												value={mapRole[group.id] || defaultRoleId}
-												onChange={e =>
-													setMapRole(prev => ({ ...prev, [group.id]: e.target.value }))
-												}
-											>
-												{data.roles.map(r => (
-													<option key={r.id} value={r.id}>
-														{r.name}
-													</option>
-												))}
-											</select>
-										</td>
-										<td>
-											<select
-												aria-label={`Enforcement mode for ${group.displayName}`}
-												disabled={!canChangeEnforcement}
-												title={
-													!canChangeEnforcement && data.canManageAccess
-														? 'Requires the Change enforcement mode permission.'
-														: undefined
-												}
-												value={canChangeEnforcement ? mapMode[group.id] || 'follow' : 'follow'}
-												onChange={e =>
-													setMapMode(prev => ({ ...prev, [group.id]: e.target.value }))
-												}
-											>
-												<option value="follow">Follow organisation</option>
-												<option value="log-only">Trial (log-only)</option>
-												<option value="enforce">Enforcing</option>
-											</select>
-										</td>
-										<td>
-											<button
-												type="button"
-												className="button primary"
-												disabled={!data.canManageAccess || busy !== ''}
-												onClick={() =>
-													void handleMapGroup(
-														group.id,
-														group.displayName,
-														defaultRoleId,
-														canChangeEnforcement
-													)
-												}
-											>
-												{busy === `map:${group.id}` ? 'Mapping…' : 'Bind group'}
-											</button>
-										</td>
-									</tr>
-								))}
+								{data.scimGroups.map(group => {
+									const existing = data.groups.find(
+										g =>
+											(group.externalId && g.identityGroups.includes(group.externalId)) ||
+											g.identityGroups.includes(group.displayName) ||
+											g.identityGroups.includes(group.id)
+									);
+									const existingRole =
+										existing?.roles.find(roleId => data.roles.some(r => r.id === roleId)) ||
+										defaultRoleId;
+									const existingMode = existing?.enforcement || 'follow';
+									return (
+										<tr key={group.id}>
+											<th scope="row">
+												<div>{group.displayName}</div>
+												{existing ? (
+													<span className="cc-cell-sub">Mapped to {existing.name}</span>
+												) : null}
+											</th>
+											<td>
+												<code>{group.externalId || group.id}</code>
+											</td>
+											<td>{group.memberCount}</td>
+											<td>
+												<select
+													aria-label={`Role for ${group.displayName}`}
+													disabled={!data.canManageAccess}
+													value={mapRole[group.id] || existingRole}
+													onChange={e =>
+														setMapRole(prev => ({ ...prev, [group.id]: e.target.value }))
+													}
+												>
+													{data.roles.map(r => (
+														<option key={r.id} value={r.id}>
+															{r.name}
+														</option>
+													))}
+												</select>
+											</td>
+											<td>
+												<select
+													aria-label={`Enforcement mode for ${group.displayName}`}
+													disabled={!canChangeEnforcement}
+													title={
+														!canChangeEnforcement && data.canManageAccess
+															? 'Requires the Change enforcement mode permission.'
+															: undefined
+													}
+													value={
+														canChangeEnforcement ? mapMode[group.id] || existingMode : existingMode
+													}
+													onChange={e =>
+														setMapMode(prev => ({ ...prev, [group.id]: e.target.value }))
+													}
+												>
+													<option value="follow">Follow organisation</option>
+													<option value="log-only">Trial (log-only)</option>
+													<option value="enforce">Enforcing</option>
+												</select>
+											</td>
+											<td>
+												<button
+													type="button"
+													className="button primary"
+													disabled={!data.canManageAccess || busy !== ''}
+													onClick={() =>
+														void handleMapGroup(
+															group.id,
+															group.displayName,
+															existingRole,
+															existingMode,
+															canChangeEnforcement
+														)
+													}
+												>
+													{busy === `map:${group.id}`
+														? 'Mapping…'
+														: existing
+															? 'Update mapping'
+															: 'Bind group'}
+												</button>
+											</td>
+										</tr>
+									);
+								})}
 							</tbody>
 						</table>
 					</section>

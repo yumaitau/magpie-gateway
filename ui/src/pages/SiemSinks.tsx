@@ -111,6 +111,39 @@ export function SiemSinksPage() {
 		}
 	}
 
+	async function handleToggleEnabled(sink: AuditSink) {
+		setError('');
+		setNotice('');
+		setBusy(`toggle:${sink.id}`);
+		try {
+			const nextEnabled = !sink.enabled;
+			await magpieApi('/api/magpie/sinks', {
+				id: sink.id,
+				name: sink.name,
+				kind: sink.kind,
+				enabled: nextEnabled,
+				capturePayloads: sink.capturePayloads,
+				endpoint: sink.endpoint,
+				dcrImmutableId: sink.dcrImmutableId,
+				streamName: sink.streamName,
+				authMode: sink.authMode,
+				tenantId: sink.tenantId,
+				clientId: sink.clientId,
+				secret: ''
+			});
+			await queryClient.invalidateQueries({ queryKey: ['magpie-sinks'] });
+			setNotice(
+				nextEnabled
+					? `Resumed SIEM sink "${sink.name}".`
+					: `Paused SIEM sink "${sink.name}". Live forwarding is paused until resumed.`
+			);
+		} catch (err) {
+			setError(err instanceof Error ? err.message : 'Could not update SIEM sink.');
+		} finally {
+			setBusy('');
+		}
+	}
+
 	async function handleDelete(id: string, sinkName: string) {
 		if (
 			!confirm(
@@ -255,6 +288,18 @@ export function SiemSinksPage() {
 										</td>
 										<td>
 											<div className="cc-inline-actions">
+												<button
+													type="button"
+													className="button"
+													disabled={!data.canManage || busy !== ''}
+													onClick={() => void handleToggleEnabled(sink)}
+												>
+													{busy === `toggle:${sink.id}`
+														? 'Updating…'
+														: sink.enabled
+															? 'Pause'
+															: 'Resume'}
+												</button>
 												<button
 													type="button"
 													className="button"
@@ -412,7 +457,7 @@ export function SiemSinksPage() {
 										</label>
 										<input
 											id="sink-mi-client"
-											placeholder="Leave blank for system-assigned identity"
+											placeholder="Leave blank for AZURE_CLIENT_ID or system-assigned identity"
 											value={clientId}
 											onChange={e => setClientId(e.target.value)}
 										/>
