@@ -4879,4 +4879,83 @@ async fn multi_header_governance_duplicate_auth_and_unicode_dlp_hardening() {
 			"prompt={prompt} res={res}"
 		);
 	}
+
+	// 4. SCIM 2.0 PUT /Groups/{id} replaces group cleanly, and Entra-style PATCH on a user
+	//    with a staff-ID userName revokes the active portal session even when renamed + deactivated.
+	let (alex, _) = client(&base);
+	login(&alex, &base, "alex").await;
+	assert_eq!(
+		alex
+			.get(format!("{base}/dashboard"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::OK
+	);
+	let scim_group: serde_json::Value = raw
+		.post(format!("{base}/scim/v2/Groups"))
+		.bearer_auth("example-token")
+		.json(&json!({"displayName": "Old Group", "members": []}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let gid = scim_group["id"].as_str().unwrap();
+	let replaced_group: serde_json::Value = raw
+		.put(format!("{base}/scim/v2/Groups/{gid}"))
+		.bearer_auth("example-token")
+		.json(&json!({"displayName": "Replaced Group", "members": [{"value": "u-1"}]}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(replaced_group["displayName"], "Replaced Group");
+	assert_eq!(replaced_group["members"][0]["value"], "u-1");
+
+	let scim_user: serde_json::Value = raw
+		.post(format!("{base}/scim/v2/Users"))
+		.bearer_auth("example-token")
+		.json(&json!({
+			"userName": "u99999@example.gov.au",
+			"emails": [{"type": "work", "value": "alex.nguyen@example.gov.au", "primary": true}],
+			"active": true
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let uid = scim_user["id"].as_str().unwrap();
+	let patch_resp = raw
+		.patch(format!("{base}/scim/v2/Users/{uid}"))
+		.bearer_auth("example-token")
+		.json(&json!({"Operations": [
+			{"op": "Replace", "path": "emails[type eq \"work\"].value", "value": "former.alex@example.gov.au"},
+			{"op": "Add", "path": "name.givenName", "value": "Alex"},
+			{"op": "Replace", "path": "active", "value": false}
+		]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(patch_resp.status(), StatusCode::OK);
+	// Alex's active portal session must be revoked and account disabled immediately
+	// despite simultaneous email rename.
+	let after_revoke = alex.get(format!("{base}/dashboard")).send().await.unwrap();
+	assert_eq!(after_revoke.status(), StatusCode::FORBIDDEN);
+	assert!(after_revoke.text().await.unwrap().contains("disabled"));
+
+	let missing_group = raw
+		.put(format!("{base}/scim/v2/Groups/no-such-group"))
+		.bearer_auth("example-token")
+		.json(&json!({"displayName": "Missing", "members": []}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(missing_group.status(), StatusCode::NOT_FOUND);
 }

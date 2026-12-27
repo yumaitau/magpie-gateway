@@ -217,6 +217,42 @@ impl Directory {
 			.find(|group| group.get("id").and_then(|v| v.as_str()) == Some(id))
 	}
 
+	pub fn replace_group(&mut self, id: &str, mut body: Value) -> Result<Value> {
+		if !body.is_object() {
+			return Err(Error::Msg("SCIM group body must be a JSON object.".into()));
+		}
+		let display = body
+			.get("displayName")
+			.and_then(|value| value.as_str())
+			.map(str::trim)
+			.filter(|value| !value.is_empty())
+			.ok_or_else(|| Error::Msg("SCIM group requires displayName.".into()))?
+			.to_string();
+		match body.get("members") {
+			None | Some(Value::Null) => body["members"] = json!([]),
+			Some(Value::Array(arr)) => {
+				if arr.iter().any(|item| !item.is_object()) {
+					return Err(Error::Msg(
+						"Every SCIM group member entry must be an object.".into(),
+					));
+				}
+			},
+			Some(_) => {
+				return Err(Error::Msg("SCIM group members must be a list.".into()));
+			},
+		}
+		let position = self
+			.groups
+			.iter()
+			.position(|group| group.get("id").and_then(|v| v.as_str()) == Some(id))
+			.ok_or_else(|| Error::Msg("Group not found.".into()))?;
+		body["displayName"] = json!(display);
+		body["id"] = json!(id);
+		body["schemas"] = json!(["urn:ietf:params:scim:schemas:core:2.0:Group"]);
+		self.groups[position] = body.clone();
+		Ok(body)
+	}
+
 	pub fn patch_group(&mut self, id: &str, patch: &Value) -> Result<Value> {
 		let position = self
 			.groups
@@ -344,6 +380,118 @@ enum PatchTarget {
 	Group,
 }
 
+fn merge_group_members(target: &mut Value, value: Value, replace: bool) -> Result<()> {
+	if replace {
+		let Some(arr) = value.as_array() else {
+			return Err(Error::Msg("SCIM group members must be a list.".into()));
+		};
+		if arr.iter().any(|item| !item.is_object()) {
+			return Err(Error::Msg(
+				"Every SCIM group member entry must be an object.".into(),
+			));
+		}
+		target["members"] = value;
+		return Ok(());
+	}
+	let Some(obj) = target.as_object_mut() else {
+		return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
+	};
+	let incoming: Vec<Value> = if let Some(arr) = value.as_array() {
+		if arr.iter().any(|item| !item.is_object()) {
+			return Err(Error::Msg(
+				"Every SCIM group member entry must be an object.".into(),
+			));
+		}
+		arr.clone()
+	} else if value.is_object() {
+		vec![value]
+	} else if value.is_null() {
+		vec![]
+	} else {
+		return Err(Error::Msg(
+			"SCIM group member entry must be an object or list.".into(),
+		));
+	};
+	let members = obj.entry("members").or_insert_with(|| json!([]));
+	if let Some(list) = members.as_array_mut() {
+		for item in incoming {
+			let item_val = item.get("value").and_then(Value::as_str);
+			let already = item_val.is_some_and(|v| {
+				list
+					.iter()
+					.any(|existing| existing.get("value").and_then(Value::as_str) == Some(v))
+			});
+			if !already {
+				list.push(item);
+			}
+		}
+	}
+	Ok(())
+}
+
+fn set_user_name_part(target: &mut Value, part: &str, value: &Value) -> Result<()> {
+	let Some(text) = value.as_str() else {
+		return Err(Error::Msg(format!("SCIM name.{part} must be a string.")));
+	};
+	let Some(obj) = target.as_object_mut() else {
+		return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
+	};
+	let name_entry = obj.entry("name").or_insert_with(|| json!({}));
+	if !name_entry.is_object() {
+		*name_entry = json!({});
+	}
+	name_entry[part] = json!(text);
+	Ok(())
+}
+
+fn set_user_emails(target: &mut Value, value: Value) -> Result<()> {
+	let Some(arr) = value.as_array() else {
+		return Err(Error::Msg("SCIM emails must be a list.".into()));
+	};
+	if arr.iter().any(|item| !item.is_object()) {
+		return Err(Error::Msg(
+			"Every SCIM email entry must be an object.".into(),
+		));
+	}
+	target["emails"] = value;
+	Ok(())
+}
+
+fn set_filtered_user_email(target: &mut Value, path: &str, value: &Value) -> Result<()> {
+	let Some(email) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+		return Err(Error::Msg(
+			"SCIM email value must be a non-empty string.".into(),
+		));
+	};
+	let inner = path["emails[".len()..path.len() - "].value".len()].trim();
+	let Some((attr, wanted_type)) = parse_eq_filter(inner) else {
+		return Err(Error::Msg(format!("Unsupported SCIM patch on {path}.")));
+	};
+	if !attr.eq_ignore_ascii_case("type") {
+		return Err(Error::Msg(format!("Unsupported SCIM patch on {path}.")));
+	}
+	let Some(obj) = target.as_object_mut() else {
+		return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
+	};
+	let emails = obj.entry("emails").or_insert_with(|| json!([]));
+	if !emails.is_array() {
+		*emails = json!([]);
+	}
+	if let Some(list) = emails.as_array_mut() {
+		if let Some(existing) = list.iter_mut().find(|entry| {
+			entry
+				.get("type")
+				.and_then(Value::as_str)
+				.is_some_and(|t| t.eq_ignore_ascii_case(wanted_type))
+		}) {
+			existing["value"] = json!(email);
+		} else {
+			list.push(json!({"type": wanted_type, "value": email, "primary": list.is_empty()}));
+		}
+	}
+	Ok(())
+}
+
 fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<()> {
 	let operations = patch
 		.get("Operations")
@@ -395,6 +543,27 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 							};
 							target["externalId"] = json!(text);
 						},
+						("emails", PatchTarget::User) => {
+							set_user_emails(target, val.clone())?;
+						},
+						("name", PatchTarget::User) => {
+							if !val.is_object() {
+								return Err(Error::Msg("SCIM name must be an object.".into()));
+							}
+							target["name"] = val.clone();
+						},
+						("name.givenname", PatchTarget::User) => {
+							set_user_name_part(target, "givenName", val)?;
+						},
+						("name.familyname", PatchTarget::User) => {
+							set_user_name_part(target, "familyName", val)?;
+						},
+						("name.formatted", PatchTarget::User) => {
+							set_user_name_part(target, "formatted", val)?;
+						},
+						("members", PatchTarget::Group) => {
+							merge_group_members(target, val.clone(), op == "replace")?;
+						},
 						_ => {
 							return Err(Error::Msg(format!(
 								"Unsupported SCIM patch attribute {key}."
@@ -424,51 +593,34 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 				};
 				target["externalId"] = json!(text);
 			},
-			("replace", "members", PatchTarget::Group) => {
-				let Some(arr) = value.as_array() else {
-					return Err(Error::Msg("SCIM group members must be a list.".into()));
-				};
-				if arr.iter().any(|item| !item.is_object()) {
-					return Err(Error::Msg(
-						"Every SCIM group member entry must be an object.".into(),
-					));
+			("replace" | "add", "emails", PatchTarget::User) => {
+				set_user_emails(target, value)?;
+			},
+			("replace" | "add", filter_path, PatchTarget::User)
+				if filter_path.starts_with("emails[") && filter_path.ends_with("].value") =>
+			{
+				set_filtered_user_email(target, path, &value)?;
+			},
+			("replace" | "add", "name", PatchTarget::User) => {
+				if !value.is_object() {
+					return Err(Error::Msg("SCIM name must be an object.".into()));
 				}
-				target["members"] = value;
+				target["name"] = value;
+			},
+			("replace" | "add", "name.givenname", PatchTarget::User) => {
+				set_user_name_part(target, "givenName", &value)?;
+			},
+			("replace" | "add", "name.familyname", PatchTarget::User) => {
+				set_user_name_part(target, "familyName", &value)?;
+			},
+			("replace" | "add", "name.formatted", PatchTarget::User) => {
+				set_user_name_part(target, "formatted", &value)?;
+			},
+			("replace", "members", PatchTarget::Group) => {
+				merge_group_members(target, value, true)?;
 			},
 			("add", "members", PatchTarget::Group) => {
-				let Some(obj) = target.as_object_mut() else {
-					return Err(Error::Msg("SCIM resource is not a JSON object.".into()));
-				};
-				let incoming: Vec<Value> = if let Some(arr) = value.as_array() {
-					if arr.iter().any(|item| !item.is_object()) {
-						return Err(Error::Msg(
-							"Every SCIM group member entry must be an object.".into(),
-						));
-					}
-					arr.clone()
-				} else if value.is_object() {
-					vec![value]
-				} else if value.is_null() {
-					vec![]
-				} else {
-					return Err(Error::Msg(
-						"SCIM group member entry must be an object or list.".into(),
-					));
-				};
-				let members = obj.entry("members").or_insert_with(|| json!([]));
-				if let Some(list) = members.as_array_mut() {
-					for item in incoming {
-						let item_val = item.get("value").and_then(Value::as_str);
-						let already = item_val.is_some_and(|v| {
-							list
-								.iter()
-								.any(|existing| existing.get("value").and_then(Value::as_str) == Some(v))
-						});
-						if !already {
-							list.push(item);
-						}
-					}
-				}
+				merge_group_members(target, value, false)?;
 			},
 			("remove", "members", PatchTarget::Group) => {
 				if let Some(to_remove) = value.as_array() {
@@ -611,6 +763,18 @@ impl Store {
 			.and_then(Value::as_str)
 			.unwrap_or("")
 			.trim();
+		let scim_emails: Vec<&str> = scim_user
+			.get("emails")
+			.and_then(Value::as_array)
+			.map(|items| {
+				items
+					.iter()
+					.filter_map(|item| item.get("value").and_then(Value::as_str))
+					.map(str::trim)
+					.filter(|s| !s.is_empty())
+					.collect()
+			})
+			.unwrap_or_default();
 		let active = !deleted
 			&& scim_user
 				.get("active")
@@ -619,7 +783,11 @@ impl Store {
 		let mut affected = 0usize;
 		let portal_users = self.portal_users()?;
 		for user in portal_users {
-			let matches_email = !user_name.is_empty() && user.email.eq_ignore_ascii_case(user_name);
+			let matches_email = (!user_name.is_empty() && user.email.eq_ignore_ascii_case(user_name))
+				|| (!user.email.is_empty()
+					&& scim_emails
+						.iter()
+						.any(|mail| user.email.eq_ignore_ascii_case(mail)));
 			let matches_sub = !external_id.is_empty() && user.subject == external_id;
 			if !matches_email && !matches_sub {
 				continue;
@@ -965,5 +1133,82 @@ mod tests {
 		assert_eq!(affected, 0);
 		assert!(!store.portal_user("admin").unwrap().unwrap().disabled);
 		assert!(store.get_session("sess-admin").unwrap().is_some());
+	}
+
+	#[test]
+	fn scim_supports_entra_profile_patches_group_replace_and_email_array_revocation() {
+		let mut dir = Directory::default();
+		let u = dir
+			.create_user(json!({
+				"userName": "u12345@agency.gov.au",
+				"emails": [{"type": "work", "value": "alex.nguyen@agency.gov.au", "primary": true}]
+			}))
+			.unwrap();
+		let uid = u["id"].as_str().unwrap().to_string();
+		let patched = dir
+			.patch_user(
+				&uid,
+				&json!({"Operations": [
+					{"op": "Replace", "path": "emails[type eq \"work\"].value", "value": "alex.new@agency.gov.au"},
+					{"op": "Add", "path": "name.givenName", "value": "Alex"},
+					{"op": "Replace", "value": {"name.familyName": "Nguyen", "active": false}}
+				]}),
+			)
+			.unwrap();
+		assert_eq!(patched["emails"][0]["value"], "alex.new@agency.gov.au");
+		assert_eq!(patched["name"]["givenName"], "Alex");
+		assert_eq!(patched["name"]["familyName"], "Nguyen");
+		assert_eq!(patched["active"], false);
+
+		// Group replace and pathless members patch.
+		let g = dir
+			.create_group(json!({"displayName": "Pilot", "members": [{"value": "u1"}]}))
+			.unwrap();
+		let gid = g["id"].as_str().unwrap().to_string();
+		let replaced = dir
+			.replace_group(
+				&gid,
+				json!({"displayName": "Pilot Enforced", "members": [{"value": "u2"}]}),
+			)
+			.unwrap();
+		assert_eq!(replaced["displayName"], "Pilot Enforced");
+		assert_eq!(replaced["members"][0]["value"], "u2");
+		let pathless = dir
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "add", "value": {"members": [{"value": "u3"}]}}]}),
+			)
+			.unwrap();
+		assert_eq!(pathless["members"].as_array().unwrap().len(), 2);
+
+		// Deactivation matches portal user via SCIM emails[] when userName is a staff-ID UPN.
+		let store = Store::open_memory().unwrap();
+		store
+			.remember_portal_user(&crate::rbac::PortalUser {
+				subject: "pairwise-oidc-sub".into(),
+				name: "Alex Nguyen".into(),
+				email: "alex.new@agency.gov.au".into(),
+				last_login: String::new(),
+				disabled: false,
+			})
+			.unwrap();
+		store
+			.put_session(
+				"sess-alex",
+				"pairwise-oidc-sub",
+				"{}",
+				"2099-01-01T00:00:00Z",
+			)
+			.unwrap();
+		let affected = store.sync_scim_user_lifecycle(&patched, false).unwrap();
+		assert_eq!(affected, 1);
+		assert!(
+			store
+				.portal_user("pairwise-oidc-sub")
+				.unwrap()
+				.unwrap()
+				.disabled
+		);
+		assert!(store.get_session("sess-alex").unwrap().is_none());
 	}
 }

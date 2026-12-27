@@ -327,6 +327,7 @@ pub fn router(state: AppState) -> Router {
 		.route(
 			"/scim/v2/Groups/{id}",
 			get(scim_get_group)
+				.put(scim_replace_group)
 				.patch(scim_patch_group)
 				.delete(scim_delete_group),
 		)
@@ -3544,6 +3545,7 @@ async fn scim_replace_user(
 		return response;
 	}
 	let mut dir = state.inner.directory.lock().expect("scim");
+	let previous = dir.get_user(&id).cloned();
 	match dir.replace_user(&id, body) {
 		Ok(user) => {
 			let store = state.inner.store.lock().expect("db");
@@ -3557,6 +3559,11 @@ async fn scim_replace_user(
 				);
 			}
 			let _ = store.sync_scim_user_lifecycle(&user, false);
+			if user.get("active").and_then(Value::as_bool) == Some(false)
+				&& let Some(prev) = previous
+			{
+				let _ = store.sync_scim_user_lifecycle(&prev, true);
+			}
 			let _ = store.append_audit(&AuditEvent::new(
 				"access",
 				"scim-provisioning",
@@ -3583,6 +3590,7 @@ async fn scim_patch_user(
 		return response;
 	}
 	let mut dir = state.inner.directory.lock().expect("scim");
+	let previous = dir.get_user(&id).cloned();
 	match dir.patch_user(&id, &body) {
 		Ok(user) => {
 			let store = state.inner.store.lock().expect("db");
@@ -3596,6 +3604,11 @@ async fn scim_patch_user(
 				);
 			}
 			let _ = store.sync_scim_user_lifecycle(&user, false);
+			if user.get("active").and_then(Value::as_bool) == Some(false)
+				&& let Some(prev) = previous
+			{
+				let _ = store.sync_scim_user_lifecycle(&prev, true);
+			}
 			let _ = store.append_audit(&AuditEvent::new(
 				"access",
 				"scim-provisioning",
@@ -3741,6 +3754,44 @@ async fn scim_get_group(
 	{
 		Some(group) => Json(group).into_response(),
 		None => scim_error(StatusCode::NOT_FOUND, "Group not found."),
+	}
+}
+
+async fn scim_replace_group(
+	State(state): State<AppState>,
+	headers: HeaderMap,
+	Path(id): Path<String>,
+	Json(body): Json<Value>,
+) -> Response {
+	if let Err(response) = scim_auth(&state, &headers) {
+		return response;
+	}
+	let mut dir = state.inner.directory.lock().expect("scim");
+	match dir.replace_group(&id, body) {
+		Ok(group) => {
+			let store = state.inner.store.lock().expect("db");
+			if store.save_scim_directory(&dir).is_err() {
+				if let Ok(reloaded) = store.load_scim_directory() {
+					*dir = reloaded;
+				}
+				return scim_error(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"Could not persist SCIM group replacement.",
+				);
+			}
+			let _ = store.append_audit(&AuditEvent::new(
+				"access",
+				"scim-provisioning",
+				"",
+				"",
+				"",
+				"allow",
+				"SCIM group replaced.",
+				json!({"scimGroupId": group["id"], "displayName": group["displayName"]}),
+			));
+			Json(group).into_response()
+		},
+		Err(error) => scim_err_response(error),
 	}
 }
 
