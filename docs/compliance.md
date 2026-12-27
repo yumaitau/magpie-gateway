@@ -39,16 +39,18 @@ strategy.
 From the repository:
 
 ```bash
-# Live operational report from a portal SQLite database:
+# Live operational report from a portal SQLite database (optional --from/--to date bounds):
 cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- \
-  --db /path/to/magpie.sqlite /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
+  --db /path/to/magpie.sqlite --from 2026-07-01 --to 2026-09-30 \
+  /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
 
 # Example report with zero counts (no --db supplied):
 cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
 ```
 
 When `--db` is supplied, the binary queries `audit_events` for live counts
-and writes the CSV to stdout and the PDF to the optional path argument.
+(filtered by `--from YYYY-MM-DD` and `--to YYYY-MM-DD` when supplied) and writes
+the CSV to stdout and the PDF to the optional path argument.
 Without `--db`, counts default to zero and the PDF is labelled as an example
 report. Signed-in portal users with `ExportAudit` can also download live
 period-filtered CSV, PDF and SHA-256 verifiable JSON assurance bundles from

@@ -37,11 +37,11 @@ Paths and registry policies follow vendor specifications verified in `docs/windo
    - **Claude Code (Intune)**
    - **Codex CLI (Intune)**
    - **VS Code & GitHub Copilot (Intune)**
-5. Review the generated PowerShell script in the preview panel and select **Download Intune Remediation (.ps1)** (and **Download Intune Detection (.ps1)** for Claude Code).
+5. Review the generated PowerShell script in the preview panel and select **Download Intune Remediation (.ps1)** and **Download Intune Detection (.ps1)**.
 
 ### 2. Deploy via Microsoft Intune (Scripts and remediations)
 
-1. Sign in to the **Microsoft Intune admin center** (`https://intune.microsoft.com`).
+1. Sign in to the **Microsoft Intune admin centre** (`https://intune.microsoft.com`).
 2. Navigate to **Devices → Scripts and remediations → Remediations → Create**.
 3. Give the package a clear name (for example `Magpie Gateway - Managed Claude Code Policy`).
 4. Upload the downloaded Detection script and Remediation script with these execution settings:

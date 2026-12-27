@@ -98,8 +98,8 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 ### 3.1 Rotate SCIM 2.0 bearer token (zero downtime)
 
 1. Open **Workspace → Identity & Entra**.
-2. Select **Rotate SCIM bearer token** and copy the new `mp_scim_...` value.
-3. Immediately open **Entra admin center → Enterprise applications → Magpie Gateway → Provisioning → Admin Credentials**, paste the new **Secret Token**, select **Test Connection**, and **Save**.
+2. Select **Rotate SCIM bearer token**, confirm the prompt, and copy the new `mp_scim_...` value.
+3. Immediately open **Entra admin centre → Enterprise applications → Magpie Gateway → Provisioning → Admin Credentials**, paste the new **Secret Token**, select **Test Connection**, and **Save**.
 
 ### 3.2 Rotate Entra OIDC client secret & webhook token (Azure)
 
@@ -177,7 +177,7 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
    - `HTTP 401` / `HTTP 403`: Verify Magpie's User-Assigned Managed Identity (or Entra App) holds the **Monitoring Metrics Publisher** role on the target DCR resource.
    - `HTTP 404`: Confirm `DCR immutable ID` (`dcr-...`) and `Stream name` (`Custom-MagpieAudit_CL`) match the DCR JSON.
    - `IMDS unreachable`: Managed Identity auth works only on Azure hosts; switch to **Entra App Registration (client credentials)** if running on AWS or on-premises.
-   - `HTTP 429` / `503`: Azure Monitor throttling. Magpie automatically preserves its cursor and retries every 5 seconds with no event loss.
+   - `HTTP 408` / `429` / `5xx`: Transient timeout, throttling, or server error. Magpie automatically preserves its cursor and retries every 5 seconds with no event loss.
 2. Once corrected, select **Send test** on the sink row.
 
 **Verification.**

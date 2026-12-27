@@ -20,8 +20,8 @@ To support **ISM-2159** (central logging of agentic tool invocations, external r
    POST <DCE_ENDPOINT>/dataCollectionRules/<DCR_IMMUTABLE_ID>/streams/Custom-MagpieAudit_CL?api-version=2023-01-01
    ```
 
-4. Transient failures (`HTTP 429`, `502`, `503`, `504`, or network outage) retain the cursor and retry with backoff.
-5. **Privacy by default:** Raw prompts and completions are excluded (`capturePayloads = false`), sending only structured metadata (`TimeGenerated`, `EventId`, `Kind`, `Actor`, `AgentId`, `Tool`, `Model`, `Decision`, `Reason`, and redacted `Detail` keys).
+4. Transient failures (`HTTP 408`, `429`, `5xx`, or network outage) retain the cursor and retry on subsequent cycles.
+5. **Privacy by default:** Raw prompts and completions are excluded (`capturePayloads = false`), sending only structured metadata (`TimeGenerated`, `EventId`, `Kind`, `Actor`, `AgentId`, `Tool`, `Model`, `Decision`, `Reason`, and sanitised `Detail` governance fields and hit kinds/actions without raw previews or payloads).
 
 ## Steps
 

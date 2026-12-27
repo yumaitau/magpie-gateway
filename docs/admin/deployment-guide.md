@@ -100,7 +100,7 @@ What Terraform provisions in `rg-<NamePrefix>-<Location>`:
 3. **Azure Key Vault (`kv-<prefix>-<suffix>`)**: RBAC-authorised, purge-protected, 90-day soft delete; stores auto-generated `magpie-session-secret`, `magpie-webhook-token`, and optional Entra/SCIM/recovery secrets.
 4. **Encrypted Azure Files (`st<prefix><suffix>` / `magpie-data`)**: Zone-redundant storage (`ZRS`), TLS 1.2 minimum, HTTPS-only, mounted at `/data`.
 5. **Log Analytics + Microsoft Sentinel (`law-<prefix>`, `dce-<prefix>`, `dcr-<prefix>`)**: 365-day retention (`ISM-1988`), Sentinel workspace onboarding, and `Custom-MagpieAudit_CL` Logs Ingestion DCR.
-6. **Azure Container Apps (`cae-<prefix>`, `ca-<prefix>`)**: Dual-container (`portal` + `proxy`) with Key Vault secret references and health probes (`/healthz` and `/healthz/ready`).
+6. **Azure Container Apps (`cae-<prefix>`, `ca-<prefix>`)**: `gateway-config` init container (seeds `/data/gateway/config.yaml` on first start without overwriting UI edits) plus dual containers (`portal` + `proxy`) with Key Vault secret references and readiness/liveness probes (`/healthz` and `/healthz/ready`).
 
 ---
 
@@ -167,8 +167,9 @@ Full AWS shared-ALB and CloudFront notes remain documented in `docs/engagement.m
 | `guardrail_mode` | `log-only` | Initial default seeded only when database has no saved mode |
 | `enable_sentinel` | `true` | Provisions Log Analytics, Sentinel onboarding, DCE, and DCR |
 | `enable_internal_only` | `true` | Restricts Container Apps ingress to internal VNet |
-| `retention_days` | `365` | Log Analytics workspace retention (ISM-1988 baseline) |
-| `approved_protected` | `""` | Comma-separated approved AU destinations for PROTECTED traffic |
+| `retention_days` | `365` | Log Analytics workspace retention, validated between `30` and `730` days (ISM-1988 baseline) |
+| `approved_protected` | `""` | Comma-separated approved AU destinations for PROTECTED traffic (empty / fail-closed by default) |
+| `public_url` | `""` | Canonical HTTPS origin (`https://...`), validated when supplied |
 | `azure_openai_resource_id` | `""` | Grants Managed Identity `Cognitive Services OpenAI User` |
 
 ### Portal runtime environment variables

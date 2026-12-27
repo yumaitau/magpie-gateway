@@ -61,11 +61,12 @@ Write-Host "Requests audited: $($bundle.pack.stats.requests) (Blocked: $($bundle
 
 ### 4. Offline CLI evidence export (optional)
 
-Operators with access to a backed-up SQLite snapshot can also generate live CSV/PDF evidence offline:
+Operators with access to a backed-up SQLite snapshot can also generate live CSV/PDF evidence offline, optionally bounded with `--from` and `--to` (`YYYY-MM-DD`):
 
 ```bash
 cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- \
-  --db /path/to/magpie.sqlite /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
+  --db /path/to/magpie.sqlite --from 2026-07-01 --to 2026-09-30 \
+  /tmp/magpie-evidence.pdf > /tmp/magpie-evidence.csv
 ```
 
 ## Verification

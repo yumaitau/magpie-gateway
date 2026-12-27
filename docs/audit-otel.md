@@ -19,7 +19,7 @@ traces in the same tools. To bring agent telemetry into Magpie instead, see
 
 Without an endpoint nothing is sent. Export starts at the newest audit event
 when first enabled, then resumes from its saved position after restarts. Events
-go in batches of up to 512 every five seconds. A 429, 502, 503 or 504 response,
+go in batches of up to 512 every five seconds. A 408, 429 or 5xx response,
 or an unreachable collector, keeps the batch for retry. Other rejections skip
 the batch and log the status.
 
