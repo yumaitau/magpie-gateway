@@ -75,10 +75,18 @@ pub fn parse_analyzer_response(body: &str) -> crate::Result<Vec<PresidioEntity>>
 		let entity_type = item
 			.get("entity_type")
 			.and_then(|value| value.as_str())
-			.map(str::trim)
+			.map(|raw| {
+				raw
+					.chars()
+					.filter(|c| !c.is_control())
+					.collect::<String>()
+					.trim()
+					.chars()
+					.take(64)
+					.collect::<String>()
+			})
 			.filter(|s| !s.is_empty())
-			.unwrap_or("UNKNOWN")
-			.to_string();
+			.unwrap_or_else(|| "UNKNOWN".to_string());
 		let raw_score = item
 			.get("score")
 			.and_then(|value| value.as_f64())
@@ -140,5 +148,21 @@ mod tests {
 			.collect();
 		let capped = parse_analyzer_response(&serde_json::to_string(&many).unwrap()).unwrap();
 		assert_eq!(capped.len(), MAX_ENTITIES);
+	}
+
+	#[test]
+	fn sanitises_control_chars_and_bounds_entity_type() {
+		let long_type = format!("  AU_\n\r\t{}  ", "X".repeat(120));
+		let body = serde_json::json!([
+			{"entity_type": long_type, "start": 0, "end": 5, "score": 0.9},
+			{"entity_type": "\n\t\r", "start": 6, "end": 10, "score": 0.8}
+		])
+		.to_string();
+		let entities = parse_analyzer_response(&body).unwrap();
+		assert_eq!(entities.len(), 2);
+		assert!(!entities[0].entity_type.chars().any(char::is_control));
+		assert_eq!(entities[0].entity_type.chars().count(), 64);
+		assert!(entities[0].entity_type.starts_with("AU_XXX"));
+		assert_eq!(entities[1].entity_type, "UNKNOWN");
 	}
 }

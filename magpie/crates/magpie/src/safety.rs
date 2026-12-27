@@ -91,8 +91,20 @@ pub fn parse_scanner_response(body: &str) -> crate::Result<Option<InjectionHit>>
 		let detail = value
 			.get("reason")
 			.and_then(|item| item.as_str())
-			.unwrap_or("scanner flagged the text")
-			.to_string();
+			.map(|raw| {
+				raw
+					.chars()
+					.map(|c| if c.is_control() { ' ' } else { c })
+					.collect::<String>()
+					.split_whitespace()
+					.collect::<Vec<_>>()
+					.join(" ")
+					.chars()
+					.take(256)
+					.collect::<String>()
+			})
+			.filter(|s| !s.is_empty())
+			.unwrap_or_else(|| "scanner flagged the text".to_string());
 		Ok(Some(InjectionHit {
 			source: InjectionFinding::Webhook,
 			detail,
@@ -221,7 +233,11 @@ fn check_schema(schema: &Value, value: &Value, depth: usize) -> crate::Result<()
 				.ok_or_else(|| crate::Error::Msg("Expected an object.".into()))?;
 			if let Some(required) = schema.get("required").and_then(|item| item.as_array()) {
 				for name in required {
-					let name = name.as_str().unwrap_or("");
+					let Some(name) = name.as_str().filter(|s| !s.is_empty()) else {
+						return Err(crate::Error::Msg(
+							"Schema 'required' entries must be non-empty strings.".into(),
+						));
+					};
 					if !object.contains_key(name) {
 						return Err(crate::Error::Msg(format!(
 							"Missing required argument '{name}'."
@@ -437,5 +453,68 @@ mod tests {
 		}
 		// Original agent window must NOT have been evicted by rsplit_once(':').
 		assert!(limiter.check("agent-0", "github:search_issues").is_err());
+	}
+
+	#[test]
+	fn scanner_reason_is_sanitised_and_schema_rejects_malformed_required_and_deep_nesting() {
+		let dirty = serde_json::json!({
+			"flagged": true,
+			"reason": format!("line1\r\nline2\t{}", "z".repeat(400))
+		})
+		.to_string();
+		let hit = parse_scanner_response(&dirty).unwrap().unwrap();
+		assert!(!hit.detail.chars().any(char::is_control));
+		assert_eq!(hit.detail.chars().count(), 256);
+		assert!(hit.detail.starts_with("line1 line2 "));
+
+		let blank_hit = parse_scanner_response(r#"{"flagged":true,"reason":"\n\t "}"#)
+			.unwrap()
+			.unwrap();
+		assert_eq!(blank_hit.detail, "scanner flagged the text");
+
+		let bad_required = ArgumentRule {
+			tool: "bad".into(),
+			allowed_keys: vec![],
+			schema: Some(json!({"type": "object", "required": [123]})),
+		};
+		assert!(
+			check_arguments(&bad_required, &json!({}))
+				.unwrap_err()
+				.to_string()
+				.contains("non-empty strings")
+		);
+
+		let bool_num_rule = ArgumentRule {
+			tool: "typed".into(),
+			allowed_keys: vec![],
+			schema: Some(json!({
+				"type": "object",
+				"properties": {
+					"flag": {"type": "boolean"},
+					"score": {"type": "number"}
+				}
+			})),
+		};
+		assert!(check_arguments(&bool_num_rule, &json!({"flag": true, "score": 0.5})).is_ok());
+		assert!(check_arguments(&bool_num_rule, &json!({"flag": "yes"})).is_err());
+		assert!(check_arguments(&bool_num_rule, &json!({"score": "high"})).is_err());
+
+		let mut nested_schema = json!({"type": "string"});
+		let mut nested_value = json!("leaf");
+		for _ in 0..=MAX_SCHEMA_DEPTH {
+			nested_schema = json!({"type": "object", "properties": {"a": nested_schema}});
+			nested_value = json!({"a": nested_value});
+		}
+		let deep_rule = ArgumentRule {
+			tool: "deep".into(),
+			allowed_keys: vec![],
+			schema: Some(nested_schema),
+		};
+		assert!(
+			check_arguments(&deep_rule, &nested_value)
+				.unwrap_err()
+				.to_string()
+				.contains("maximum nesting depth")
+		);
 	}
 }

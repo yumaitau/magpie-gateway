@@ -229,7 +229,19 @@ async fn test_oidc_discovery(State(state): State<AppState>, headers: HeaderMap) 
 			"OIDC / Microsoft Entra ID is not configured in deployment environment variables.",
 		);
 	}
+	if state.inner.config.mock_idp {
+		return json_error(
+			StatusCode::BAD_REQUEST,
+			"Mock identity provider is active. Configure an external OIDC issuer to test discovery.",
+		);
+	}
 	let issuer = issuer_for(state.inner.config.oidc_kind, &state.inner.config.issuer);
+	if issuer.trim().is_empty() {
+		return json_error(
+			StatusCode::BAD_REQUEST,
+			"OIDC issuer URL is not configured.",
+		);
+	}
 	let url = format!(
 		"{}/.well-known/openid-configuration",
 		issuer.trim_end_matches('/')

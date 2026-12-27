@@ -4454,4 +4454,41 @@ async fn scim_auth_presidio_redaction_audit_export_and_import_guards() {
 		!dlp_audit.contains("presidio-secret-xyz"),
 		"Presidio query secret leaked into audit log: {dlp_audit}"
 	);
+
+	// 6. Submitting a policy via /policies records a policy audit event and avoids Rust Debug syntax.
+	let policy_resp = alex
+		.post(format!("{base}/policies"))
+		.form(&[
+			("mode", "raw"),
+			("raw", "mcp.tool.name == 'example_search'"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(policy_resp.status(), StatusCode::OK);
+	let policy_html = policy_resp.text().await.unwrap();
+	assert!(
+		!policy_html.contains("TestResult {"),
+		"raw Rust Debug struct should not appear in UI: {policy_html}"
+	);
+	let policy_audit = sam
+		.get(format!("{base}/audit?kind=policy"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		policy_audit.contains("Policy change pending approval"),
+		"expected /policies submission to be audited: {policy_audit}"
+	);
+
+	// 7. test-oidc in mock_idp mode returns 400 cleanly instead of calling a relative URL.
+	let test_oidc = sam
+		.post(format!("{base}/api/magpie/identity/test-oidc"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(test_oidc.status(), StatusCode::BAD_REQUEST);
 }

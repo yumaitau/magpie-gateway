@@ -453,6 +453,38 @@ pub(crate) async fn read_body_limited(
 	Ok(out)
 }
 
+fn oidc_transport_error(error: &reqwest::Error) -> String {
+	if error.is_timeout() {
+		"request timed out".into()
+	} else if let Some(status) = error.status() {
+		format!("HTTP {}", status.as_u16())
+	} else if error.is_redirect() {
+		"unexpected redirect".into()
+	} else if error.is_connect() {
+		"could not connect to the identity provider".into()
+	} else {
+		"request failed".into()
+	}
+}
+
+fn sanitise_oidc_message(raw: &str, max_chars: usize, fallback: &str) -> String {
+	let cleaned: String = raw
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.collect::<String>()
+		.split_whitespace()
+		.collect::<Vec<_>>()
+		.join(" ")
+		.chars()
+		.take(max_chars)
+		.collect();
+	if cleaned.is_empty() {
+		fallback.to_string()
+	} else {
+		cleaned
+	}
+}
+
 /// Discovery and signing keys, fetched once and again when a key is unknown.
 async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, String> {
 	if !refresh && let Some(provider) = state.inner.provider.lock().expect("provider").clone() {
@@ -461,9 +493,10 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 	let config = &state.inner.config;
 	let issuer = issuer_for(config.oidc_kind, &config.issuer);
 	let client = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
 		.timeout(Duration::from_secs(10))
 		.build()
-		.map_err(|error| error.to_string())?;
+		.map_err(|_| "Could not build OIDC HTTP client.".to_string())?;
 	let discovery_resp = client
 		.get(format!(
 			"{}/.well-known/openid-configuration",
@@ -472,12 +505,12 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 		.send()
 		.await
 		.and_then(|response| response.error_for_status())
-		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+		.map_err(|error| format!("OIDC discovery failed: {}", oidc_transport_error(&error)))?;
 	let discovery_bytes = read_body_limited(discovery_resp, 1024 * 1024)
 		.await
-		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+		.map_err(|_| "OIDC discovery failed: response was unreadable or too large.".to_string())?;
 	let discovery: Discovery = serde_json::from_slice(&discovery_bytes)
-		.map_err(|error| format!("OIDC discovery failed: {error}"))?;
+		.map_err(|_| "OIDC discovery failed: invalid metadata response.".to_string())?;
 	for (label, endpoint) in [
 		("authorization_endpoint", &discovery.authorization_endpoint),
 		("token_endpoint", &discovery.token_endpoint),
@@ -491,12 +524,12 @@ async fn load_provider(state: &AppState, refresh: bool) -> Result<Provider, Stri
 		.send()
 		.await
 		.and_then(|response| response.error_for_status())
-		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
+		.map_err(|error| format!("OIDC signing keys failed: {}", oidc_transport_error(&error)))?;
 	let jwks_bytes = read_body_limited(jwks_resp, 1024 * 1024)
 		.await
-		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
+		.map_err(|_| "OIDC signing keys failed: response was unreadable or too large.".to_string())?;
 	let jwks: identity::JwkSet = serde_json::from_slice(&jwks_bytes)
-		.map_err(|error| format!("OIDC signing keys failed: {error}"))?;
+		.map_err(|_| "OIDC signing keys failed: invalid JWKS metadata.".to_string())?;
 	let provider = Provider { discovery, jwks };
 	*state.inner.provider.lock().expect("provider") = Some(provider.clone());
 	Ok(provider)
@@ -586,7 +619,11 @@ async fn auth_callback(
 	axum::extract::Query(query): axum::extract::Query<CallbackQuery>,
 ) -> Response {
 	if let Some(error) = &query.error {
-		let detail = query.error_description.as_deref().unwrap_or(error);
+		let detail = sanitise_oidc_message(
+			query.error_description.as_deref().unwrap_or(error),
+			200,
+			"unknown error",
+		);
 		return login_error(
 			&state,
 			&format!("The identity provider refused the login: {detail}"),
@@ -609,11 +646,18 @@ async fn auth_callback(
 		.lock()
 		.expect("pending")
 		.remove(login_state);
+	let login_error_clear = |message: &str| {
+		let mut response = login_error(&state, message);
+		if let Ok(clear) = clear_login_cookie(state.inner.config.cookie_secure).parse() {
+			response.headers_mut().append(header::SET_COOKIE, clear);
+		}
+		response
+	};
 	let Some(pending) = pending else {
-		return login_error(&state, "This login attempt has expired.");
+		return login_error_clear("This login attempt has expired.");
 	};
 	if pending.expires_at <= Utc::now() {
-		return login_error(&state, "This login attempt has expired.");
+		return login_error_clear("This login attempt has expired.");
 	}
 	let finish_oidc = |claims: &IdClaims| {
 		let mut response = finish_login(&state, &headers, claims, false, None);
@@ -627,15 +671,15 @@ async fn auth_callback(
 	if !state.inner.config.mock_idp {
 		return match oidc_exchange(&state, &headers, code, &pending).await {
 			Ok(claims) => finish_oidc(&claims),
-			Err(error) => login_error(&state, &error),
+			Err(error) => login_error_clear(&error),
 		};
 	}
 	let issued = state.inner.codes.lock().expect("codes").remove(code);
 	let Some(issued) = issued else {
-		return login_error(&state, "The identity provider did not return a known code.");
+		return login_error_clear("The identity provider did not return a known code.");
 	};
 	if issued.challenge != pending.challenge {
-		return login_error(&state, "PKCE check failed.");
+		return login_error_clear("PKCE check failed.");
 	}
 	let claims = match verify_hs256(
 		&issued_token(&state, &issued),
@@ -645,7 +689,7 @@ async fn auth_callback(
 	) {
 		Ok(claims) => claims,
 		Err(error) => {
-			return login_error(&state, &error.to_string());
+			return login_error_clear(&error.to_string());
 		},
 	};
 	finish_oidc(&claims)
@@ -677,15 +721,19 @@ async fn oidc_exchange(
 		form.push(("client_secret", config.client_secret.as_str()));
 	}
 	let client = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
 		.timeout(Duration::from_secs(10))
 		.build()
-		.map_err(|error| error.to_string())?;
+		.map_err(|_| "Could not build OIDC HTTP client.".to_string())?;
 	let response = client
 		.post(&provider.discovery.token_endpoint)
 		.form(&form)
 		.send()
 		.await
-		.map_err(|error| format!("Token exchange failed: {error}"))?;
+		.map_err(|error| format!("Token exchange failed: {}", oidc_transport_error(&error)))?;
+	if response.status().is_redirection() {
+		return Err("Token exchange failed: unexpected redirect.".into());
+	}
 	if !response.status().is_success() {
 		let status = response.status();
 		let body = read_body_limited(response, 64 * 1024)
@@ -699,16 +747,16 @@ async fn oidc_exchange(
 				value
 					.get("error")
 					.and_then(Value::as_str)
-					.map(str::to_string)
+					.map(|raw| sanitise_oidc_message(raw, 120, &status.to_string()))
 			})
 			.unwrap_or_else(|| status.to_string());
 		return Err(format!("Token exchange failed: {reason}"));
 	}
 	let token_bytes = read_body_limited(response, 256 * 1024)
 		.await
-		.map_err(|error| format!("Token exchange failed: {error}"))?;
+		.map_err(|_| "Token exchange failed: response was unreadable or too large.".to_string())?;
 	let token: TokenResponse = serde_json::from_slice(&token_bytes)
-		.map_err(|error| format!("Token exchange failed: {error}"))?;
+		.map_err(|_| "Token exchange failed: invalid token response.".to_string())?;
 	let verify = |provider: &Provider| {
 		identity::verify_with_jwks(
 			&token.id_token,
@@ -1015,24 +1063,16 @@ async fn mock_continue(
 	if !state.inner.config.mock_idp {
 		return StatusCode::NOT_FOUND.into_response();
 	}
-	let pending = state
+	let Some((nonce, challenge)) = state
 		.inner
 		.pending
 		.lock()
 		.expect("pending")
 		.get(&form.state)
-		.map(|item| item.nonce.clone());
-	let Some(nonce) = pending else {
+		.map(|item| (item.nonce.clone(), item.challenge.clone()))
+	else {
 		return (StatusCode::BAD_REQUEST, "unknown login state").into_response();
 	};
-	let challenge = state
-		.inner
-		.pending
-		.lock()
-		.expect("pending")
-		.get(&form.state)
-		.map(|item| item.challenge.clone())
-		.unwrap_or_default();
 	let code = magpie::new_id();
 	let claims = mock_claims(&form.who, &nonce, &state.inner.config.audience);
 	let Some(claims) = claims else {
@@ -1558,20 +1598,49 @@ async fn policies_post(
 		&expression,
 		&json!({"mcp": {"tool": {"name": "example_search"}}, "destination": {"region": "ap-southeast-2"}}),
 	);
+	let actor = session_actor(&session);
 	let status = save_revision(
 		&state,
 		"policy",
 		"portal",
-		session_actor(&session),
+		actor,
 		json!({"cel": expression}),
 		second_person(&state),
 	);
 	let waiting = match status {
 		Ok(magpie::change::RevisionStatus::Pending) => {
+			let _ = record_audit(
+				&state,
+				"policy",
+				actor,
+				"",
+				"",
+				"",
+				"log",
+				"Policy change pending approval",
+			);
 			"Saved as a pending revision. A different person has to approve it before it is active."
 		},
-		Ok(_) => "Saved and active.",
+		Ok(_) => {
+			let _ = record_audit(
+				&state,
+				"policy",
+				actor,
+				"",
+				"",
+				"",
+				"log",
+				"Policy change active",
+			);
+			"Saved and active."
+		},
 		Err(_) => "The revision could not be stored.",
+	};
+	let test_summary = match (&tested.value, &tested.error) {
+		(Some(value), _) => format!("compiled (sample result: {value})"),
+		(None, Some(error)) => format!("error: {error}"),
+		(None, None) if tested.compiled => "compiled".to_string(),
+		(None, None) => "did not compile".to_string(),
 	};
 	page(
 		&state,
@@ -1582,7 +1651,7 @@ async fn policies_post(
 			"<pre>{}</pre><p>{}</p><p>Test: {}</p><p>{}</p>{}",
 			ui::esc(&expression),
 			ui::esc(&note),
-			ui::esc(&format!("{tested:?}")),
+			ui::esc(&test_summary),
 			ui::esc(waiting),
 			pending_html(&state)
 		),
@@ -4483,11 +4552,15 @@ fn clear_login_cookie(secure: bool) -> String {
 }
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-	let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-	for part in raw.split(';') {
-		let mut pair = part.trim().splitn(2, '=');
-		if pair.next() == Some(name) {
-			return pair.next().map(|value| value.to_string());
+	for value in headers.get_all(header::COOKIE) {
+		let Ok(raw) = value.to_str() else {
+			continue;
+		};
+		for part in raw.split(';') {
+			let mut pair = part.trim().splitn(2, '=');
+			if pair.next() == Some(name) {
+				return pair.next().map(|value| value.to_string());
+			}
 		}
 	}
 	None
@@ -4729,5 +4802,21 @@ mod tests {
 			Some("PROTECTED")
 		);
 		assert_eq!(meta.get("caveat").map(String::as_str), Some("CABINET"));
+
+		// HTTP/2 (RFC 9113) may split cookies across multiple Cookie header fields.
+		let mut multi_cookie = HeaderMap::new();
+		multi_cookie.append(header::COOKIE, "other=1".parse().unwrap());
+		multi_cookie.append(
+			header::COOKIE,
+			"magpie_session=second-header-token; theme=light"
+				.parse()
+				.unwrap(),
+		);
+		assert_eq!(
+			read_cookie(&multi_cookie, "magpie_session").as_deref(),
+			Some("second-header-token")
+		);
+		assert_eq!(read_cookie(&multi_cookie, "other").as_deref(), Some("1"));
+		assert_eq!(read_cookie(&multi_cookie, "missing"), None);
 	}
 }

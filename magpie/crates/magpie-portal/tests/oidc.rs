@@ -541,3 +541,141 @@ async fn oidc_refreshes_jwks_when_idp_rotates_signing_kid_for_login_and_logout()
 		.unwrap();
 	assert!(after.status().is_redirection());
 }
+
+#[tokio::test]
+async fn oidc_sanitises_errors_redacts_transport_urls_and_refuses_token_redirects() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	// 1. Unreachable discovery does not leak internal issuer URL/port onto /login.
+	let unreachable_portal = spawn_portal(portal_config(
+		"http://127.0.0.1:1/private-tenant-secret".into(),
+		"",
+	))
+	.await;
+	let client = http();
+	let start_err = client
+		.get(format!("{unreachable_portal}/api/auth/start"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(start_err.contains("OIDC discovery failed"), "{start_err}");
+	assert!(
+		!start_err.contains("private-tenant-secret"),
+		"internal issuer URL leaked onto login page: {start_err}"
+	);
+
+	// 2. Oversized / control-char error_description is sanitised and truncated.
+	let marker = "TAIL_MUST_BE_TRUNCATED";
+	let huge_desc = format!("denied%0D%0A{}%20{marker}", "a".repeat(250));
+	let refused = client
+		.get(format!(
+			"{unreachable_portal}/api/auth/callback?error=access_denied&error_description={huge_desc}"
+		))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(refused.contains("refused the login: denied"), "{refused}");
+	assert!(
+		!refused.contains(marker),
+		"oversized error_description was not truncated"
+	);
+
+	// 3. Token endpoint returning HTTP 307 redirect is refused without forwarding client_secret.
+	let trap_hit = Arc::new(AtomicBool::new(false));
+	let trap_flag = trap_hit.clone();
+	let trap_base = serve(Router::new().route(
+		"/steal",
+		post(move || {
+			let flag = trap_flag.clone();
+			async move {
+				flag.store(true, Ordering::SeqCst);
+				StatusCode::OK
+			}
+		}),
+	))
+	.await;
+
+	let idp_base = Arc::new(Mutex::new(String::new()));
+	let idp_base_disc = idp_base.clone();
+	let trap_target = format!("{trap_base}/steal");
+	let redirect_idp = serve(
+		Router::new()
+			.route(
+				"/.well-known/openid-configuration",
+				get(move || {
+					let base = idp_base_disc.lock().unwrap().clone();
+					async move {
+						Json(json!({
+							"issuer": base,
+							"authorization_endpoint": format!("{base}/authorize"),
+							"token_endpoint": format!("{base}/token"),
+							"jwks_uri": format!("{base}/keys"),
+						}))
+					}
+				}),
+			)
+			.route(
+				"/keys",
+				get(|| async {
+					Json(
+						json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "n": KEY_N.trim(), "e": "AQAB"}]}),
+					)
+				}),
+			)
+			.route(
+				"/token",
+				post(move || {
+					let target = trap_target.clone();
+					async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, target)]) }
+				}),
+			),
+	)
+	.await;
+	*idp_base.lock().unwrap() = redirect_idp.clone();
+
+	let portal = spawn_portal(portal_config(redirect_idp, "")).await;
+	let c = http();
+	let start = c
+		.get(format!("{portal}/api/auth/start"))
+		.send()
+		.await
+		.unwrap();
+	assert!(start.status().is_redirection());
+	let query: HashMap<_, _> = Url::parse(start.headers()[LOCATION].to_str().unwrap())
+		.unwrap()
+		.query_pairs()
+		.into_owned()
+		.collect();
+	let cb = c
+		.get(format!(
+			"{portal}/api/auth/callback?code=c1&state={}",
+			query["state"]
+		))
+		.send()
+		.await
+		.unwrap();
+	let set_cookies: Vec<_> = cb
+		.headers()
+		.get_all(reqwest::header::SET_COOKIE)
+		.iter()
+		.filter_map(|v| v.to_str().ok())
+		.collect();
+	assert!(
+		set_cookies
+			.iter()
+			.any(|v| v.contains("magpie_login=;") && v.contains("Max-Age=0")),
+		"expected failed callback to clear magpie_login cookie: {set_cookies:?}"
+	);
+	let body = cb.text().await.unwrap();
+	assert!(body.contains("unexpected redirect"), "{body}");
+	assert!(
+		!trap_hit.load(Ordering::SeqCst),
+		"token exchange must never follow HTTP redirects with client_secret"
+	);
+}

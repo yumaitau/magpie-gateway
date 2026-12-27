@@ -558,7 +558,11 @@ const WEAK_ADMIN_PASSWORDS: &[&str] = &["change-me", "dev-only-change-me", "magp
 
 /// Why an admin password is refused, if it is.
 pub fn admin_password_problem(password: &str) -> Option<&'static str> {
-	if WEAK_ADMIN_PASSWORDS.contains(&password) {
+	let trimmed = password.trim();
+	if trimmed.is_empty() {
+		return Some("The admin password must not be blank or whitespace only.");
+	}
+	if WEAK_ADMIN_PASSWORDS.contains(&trimmed) {
 		return Some("The admin password is a published default.");
 	}
 	if password.len() > 72 {
@@ -882,6 +886,8 @@ mod tests {
 	fn admin_password_enforces_72_byte_bcrypt_limit() {
 		assert!(admin_password_problem("short").is_some());
 		assert!(admin_password_problem("change-me").is_some());
+		assert!(admin_password_problem("  dev-only-change-me  ").is_some());
+		assert!(admin_password_problem(&" ".repeat(20)).is_some());
 		assert!(admin_password_problem(&"a".repeat(72)).is_none());
 		assert!(admin_password_problem(&"a".repeat(73)).is_some());
 		assert!(hash_password(&"a".repeat(73)).is_err());
