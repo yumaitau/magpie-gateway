@@ -143,11 +143,7 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 	if token.is_empty() {
 		return (StatusCode::NOT_FOUND, "OTLP ingest is off").into_response();
 	}
-	let presented = header_str(headers, "authorization")
-		.and_then(|value| value.trim().split_once([' ', '\t']))
-		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-		.map(|(_, tok)| tok.trim())
-		.unwrap_or("");
+	let presented = crate::single_bearer_token(headers).unwrap_or("");
 	if !identity::constant_time_eq(presented.as_bytes(), token.as_bytes()) {
 		return (StatusCode::UNAUTHORIZED, "OTLP bearer token required").into_response();
 	}

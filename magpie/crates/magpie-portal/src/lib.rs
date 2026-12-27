@@ -3350,23 +3350,37 @@ async fn webhook_auth(
 	next: axum::middleware::Next,
 ) -> Response {
 	let expected = &state.inner.config.webhook_token;
-	let presented = header_str(request.headers(), "x-magpie-webhook-token").unwrap_or("");
-	if !expected.is_empty() && !identity::constant_time_eq(presented.as_bytes(), expected.as_bytes())
-	{
-		return (StatusCode::UNAUTHORIZED, "webhook token required").into_response();
+	if !expected.is_empty() {
+		let mut values = request.headers().get_all("x-magpie-webhook-token").iter();
+		let presented = match (values.next(), values.next()) {
+			(Some(first), None) => first.to_str().unwrap_or(""),
+			_ => "",
+		};
+		if !identity::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+			return (StatusCode::UNAUTHORIZED, "webhook token required").into_response();
+		}
 	}
 	next.run(request).await
 }
 
-#[allow(clippy::result_large_err)]
-fn scim_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-	let presented = headers
-		.get(header::AUTHORIZATION)
-		.and_then(|value| value.to_str().ok())
+pub(crate) fn single_bearer_token(headers: &HeaderMap) -> Option<&str> {
+	let mut values = headers.get_all(header::AUTHORIZATION).iter();
+	let first = values.next()?;
+	if values.next().is_some() {
+		return None;
+	}
+	first
+		.to_str()
+		.ok()
 		.and_then(|value| value.trim().split_once([' ', '\t']))
 		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
 		.map(|(_, token)| token.trim())
-		.filter(|token| !token.is_empty());
+		.filter(|token| !token.is_empty())
+}
+
+#[allow(clippy::result_large_err)]
+fn scim_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+	let presented = single_bearer_token(headers);
 	let active_token = state
 		.inner
 		.store

@@ -4653,3 +4653,230 @@ async fn scim_auth_presidio_redaction_audit_export_and_import_guards() {
 			.contains("Phase must be request or response.")
 	);
 }
+
+#[tokio::test]
+async fn multi_header_governance_duplicate_auth_and_unicode_dlp_hardening() {
+	let mut cfg = config(BreakGlassConfig::default(), false);
+	cfg.webhook_token = "wh-secret-token".into();
+	cfg.otlp_token = "otlp-secret-token".into();
+	cfg.guardrail_mode = magpie::guardrail::Mode::LogOnly;
+	let base = spawn_with(cfg).await;
+	let (sam, _) = client(&base);
+	login(&sam, &base, "sam").await;
+
+	// Create two identity-group cohorts: one log-only, one enforce.
+	for (id, name, group, enforcement) in [
+		("trial", "Trial", "entra-trial", "log-only"),
+		("enforced", "Enforced", "entra-enforced", "enforce"),
+	] {
+		assert_eq!(
+			sam
+				.post(format!("{base}/access/groups"))
+				.form(&[
+					("id", id),
+					("name", name),
+					("identity_groups", group),
+					("enforcement", enforcement),
+					("operation", "save"),
+				])
+				.send()
+				.await
+				.unwrap()
+				.status(),
+			StatusCode::SEE_OTHER
+		);
+	}
+
+	let raw = Client::new();
+
+	// 1. Duplicate webhook, SCIM and OTLP auth headers are rejected with 401.
+	let mut dup_wh = HeaderMap::new();
+	dup_wh.append("x-magpie-webhook-token", "wh-secret-token".parse().unwrap());
+	dup_wh.append("x-magpie-webhook-token", "other-token".parse().unwrap());
+	assert_eq!(
+		raw
+			.post(format!("{base}/guardrails/request"))
+			.headers(dup_wh)
+			.json(&json!({"body":{"messages":[{"role":"user","content":"hello"}]}}))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::UNAUTHORIZED
+	);
+
+	let mut dup_scim = HeaderMap::new();
+	dup_scim.append(
+		reqwest::header::AUTHORIZATION,
+		"Bearer example-token".parse().unwrap(),
+	);
+	dup_scim.append(
+		reqwest::header::AUTHORIZATION,
+		"Bearer bogus".parse().unwrap(),
+	);
+	assert_eq!(
+		raw
+			.get(format!("{base}/scim/v2/Users"))
+			.headers(dup_scim)
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::UNAUTHORIZED
+	);
+
+	let mut dup_otlp = HeaderMap::new();
+	dup_otlp.append(
+		reqwest::header::AUTHORIZATION,
+		"Bearer otlp-secret-token".parse().unwrap(),
+	);
+	dup_otlp.append(
+		reqwest::header::AUTHORIZATION,
+		"Bearer bogus".parse().unwrap(),
+	);
+	assert_eq!(
+		raw
+			.post(format!("{base}/otlp/v1/logs"))
+			.headers(dup_otlp)
+			.header(reqwest::header::CONTENT_TYPE, "application/json")
+			.body("{}")
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::UNAUTHORIZED
+	);
+
+	// 2. Multi-value x-magpie-groups enforces when any presented group is enforced,
+	//    and multi-value x-magpie-marking cannot be shadowed by an earlier OFFICIAL header.
+	let mut official_only = HeaderMap::new();
+	official_only.insert("x-magpie-webhook-token", "wh-secret-token".parse().unwrap());
+	official_only.insert("x-magpie-actor", "alice@agency.gov.au".parse().unwrap());
+	official_only.insert("x-magpie-region", "ap-southeast-2".parse().unwrap());
+	official_only.insert(
+		"x-magpie-destination",
+		"unapproved-au-dest".parse().unwrap(),
+	);
+	official_only.insert("x-magpie-model", "example-au-model".parse().unwrap());
+	official_only.append("x-magpie-groups", "entra-trial".parse().unwrap());
+	official_only.append("x-magpie-groups", "entra-enforced".parse().unwrap());
+	official_only.append("x-magpie-marking", "OFFICIAL".parse().unwrap());
+	let allowed_official: serde_json::Value = raw
+		.post(format!("{base}/guardrails/request"))
+		.headers(official_only.clone())
+		.json(&json!({"body":{"messages":[{"role":"user","content":"ordinary briefing"}]}}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert!(
+		allowed_official["action"].get("status_code").is_none(),
+		"{allowed_official}"
+	);
+
+	let mut multi_marking = official_only;
+	multi_marking.append("x-magpie-marking", "PROTECTED".parse().unwrap());
+	let blocked_marking: serde_json::Value = raw
+		.post(format!("{base}/guardrails/request"))
+		.headers(multi_marking)
+		.json(&json!({"body":{"messages":[{"role":"user","content":"ordinary briefing"}]}}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(
+		blocked_marking["action"]["status_code"], 400,
+		"{blocked_marking}"
+	);
+
+	// Same multi-header protection applies to /mcp/check.
+	let mut mcp_headers = HeaderMap::new();
+	mcp_headers.insert("x-magpie-webhook-token", "wh-secret-token".parse().unwrap());
+	mcp_headers.append("x-magpie-groups", "entra-trial".parse().unwrap());
+	mcp_headers.append("x-magpie-groups", "entra-enforced".parse().unwrap());
+	mcp_headers.append("x-magpie-marking", "OFFICIAL".parse().unwrap());
+	mcp_headers.append("x-magpie-marking", "PROTECTED".parse().unwrap());
+	let mcp_blocked: serde_json::Value = raw
+		.post(format!("{base}/mcp/check"))
+		.headers(mcp_headers)
+		.json(&json!({
+			"method": "tools/call",
+			"agentId": "agent-1",
+			"phase": "request",
+			"tool": "example_search",
+			"arguments": {"q": "ordinary"},
+			"destinationRegion": "ap-southeast-2",
+			"destinationName": "unapproved-au-dest",
+			"actor": "alice@agency.gov.au"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(mcp_blocked["decision"], "reject", "{mcp_blocked}");
+
+	// 3. Trial-only group stays in log-only, while multi-header enforced cohort blocks
+	//    Unicode NBSP/zero-width obfuscated Australian PII, PSPF markings and env secrets.
+	let mut trial_only = HeaderMap::new();
+	trial_only.insert("x-magpie-webhook-token", "wh-secret-token".parse().unwrap());
+	trial_only.insert("x-magpie-actor", "alice@agency.gov.au".parse().unwrap());
+	trial_only.insert("x-magpie-region", "ap-southeast-2".parse().unwrap());
+	trial_only.insert(
+		"x-magpie-destination",
+		"unapproved-au-dest".parse().unwrap(),
+	);
+	trial_only.insert("x-magpie-model", "example-au-model".parse().unwrap());
+	trial_only.append("x-magpie-groups", "entra-trial".parse().unwrap());
+	let trial_res: serde_json::Value = raw
+		.post(format!("{base}/guardrails/request"))
+		.headers(trial_only)
+		.json(&json!({"body":{"messages":[{"role":"user","content":"ABN 51\u{00A0}824\u{00A0}753\u{00A0}556"}]}}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert!(
+		trial_res["action"].get("status_code").is_none(),
+		"{trial_res}"
+	);
+
+	for prompt in [
+		"Please pay ABN 51\u{00A0}824\u{00A0}753\u{00A0}556 today",
+		"PR\u{200B}OTECTED briefing notes",
+		"OPENAI_API_KEY=abcdef1234567890abcdef",
+	] {
+		let mut hdrs = HeaderMap::new();
+		hdrs.insert("x-magpie-webhook-token", "wh-secret-token".parse().unwrap());
+		hdrs.insert("x-magpie-actor", "alice@agency.gov.au".parse().unwrap());
+		hdrs.insert("x-magpie-region", "ap-southeast-2".parse().unwrap());
+		hdrs.insert(
+			"x-magpie-destination",
+			"unapproved-au-dest".parse().unwrap(),
+		);
+		hdrs.insert("x-magpie-model", "example-au-model".parse().unwrap());
+		hdrs.append("x-magpie-groups", "entra-trial".parse().unwrap());
+		hdrs.append("x-magpie-groups", "entra-enforced".parse().unwrap());
+		let res: serde_json::Value = raw
+			.post(format!("{base}/guardrails/request"))
+			.headers(hdrs)
+			.json(&json!({"body":{"messages":[{"role":"user","content":prompt}]}}))
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(
+			res["action"]["status_code"], 400,
+			"prompt={prompt} res={res}"
+		);
+	}
+}

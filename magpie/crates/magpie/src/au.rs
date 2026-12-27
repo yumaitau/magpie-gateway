@@ -194,7 +194,7 @@ fn scan_additional(text: &str, hits: &mut Vec<AuHit>) {
 	static DVA: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let dva = DVA.get_or_init(|| {
 		regex::Regex::new(
-			r"(?i)\b(?:DVA|veterans? affairs)(?:\s+(?:file|number|no\.?|card))*[\s:#-]+([A-Z][A-Z0-9]{5,9})\b",
+			r"(?i)\b(?:DVA|veterans? affairs)(?:\s+(?:file|number|no\.?|card))*[\s:#\-\u{2010}-\u{2013}]+([A-Z][A-Z0-9]{5,9})\b",
 		)
 		.unwrap()
 	});
@@ -344,6 +344,41 @@ impl DigitChain {
 	}
 }
 
+fn is_invisible(ch: char) -> bool {
+	matches!(
+		ch,
+		'\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+	)
+}
+
+fn digit_separator(tail: &str) -> Option<(usize, u8)> {
+	let first = tail.chars().next()?;
+	if matches!(
+		first,
+		' ' | '\u{00A0}' | '\u{2007}' | '\u{2009}' | '\u{202F}'
+	) {
+		return Some((first.len_utf8(), b' '));
+	}
+	if matches!(
+		first,
+		'-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2212}'
+	) {
+		return Some((first.len_utf8(), b'-'));
+	}
+	// Invisible format characters inserted between digits must not split an identifier.
+	let mut len = 0usize;
+	let mut count = 0usize;
+	for ch in tail.chars() {
+		if is_invisible(ch) && count < 4 {
+			len += ch.len_utf8();
+			count += 1;
+		} else {
+			break;
+		}
+	}
+	if len > 0 { Some((len, b'-')) } else { None }
+}
+
 fn digit_chains(text: &str) -> Vec<DigitChain> {
 	const MAX_CHAIN_GROUPS: usize = 64;
 	let bytes = text.as_bytes();
@@ -366,11 +401,12 @@ fn digit_chains(text: &str) -> Vec<DigitChain> {
 				end: index,
 				sep_before,
 			});
-			let separator = index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'-');
-			let next_digit = index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit();
-			if separator && next_digit {
-				sep_before = bytes[index];
-				index += 1;
+			if let Some((sep_len, sep_byte)) = digit_separator(&text[index..])
+				&& index + sep_len < bytes.len()
+				&& bytes[index + sep_len].is_ascii_digit()
+			{
+				sep_before = sep_byte;
+				index += sep_len;
 				continue;
 			}
 			break;
@@ -391,7 +427,11 @@ fn window(text: &str, start: usize, end: usize) -> String {
 	while !text.is_char_boundary(to) {
 		to += 1;
 	}
-	text[from..to].to_ascii_lowercase()
+	text[from..to]
+		.chars()
+		.filter(|ch| !is_invisible(*ch))
+		.map(|ch| ch.to_ascii_lowercase())
+		.collect()
 }
 
 fn contains_any(window: &str, words: &[&str]) -> bool {
@@ -802,18 +842,18 @@ fn scan_phone(text: &str, hits: &mut Vec<AuHit>) {
 	let pattern = PHONE.get_or_init(|| {
 		regex::Regex::new(
 			r"(?x)
-		(?:\+61[\s-]?\(?0?\)?[\s-]?[2-4789](?:[\s-]?\d){8}\b)
-		| (?:\(0[2378]\)[\s-]?\d{4}[\s-]?\d{4}\b)
-		| (?:\b0[2378][\s-]\d{4}[\s-]?\d{4}\b)
-		| (?:\b0[2378](?:[\s-]\d){8}\b)
-		| (?:\b04(?:[\s-]?\d){8}\b)
-		| (?:\b09(?:[\s-]?\d){8}\b)
-		| (?:\b1300(?:[\s-]?\d){6}\b)
-		| (?:\b1800(?:[\s-]?\d){6}\b)
-		| (?:\b13[\s-]\d{2}[\s-]?\d{2}\b)
-		| (?:\b13(?:[\s-]\d){4}\b)
-		| (?:\b180[\s-]\d{4}\b)
-		| (?:\b180(?:[\s-]\d){4}\b)
+		(?:\+61[\s\-\u{2010}-\u{2013}\u{2212}]?\(?0?\)?[\s\-\u{2010}-\u{2013}\u{2212}]?[2-4789](?:[\s\-\u{2010}-\u{2013}\u{2212}]?\d){8}\b)
+		| (?:\(0[2378]\)[\s\-\u{2010}-\u{2013}\u{2212}]?\d{4}[\s\-\u{2010}-\u{2013}\u{2212}]?\d{4}\b)
+		| (?:\b0[2378][\s\-\u{2010}-\u{2013}\u{2212}]\d{4}[\s\-\u{2010}-\u{2013}\u{2212}]?\d{4}\b)
+		| (?:\b0[2378](?:[\s\-\u{2010}-\u{2013}\u{2212}]\d){8}\b)
+		| (?:\b04(?:[\s\-\u{2010}-\u{2013}\u{2212}]?\d){8}\b)
+		| (?:\b09(?:[\s\-\u{2010}-\u{2013}\u{2212}]?\d){8}\b)
+		| (?:\b1300(?:[\s\-\u{2010}-\u{2013}\u{2212}]?\d){6}\b)
+		| (?:\b1800(?:[\s\-\u{2010}-\u{2013}\u{2212}]?\d){6}\b)
+		| (?:\b13[\s\-\u{2010}-\u{2013}\u{2212}]\d{2}[\s\-\u{2010}-\u{2013}\u{2212}]?\d{2}\b)
+		| (?:\b13(?:[\s\-\u{2010}-\u{2013}\u{2212}]\d){4}\b)
+		| (?:\b180[\s\-\u{2010}-\u{2013}\u{2212}]\d{4}\b)
+		| (?:\b180(?:[\s\-\u{2010}-\u{2013}\u{2212}]\d){4}\b)
 		",
 		)
 		.expect("phone pattern")
@@ -1295,5 +1335,77 @@ mod australian_privacy_tests {
 				.iter()
 				.any(|h| h.kind == IdentifierKind::Abn)
 		);
+	}
+
+	#[test]
+	fn unicode_spaces_dashes_and_zero_width_characters_do_not_bypass_au_detectors() {
+		let nbsp_abn = "ABN 51\u{00A0}824\u{00A0}753\u{00A0}556";
+		let abn_hits = scan(nbsp_abn);
+		assert!(
+			abn_hits.iter().any(|h| h.kind == IdentifierKind::Abn
+				&& &nbsp_abn[h.start..h.end] == "51\u{00A0}824\u{00A0}753\u{00A0}556"),
+			"{abn_hits:?}"
+		);
+
+		let endash_tfn = "TF\u{200B}N 123\u{2013}456\u{2013}782";
+		assert!(
+			scan(endash_tfn)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Tfn && h.confidence == Confidence::Labelled)
+		);
+
+		let zwsp_tfn = "123\u{200B}456\u{200B}782";
+		let zwsp_hits = scan(zwsp_tfn);
+		assert!(
+			zwsp_hits
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Tfn && &zwsp_tfn[h.start..h.end] == zwsp_tfn),
+			"{zwsp_hits:?}"
+		);
+
+		let nbsp_medicare = "Medicare 2428\u{202F}7781\u{202F}3\u{202F}1";
+		assert!(
+			scan(nbsp_medicare)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Medicare)
+		);
+
+		let endash_bsb = "BSB 062\u{2013}000";
+		assert!(
+			scan(endash_bsb)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::Bsb && &endash_bsb[h.start..h.end] == "062\u{2013}000")
+		);
+
+		let nbsp_card = "Card 4111\u{00A0}1111\u{00A0}1111\u{00A0}1111";
+		assert!(
+			scan(nbsp_card)
+				.iter()
+				.any(|h| h.kind == IdentifierKind::PaymentCard)
+		);
+
+		let nbsp_ihi = "8003\u{00A0}6012\u{00A0}4002\u{00A0}5671";
+		assert!(scan(nbsp_ihi).iter().any(|h| h.kind == IdentifierKind::Ihi));
+
+		let endash_phone = "Call 02\u{2013}9123\u{2013}4567 or 0412\u{2011}345\u{2011}678";
+		assert_eq!(
+			scan(endash_phone)
+				.iter()
+				.filter(|h| h.kind == IdentifierKind::Phone)
+				.count(),
+			2
+		);
+
+		// Redaction over NBSP/zero-width spans slices valid UTF-8 boundaries cleanly.
+		let redacted = crate::dlp::inspect(
+			"Pay ABN 51\u{00A0}824\u{00A0}753\u{00A0}556 TFN 123\u{200B}456\u{200B}782",
+			&Default::default(),
+			&crate::dlp::default_rules(),
+			&[],
+			b"k",
+		);
+		assert!(!redacted.output.contains("824"));
+		assert!(!redacted.output.contains("456"));
+		assert!(redacted.output.contains("[redacted]"));
 	}
 }

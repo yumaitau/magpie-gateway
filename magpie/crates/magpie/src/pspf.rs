@@ -50,7 +50,8 @@ impl Marking {
 	}
 
 	pub fn parse(text: &str) -> Option<Self> {
-		let normalised = text
+		let cleaned: String = text.chars().filter(|ch| !is_invisible(*ch)).collect();
+		let normalised = cleaned
 			.split_whitespace()
 			.collect::<Vec<_>>()
 			.join(" ")
@@ -141,33 +142,84 @@ const MARKING_PATTERNS: &[(&str, Marking, bool)] = &[
 	("OFFICIAL", Marking::Official, false),
 ];
 
+fn is_invisible(ch: char) -> bool {
+	matches!(
+		ch,
+		'\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+	)
+}
+
+/// Strip invisible format characters and collapse Unicode whitespace runs into single
+/// ASCII spaces while preserving exact UTF-8 byte spans back into `text`.
+fn normalise_with_spans(text: &str) -> (String, Vec<(usize, usize)>) {
+	let mut norm = String::with_capacity(text.len());
+	let mut spans = Vec::with_capacity(text.len());
+	let mut chars = text.char_indices().peekable();
+	while let Some((start, ch)) = chars.next() {
+		if is_invisible(ch) {
+			continue;
+		}
+		if ch.is_whitespace() {
+			let mut end = start + ch.len_utf8();
+			while let Some(&(next_start, next_ch)) = chars.peek() {
+				if is_invisible(next_ch) || next_ch.is_whitespace() {
+					end = next_start + next_ch.len_utf8();
+					chars.next();
+				} else {
+					break;
+				}
+			}
+			norm.push(' ');
+			spans.push((start, end));
+		} else {
+			let end = start + ch.len_utf8();
+			norm.push(ch);
+			for _ in 0..ch.len_utf8() {
+				spans.push((start, end));
+			}
+		}
+	}
+	(norm, spans)
+}
+
 fn occupied(hits: &[MarkingHit], start: usize, end: usize) -> bool {
 	hits.iter().any(|hit| start < hit.end && end > hit.start)
 }
 
 pub fn scan_text(text: &str) -> ProtectiveMarking {
+	let (norm, spans) = normalise_with_spans(text);
 	let mut markings = Vec::new();
 	for (pattern, marking, variant) in MARKING_PATTERNS {
 		let mut from = 0;
-		while let Some(found) = text[from..].find(pattern) {
-			let start = from + found;
-			let end = start + pattern.len();
-			if boundary_ok(text, start, end) && !occupied(&markings, start, end) {
-				markings.push(MarkingHit {
-					marking: *marking,
-					start,
-					end,
-					spacing_variant: *variant,
-				});
+		while let Some(found) = norm[from..].find(pattern) {
+			let n_start = from + found;
+			let n_end = n_start + pattern.len();
+			if boundary_ok(&norm, n_start, n_end) {
+				let start = spans[n_start].0;
+				let end = spans[n_end - 1].1;
+				if !occupied(&markings, start, end) {
+					markings.push(MarkingHit {
+						marking: *marking,
+						start,
+						end,
+						spacing_variant: *variant,
+					});
+				}
 			}
-			from = end;
+			from = n_end;
 		}
 	}
 	markings.sort_by_key(|hit| hit.start);
+	let mut caveats = Vec::new();
+	for (caveat, _, _) in scan_caveat_spans_norm(&norm, &spans) {
+		if !caveats.contains(&caveat) {
+			caveats.push(caveat);
+		}
+	}
 	ProtectiveMarking {
 		markings,
-		caveats: scan_caveats(text),
-		info_markers: scan_info_markers(text),
+		caveats,
+		info_markers: scan_info_markers_norm(&norm),
 	}
 }
 
@@ -184,6 +236,11 @@ fn boundary_ok(text: &str, start: usize, end: usize) -> bool {
 }
 
 pub fn scan_caveat_spans(text: &str) -> Vec<(Caveat, usize, usize)> {
+	let (norm, spans) = normalise_with_spans(text);
+	scan_caveat_spans_norm(&norm, &spans)
+}
+
+fn scan_caveat_spans_norm(norm: &str, orig: &[(usize, usize)]) -> Vec<(Caveat, usize, usize)> {
 	static REL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 	let mut spans = Vec::new();
 	for (pattern, caveat) in [
@@ -193,34 +250,30 @@ pub fn scan_caveat_spans(text: &str) -> Vec<(Caveat, usize, usize)> {
 		("AGAO", Caveat::Agao),
 	] {
 		let mut from = 0;
-		while let Some(offset) = text[from..].find(pattern) {
-			let start = from + offset;
-			let end = start + pattern.len();
-			if boundary_ok(text, start, end) {
-				spans.push((caveat, start, end));
+		while let Some(offset) = norm[from..].find(pattern) {
+			let n_start = from + offset;
+			let n_end = n_start + pattern.len();
+			if boundary_ok(norm, n_start, n_end) {
+				spans.push((caveat, orig[n_start].0, orig[n_end - 1].1));
 			}
-			from = end;
+			from = n_end;
 		}
 	}
 	let rel = REL.get_or_init(|| regex::Regex::new(r"\bREL\b").expect("rel"));
-	for matched in rel.find_iter(text) {
-		spans.push((Caveat::Rel, matched.start(), matched.end()));
+	for matched in rel.find_iter(norm) {
+		if matched.start() < matched.end() {
+			spans.push((
+				Caveat::Rel,
+				orig[matched.start()].0,
+				orig[matched.end() - 1].1,
+			));
+		}
 	}
 	spans.sort_by_key(|(_, start, _)| *start);
 	spans
 }
 
-fn scan_caveats(text: &str) -> Vec<Caveat> {
-	let mut found = Vec::new();
-	for (caveat, _, _) in scan_caveat_spans(text) {
-		if !found.contains(&caveat) {
-			found.push(caveat);
-		}
-	}
-	found
-}
-
-fn scan_info_markers(text: &str) -> Vec<InfoMarker> {
+fn scan_info_markers_norm(norm: &str) -> Vec<InfoMarker> {
 	let mut found = Vec::new();
 	for (pattern, marker) in [
 		("Legal Privilege", InfoMarker::LegalPrivilege),
@@ -234,10 +287,10 @@ fn scan_info_markers(text: &str) -> Vec<InfoMarker> {
 			continue;
 		}
 		let mut from = 0;
-		while let Some(offset) = text[from..].find(pattern) {
+		while let Some(offset) = norm[from..].find(pattern) {
 			let start = from + offset;
 			let end = start + pattern.len();
-			if boundary_ok(text, start, end) {
+			if boundary_ok(norm, start, end) {
 				found.push(marker);
 				break;
 			}
@@ -430,6 +483,47 @@ mod tests {
 				(Caveat::Cabinet, "CABINET"),
 				(Caveat::Rel, "REL"),
 			]
+		);
+	}
+
+	#[test]
+	fn unicode_whitespace_and_zero_width_chars_do_not_bypass_pspf_markings_or_caveats() {
+		let nbsp_sens = "OFFICIAL:\u{00A0}Sensitive briefing";
+		let found = scan_text(nbsp_sens);
+		assert_eq!(found.highest(), Some(Marking::OfficialSensitive));
+		assert_eq!(
+			&nbsp_sens[found.markings[0].start..found.markings[0].end],
+			"OFFICIAL:\u{00A0}Sensitive"
+		);
+
+		let zwsp_prot = "PR\u{200B}OTECTED // CA\u{200B}BINET // EXCLUSIVE\u{00A0}FOR Ministers";
+		let found = scan_text(zwsp_prot);
+		assert_eq!(found.highest(), Some(Marking::Protected));
+		assert_eq!(
+			&zwsp_prot[found.markings[0].start..found.markings[0].end],
+			"PR\u{200B}OTECTED"
+		);
+		assert!(found.caveats.contains(&Caveat::Cabinet));
+		assert!(found.caveats.contains(&Caveat::ExclusiveFor));
+		let caveat_spans = scan_caveat_spans(zwsp_prot);
+		assert_eq!(
+			&zwsp_prot[caveat_spans[0].1..caveat_spans[0].2],
+			"CA\u{200B}BINET"
+		);
+		assert_eq!(
+			&zwsp_prot[caveat_spans[1].1..caveat_spans[1].2],
+			"EXCLUSIVE\u{00A0}FOR"
+		);
+
+		let top = scan_text("TOP\u{00A0}SECRET");
+		assert_eq!(top.highest(), Some(Marking::TopSecret));
+		assert_eq!(
+			Marking::parse("PR\u{200B}OTECTED"),
+			Some(Marking::Protected)
+		);
+		assert_eq!(
+			Marking::parse("OFFICIAL:\u{00A0}Sensitive"),
+			Some(Marking::OfficialSensitive)
 		);
 	}
 }
