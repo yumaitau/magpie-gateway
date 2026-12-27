@@ -6,6 +6,7 @@ Tests real network-isolated agent containers (`agent-pilot`, `agent-trial`,
 Portal container) to `mock-llm`, `notes` MCP backend, and `mock-siem`.
 """
 
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -573,13 +574,11 @@ def main():
     assert_true(pdf_bytes.startswith(b"%PDF-"), "Evidence PDF header valid")
 
     _, pack_json, _, _ = portal.req("GET", "/api/magpie/evidence-pack.json", expect_status=200)
-    digest = (
-        pack_json.get("sha256")
-        or (pack_json.get("integrity") or {}).get("sha256")
-        or (pack_json.get("manifest") or {}).get("sha256")
-        or ""
-    )
-    assert_true(len(digest) == 64 or "sha256" in json.dumps(pack_json).lower(), f"Evidence pack SHA-256 digest missing: {pack_json.keys()}")
+    digest = (pack_json or {}).get("sha256", "")
+    assert_true(len(digest) == 64, f"Evidence pack SHA-256 digest missing: {pack_json.keys()}")
+    canonical_pack = json.dumps(pack_json["pack"], indent=2, sort_keys=True, ensure_ascii=False)
+    computed_digest = hashlib.sha256(canonical_pack.encode("utf-8")).hexdigest()
+    assert_eq(computed_digest, digest, "Evidence pack SHA-256 digest matches canonical pack JSON")
     ok(
         f"Live Evidence Pack verified: requests={total_req}, "
         f"blocks={blocked}, dlpHits={dlp_hits}, "

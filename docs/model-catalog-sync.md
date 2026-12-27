@@ -60,7 +60,7 @@ obtain a device credential locally, test the client and explain rollback.
 The rollout guide describes a central gateway, versioned client settings,
 separate device/user credentials, a pilot for each OS/client, managed distribution,
 verification, rotation and rollback. It is a setup aid and rollout plan, not a
-fleet enrollment service or a prebuilt Jamf/Intune/Ansible package. Packaging must
+fleet enrolment service or a prebuilt Jamf/Intune/Ansible package. Packaging must
 use the organisation's actual endpoint platform and supported client versions.
 
 ## Model-picker audit

@@ -264,8 +264,9 @@ pretend the database is a WORM device.
 Sinks build the request body for OTLP logs, Microsoft Sentinel Logs
 Ingestion, Splunk HEC, an OCSF object for S3 or Security Lake, and an
 RFC 5424 syslog line. Tests check the payload shape against a local
-recorder. The portal delivers OTLP logs; the other bodies are not yet
-sent anywhere. See [Audit export with OpenTelemetry](audit-otel.md).
+recorder. The portal delivers environment-configured OTLP logs and
+UI-configured Sentinel, OTLP, Splunk HEC and HTTP Syslog sinks; OCSF
+remains a payload builder only. See [Audit export with OpenTelemetry](audit-otel.md).
 
 Detection content in `detections/` is written for this schema. The
 public pack at `yumaitau/ai-agent-threat-detection` does not contain a

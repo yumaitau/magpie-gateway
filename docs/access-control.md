@@ -33,8 +33,9 @@ No group match means no portal access; there is no implicit Viewer fallback.
 Membership uses the stable user ID rather than an editable email address.
 Creating a role or group does not create credentials. Authentication remains
 with the configured identity provider; the existing local administrator is
-reserved for recovery. The SCIM example directory is separate from portal
-access groups; use the verified sign-in group claims for IdP assignments.
+reserved for recovery. SCIM 2.0 users and groups persist in SQLite and SCIM
+groups can be mapped onto portal access groups in **Identity & Entra ID**
+(`/ui/identity`); IdP sign-in group claims continue to govern OIDC sessions.
 
 Role grants and local group membership are evaluated on every action, so
 changes apply to active sessions. Changed IdP claims require a new sign-in.

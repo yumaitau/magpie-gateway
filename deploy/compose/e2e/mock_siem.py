@@ -50,7 +50,17 @@ class Handler(BaseHTTPRequestHandler):
                 EVENTS.clear()
             self._send_json(200, {"reset": True})
             return
-        length = int(self.headers.get("content-length", "0"))
+        try:
+            length = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if length < 0:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if length > 4_194_304:
+            self._send_json(413, {"error": "payload too large"})
+            return
         raw = self.rfile.read(length) if length else b""
         text = raw.decode("utf-8", errors="replace")
         try:

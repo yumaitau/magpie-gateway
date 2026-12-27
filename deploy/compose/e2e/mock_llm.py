@@ -58,7 +58,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/")
-        length = int(self.headers.get("content-length", "0"))
+        try:
+            length = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if length < 0:
+            self._send_json(400, {"error": "invalid content-length"})
+            return
+        if length > 1_048_576:
+            self._send_json(413, {"error": "payload too large"})
+            return
         raw = self.rfile.read(length) if length else b"{}"
         if path == "/reset":
             with LOCK:
@@ -70,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             req = json.loads(raw.decode("utf-8") or "{}")
-        except json.JSONDecodeError:
+        except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "invalid json"})
             return
 

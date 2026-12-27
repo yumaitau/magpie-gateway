@@ -177,7 +177,7 @@ In the browser, click **Australian privacy (DLP)** (`/ui/dlp-tuning`) and then *
 ![Live Decision Audit showing real blocked and observed events from containerised agents](../screenshots/demo/demo-04-audit-live-blocks.png)
 
 **What to say:**
-> "Every Australian identifier (TFN, ABN, ACN, Medicare, BSB, Australian phone/passport, plus API keys and private keys) is validated with real checksums, not crude regexes. And right here in Decision Audit you can see Alice's blocked call next to Bob's observed call, complete with exact cohort source and timestamps."
+> "Australian identifiers such as ABN, ACN, Medicare, IHI, payment cards and passport MRZ are validated with published checksums, while TFN, BSB, Australian phone, licence and printed passport detectors use context and format heuristics alongside secret scanning. Right here in Decision Audit you can see Alice's blocked call next to Bob's observed call, complete with exact cohort source and timestamps."
 
 ---
 
