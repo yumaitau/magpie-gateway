@@ -325,15 +325,16 @@ pub fn inspect(
 			replacement,
 		});
 	}
-	for caveat in text_markings.caveats {
-		spans.push(Span {
-			start: 0,
-			end: 0,
-			kind: HitKind::Caveat,
-			action: action_for(&rules, HitKind::Caveat),
-			note: caveat.as_str().to_string(),
-			replacement: caveat.as_str().to_string(),
-		});
+	for (caveat, start, end) in pspf::scan_caveat_spans(text) {
+		spans.push(span_from_slice(
+			text,
+			start,
+			end,
+			HitKind::Caveat,
+			action_for(&rules, HitKind::Caveat),
+			caveat.as_str(),
+			token_key,
+		));
 	}
 	for caveat in meta_markings.caveats {
 		let note = caveat.as_str();
@@ -920,5 +921,35 @@ mod overlap_privacy_tests {
 		assert_eq!(blocked.action, Action::Block);
 		assert!(blocked.output.is_empty());
 		assert!(blocked.hits.iter().any(|h| h.kind == HitKind::Caveat));
+	}
+
+	#[test]
+	fn text_caveats_are_redacted_with_exact_spans_when_configured() {
+		let mut rules = default_rules();
+		rules
+			.iter_mut()
+			.find(|r| r.kind == HitKind::Caveat)
+			.unwrap()
+			.action = Action::Redact;
+		let outcome = inspect(
+			"Briefing AUSTEO and CABINET note",
+			&Default::default(),
+			&rules,
+			&[],
+			b"k",
+		);
+		assert_eq!(outcome.action, Action::Redact);
+		assert_eq!(outcome.output, "Briefing [redacted] and [redacted] note");
+		let caveat_hits: Vec<_> = outcome
+			.hits
+			.iter()
+			.filter(|h| h.kind == HitKind::Caveat)
+			.collect();
+		assert_eq!(caveat_hits.len(), 2);
+		assert!(
+			caveat_hits
+				.iter()
+				.all(|h| h.preview == "[redacted]" && h.end > h.start)
+		);
 	}
 }

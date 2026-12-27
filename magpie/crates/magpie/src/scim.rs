@@ -173,7 +173,13 @@ impl Directory {
 			.to_string();
 		match body.get("members") {
 			None | Some(Value::Null) => body["members"] = json!([]),
-			Some(Value::Array(_)) => {},
+			Some(Value::Array(arr)) => {
+				if arr.iter().any(|item| !item.is_object()) {
+					return Err(Error::Msg(
+						"Every SCIM group member entry must be an object.".into(),
+					));
+				}
+			},
 			Some(_) => {
 				return Err(Error::Msg("SCIM group members must be a list.".into()));
 			},
@@ -244,15 +250,23 @@ impl Directory {
 }
 
 fn parse_eq_filter(filter: &str) -> Option<(&str, &str)> {
-	let filter = filter.trim();
-	let mut parts = filter.splitn(3, char::is_whitespace);
-	let attr = parts.next()?;
-	let op = parts.next()?;
-	let raw_val = parts.next()?;
+	let mut filter = filter.trim();
+	while filter.starts_with('(') && filter.ends_with(')') && filter.len() >= 2 {
+		filter = filter[1..filter.len() - 1].trim();
+	}
+	let (attr, rest) = filter.split_once(char::is_whitespace)?;
+	let rest = rest.trim_start();
+	let (op, raw_val) = rest.split_once(char::is_whitespace)?;
 	if !op.eq_ignore_ascii_case("eq") {
 		return None;
 	}
-	Some((attr, raw_val.trim().trim_matches('"')))
+	let val = raw_val.trim();
+	let val = val
+		.strip_prefix('"')
+		.and_then(|v| v.strip_suffix('"'))
+		.or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+		.unwrap_or(val);
+	Some((attr, val))
 }
 
 fn filter_matches(user: &Value, filter: Option<&str>) -> bool {
@@ -349,8 +363,9 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 			.and_then(|value| value.as_str())
 			.unwrap_or("")
 			.trim();
+		let path_lower = path.to_ascii_lowercase();
 		let value = operation.get("value").cloned().unwrap_or(Value::Null);
-		match (op.as_str(), path, kind) {
+		match (op.as_str(), path_lower.as_str(), kind) {
 			("replace" | "add", "", _) => {
 				let Some(map) = value.as_object() else {
 					return Err(Error::Msg(
@@ -358,21 +373,27 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 					));
 				};
 				for (key, val) in map {
-					match (key.as_str(), kind) {
+					match (key.to_ascii_lowercase().as_str(), kind) {
 						("active", PatchTarget::User) => {
 							target["active"] = json!(coerce_bool(val)?);
 						},
-						("userName", PatchTarget::User) => {
+						("username", PatchTarget::User) => {
 							let Some(text) = val.as_str() else {
 								return Err(Error::Msg("SCIM userName must be a string.".into()));
 							};
 							target["userName"] = json!(text);
 						},
-						("displayName" | "externalId", _) => {
+						("displayname", _) => {
 							let Some(text) = val.as_str() else {
-								return Err(Error::Msg(format!("SCIM {key} must be a string.")));
+								return Err(Error::Msg("SCIM displayName must be a string.".into()));
 							};
-							target[key] = json!(text);
+							target["displayName"] = json!(text);
+						},
+						("externalid", _) => {
+							let Some(text) = val.as_str() else {
+								return Err(Error::Msg("SCIM externalId must be a string.".into()));
+							};
+							target["externalId"] = json!(text);
 						},
 						_ => {
 							return Err(Error::Msg(format!(
@@ -385,19 +406,19 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 			("replace" | "add", "active", PatchTarget::User) => {
 				target["active"] = json!(coerce_bool(&value)?);
 			},
-			("replace" | "add", "displayName", _) => {
+			("replace" | "add", "displayname", _) => {
 				let Some(text) = value.as_str() else {
 					return Err(Error::Msg("SCIM displayName must be a string.".into()));
 				};
 				target["displayName"] = json!(text);
 			},
-			("replace" | "add", "userName", PatchTarget::User) => {
+			("replace" | "add", "username", PatchTarget::User) => {
 				let Some(text) = value.as_str() else {
 					return Err(Error::Msg("SCIM userName must be a string.".into()));
 				};
 				target["userName"] = json!(text);
 			},
-			("replace" | "add", "externalId", _) => {
+			("replace" | "add", "externalid", _) => {
 				let Some(text) = value.as_str() else {
 					return Err(Error::Msg("SCIM externalId must be a string.".into()));
 				};
@@ -477,11 +498,11 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 					));
 				}
 			},
-			("remove", path, PatchTarget::Group)
-				if path.starts_with("members[") && path.ends_with(']') =>
+			("remove", filter_path, PatchTarget::Group)
+				if filter_path.starts_with("members[") && filter_path.ends_with(']') =>
 			{
 				let inner = path["members[".len()..path.len() - 1].trim();
-				let Some((attr, raw_wanted)) = parse_eq_filter(inner) else {
+				let Some((attr, wanted)) = parse_eq_filter(inner) else {
 					return Err(Error::Msg(format!(
 						"Unsupported SCIM patch {op} on {path}."
 					)));
@@ -491,7 +512,6 @@ fn apply_patch(target: &mut Value, patch: &Value, kind: PatchTarget) -> Result<(
 						"Unsupported SCIM patch {op} on {path}."
 					)));
 				}
-				let wanted = raw_wanted.trim_matches('\'');
 				if let Some(list) = target.get_mut("members").and_then(Value::as_array_mut) {
 					list.retain(|member| member.get("value").and_then(Value::as_str) != Some(wanted));
 				}
@@ -602,6 +622,13 @@ impl Store {
 			let matches_email = !user_name.is_empty() && user.email.eq_ignore_ascii_case(user_name);
 			let matches_sub = !external_id.is_empty() && user.subject == external_id;
 			if !matches_email && !matches_sub {
+				continue;
+			}
+			// Never allow SCIM provisioning to disable or revoke the local recovery administrator.
+			if self
+				.local_account(&user.subject)?
+				.is_some_and(|a| a.recovery)
+			{
 				continue;
 			}
 			let should_disable = !active;
@@ -850,5 +877,93 @@ mod tests {
 				)
 				.is_err()
 		);
+		assert!(
+			dir
+				.create_group(json!({"displayName": "Bad Members", "members": ["not-an-object"]}))
+				.is_err()
+		);
+	}
+
+	#[test]
+	fn scim_filters_support_parens_extra_spaces_case_insensitive_patch_and_protect_recovery() {
+		let mut dir = Directory::default();
+		let u = dir
+			.create_user(json!({"userName": "casey@example.gov.au", "displayName": "Casey"}))
+			.unwrap();
+		let uid = u["id"].as_str().unwrap().to_string();
+		assert_eq!(
+			dir.list_users(
+				Some(" ( userName   EQ   \"casey@example.gov.au\" ) "),
+				1,
+				10
+			)["totalResults"],
+			1
+		);
+		// RFC 7644 case-insensitive PATCH paths and pathless attributes.
+		let patched = dir
+			.patch_user(
+				&uid,
+				&json!({"Operations": [
+					{"op": "Replace", "path": "Active", "value": false},
+					{"op": "Replace", "path": "DisplayName", "value": "Casey Updated"},
+					{"op": "Add", "value": {"ExternalId": "ext-99"}}
+				]}),
+			)
+			.unwrap();
+		assert_eq!(patched["active"], false);
+		assert_eq!(patched["displayName"], "Casey Updated");
+		assert_eq!(patched["externalId"], "ext-99");
+
+		let g = dir
+			.create_group(json!({"displayName": "Ops", "members": [{"value": "u1"}, {"value": "u2"}]}))
+			.unwrap();
+		let gid = g["id"].as_str().unwrap().to_string();
+		dir
+			.patch_group(
+				&gid,
+				&json!({"Operations": [{"op": "Remove", "path": "Members[VALUE   eq   \"u1\"]"}]}),
+			)
+			.unwrap();
+		assert_eq!(
+			dir.get_group(&gid).unwrap()["members"]
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+
+		// SCIM deactivation must never disable or revoke sessions of the local recovery administrator.
+		let store = Store::open_memory().unwrap();
+		store
+			.remember_portal_user(&crate::rbac::PortalUser {
+				subject: "admin".into(),
+				name: "Administrator".into(),
+				email: "admin@local.invalid".into(),
+				last_login: String::new(),
+				disabled: false,
+			})
+			.unwrap();
+		store
+			.bootstrap_local_account(&crate::accounts::LocalAccount {
+				subject: "admin".into(),
+				login: "admin".into(),
+				name: "Administrator".into(),
+				email: "admin@local.invalid".into(),
+				password_hash: "hash".into(),
+				recovery: true,
+			})
+			.unwrap();
+		store
+			.put_session("sess-admin", "admin", "{}", "2099-01-01T00:00:00Z")
+			.unwrap();
+		let affected = store
+			.sync_scim_user_lifecycle(
+				&json!({"userName": "admin@local.invalid", "externalId": "admin", "active": false}),
+				true,
+			)
+			.unwrap();
+		assert_eq!(affected, 0);
+		assert!(!store.portal_user("admin").unwrap().unwrap().disabled);
+		assert!(store.get_session("sess-admin").unwrap().is_some());
 	}
 }

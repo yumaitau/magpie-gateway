@@ -50,7 +50,11 @@ impl Marking {
 	}
 
 	pub fn parse(text: &str) -> Option<Self> {
-		let normalised = text.trim().to_ascii_uppercase();
+		let normalised = text
+			.split_whitespace()
+			.collect::<Vec<_>>()
+			.join(" ")
+			.to_ascii_uppercase();
 		match normalised.as_str() {
 			"UNOFFICIAL" => Some(Self::Unofficial),
 			"OFFICIAL" => Some(Self::Official),
@@ -179,9 +183,9 @@ fn boundary_ok(text: &str, start: usize, end: usize) -> bool {
 	before && after
 }
 
-fn scan_caveats(text: &str) -> Vec<Caveat> {
+pub fn scan_caveat_spans(text: &str) -> Vec<(Caveat, usize, usize)> {
 	static REL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-	let mut found = Vec::new();
+	let mut spans = Vec::new();
 	for (pattern, caveat) in [
 		("EXCLUSIVE FOR", Caveat::ExclusiveFor),
 		("CABINET", Caveat::Cabinet),
@@ -193,15 +197,25 @@ fn scan_caveats(text: &str) -> Vec<Caveat> {
 			let start = from + offset;
 			let end = start + pattern.len();
 			if boundary_ok(text, start, end) {
-				found.push(caveat);
-				break;
+				spans.push((caveat, start, end));
 			}
 			from = end;
 		}
 	}
 	let rel = REL.get_or_init(|| regex::Regex::new(r"\bREL\b").expect("rel"));
-	if rel.is_match(text) {
-		found.push(Caveat::Rel);
+	for matched in rel.find_iter(text) {
+		spans.push((Caveat::Rel, matched.start(), matched.end()));
+	}
+	spans.sort_by_key(|(_, start, _)| *start);
+	spans
+}
+
+fn scan_caveats(text: &str) -> Vec<Caveat> {
+	let mut found = Vec::new();
+	for (caveat, _, _) in scan_caveat_spans(text) {
+		if !found.contains(&caveat) {
+			found.push(caveat);
+		}
 	}
 	found
 }
@@ -247,7 +261,6 @@ pub fn scan_metadata(metadata: &std::collections::BTreeMap<String, String>) -> P
 		{
 			let upper = value.to_ascii_uppercase();
 			let scanned = scan_text(&upper);
-			let info = scan_info_markers(value);
 			if let Some(marking) = Marking::parse(value) {
 				combined.markings.push(MarkingHit {
 					marking,
@@ -263,7 +276,7 @@ pub fn scan_metadata(metadata: &std::collections::BTreeMap<String, String>) -> P
 					combined.caveats.push(caveat);
 				}
 			}
-			for marker in info {
+			for marker in scanned.info_markers {
 				if !combined.info_markers.contains(&marker) {
 					combined.info_markers.push(marker);
 				}
@@ -388,5 +401,35 @@ mod tests {
 		assert!(found.markings[0].spacing_variant);
 		assert!(found.info_markers.contains(&InfoMarker::PersonalPrivacy));
 		assert!(found.info_markers.contains(&InfoMarker::LegalPrivilege));
+	}
+
+	#[test]
+	fn parse_handles_extra_whitespace_and_metadata_detects_lowercase_info_markers() {
+		assert_eq!(
+			Marking::parse("  OFFICIAL:   Sensitive  "),
+			Some(Marking::OfficialSensitive)
+		);
+		assert_eq!(Marking::parse("TOP   SECRET"), Some(Marking::TopSecret));
+
+		let mut metadata = std::collections::BTreeMap::new();
+		metadata.insert(
+			"x-magpie-caveat".into(),
+			"personal privacy // legal privilege".into(),
+		);
+		let found = scan_metadata(&metadata);
+		assert!(found.info_markers.contains(&InfoMarker::PersonalPrivacy));
+		assert!(found.info_markers.contains(&InfoMarker::LegalPrivilege));
+
+		let text = "PROTECTED//AUSTEO and CABINET (REL AUS)";
+		let spans = scan_caveat_spans(text);
+		let sliced: Vec<(Caveat, &str)> = spans.iter().map(|&(c, s, e)| (c, &text[s..e])).collect();
+		assert_eq!(
+			sliced,
+			vec![
+				(Caveat::Austeo, "AUSTEO"),
+				(Caveat::Cabinet, "CABINET"),
+				(Caveat::Rel, "REL"),
+			]
+		);
 	}
 }
