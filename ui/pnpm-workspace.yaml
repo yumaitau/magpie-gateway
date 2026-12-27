@@ -6,10 +6,11 @@ savePrefix: '='
 # Network-restricted environments should warn and use the installed version.
 pmOnFail: warn
 
-# Monaco, Ajv, TanStack Router and PostCSS currently resolve vulnerable transitive releases.
+# Monaco, Ajv, Recharts, TanStack Router and PostCSS currently resolve vulnerable transitive releases.
 overrides:
-  ajv>fast-uri: 3.1.8
-  monaco-editor>dompurify: 3.4.17
-  seroval: 1.6.8
-  seroval-plugins: 1.6.8
+  ajv>fast-uri: 3.1.9
+  es-toolkit: 1.54.0
+  monaco-editor>dompurify: 3.5.2
+  seroval: 1.6.12
+  seroval-plugins: 1.6.12
   source-map-js: 1.2.2
