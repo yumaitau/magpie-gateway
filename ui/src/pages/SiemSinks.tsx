@@ -79,6 +79,8 @@ export function SiemSinksPage() {
 			setSecret('');
 			setEndpoint('');
 			setDcrImmutableId('');
+			setTenantId('');
+			setClientId('');
 			await queryClient.invalidateQueries({ queryKey: ['magpie-sinks'] });
 			setNotice(`Saved SIEM sink "${name}". Delivery starts from new audit events.`);
 		} catch (err) {
@@ -189,7 +191,7 @@ export function SiemSinksPage() {
 				<div className="cc-panel-head">
 					<h2>Configured SIEM sinks ({data.sinks.length})</h2>
 					<p className="muted-copy">
-						Each sink tracks its own export cursor, retries transient HTTP 429/5xx failures
+						Each sink tracks its own export cursor, retries transient HTTP 408/429/5xx failures
 						automatically, and keeps secrets write-only.
 					</p>
 				</div>

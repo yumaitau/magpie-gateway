@@ -103,7 +103,8 @@ export function ControlCentrePage() {
 	const queryClient = useQueryClient();
 	const query = useQuery<ControlCentreData>({
 		queryKey: ['magpie-control-centre'],
-		queryFn: () => magpieApi<ControlCentreData>('/api/magpie/control-centre')
+		queryFn: () => magpieApi<ControlCentreData>('/api/magpie/control-centre'),
+		refetchOnWindowFocus: false
 	});
 
 	const [selectedPresetId, setSelectedPresetId] = useState<string>('');

@@ -57,7 +57,9 @@ export function MagpieGovernancePage() {
 	const [error, setError] = useState('');
 	const [busy, setBusy] = useState(false);
 	const inFlight = useRef(false);
+	const requestSeq = useRef(0);
 	const load = useCallback(async (url: string, init?: RequestInit) => {
+		const seq = ++requestSeq.current;
 		setError('');
 		setBusy(true);
 		try {
@@ -66,6 +68,7 @@ export function MagpieGovernancePage() {
 				headers: { ...init?.headers, 'X-Magpie-View': '1' },
 				credentials: 'same-origin'
 			});
+			if (seq !== requestSeq.current) return;
 			if (new URL(response.url || url, location.origin).pathname.includes('/login')) {
 				location.assign('/ui/login');
 				return;
@@ -74,16 +77,20 @@ export function MagpieGovernancePage() {
 			if (!(response.headers.get('content-type') || '').includes('application/json'))
 				throw new Error('Unexpected response. Reload and try again.');
 			const result = await response.json();
+			if (seq !== requestSeq.current) return;
 			setView({
 				title: result.title,
 				body: nativeMarkup(result.body)
 			});
 			window.dispatchEvent(new Event('magpie-settings-changed'));
 		} catch (e) {
+			if (seq !== requestSeq.current) return;
 			setError(e instanceof Error ? e.message : 'Request failed');
 		} finally {
-			setBusy(false);
-			inFlight.current = false;
+			if (seq === requestSeq.current) {
+				setBusy(false);
+				inFlight.current = false;
+			}
 		}
 	}, []);
 	useEffect(() => {
