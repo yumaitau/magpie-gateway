@@ -90,17 +90,21 @@ export function EvidencePackPage() {
 				title="Compliance & Evidence Pack"
 				description="Live operational evidence aggregated directly from immutable gateway audit records for ASD ISM September 2026, Essential Eight, PSPF, and DTA Responsible AI 2.0."
 				actions={
-					!invalidRange && data?.canExport ? (
+					!invalidRange && (data?.canExport || data?.canExportPolicy) ? (
 						<div className="control-centre-header-actions">
-							<a className="button primary" href={`/api/magpie/evidence-pack.json${qs}`}>
-								Download signed bundle (JSON + SHA-256)
-							</a>
-							<a className="button" href={`/api/magpie/evidence.pdf${qs}`}>
-								Download PDF
-							</a>
-							<a className="button" href={`/api/magpie/evidence.csv${qs}`}>
-								Download CSV
-							</a>
+							{data.canExport ? (
+								<>
+									<a className="button primary" href={`/api/magpie/evidence-pack.json${qs}`}>
+										Download signed bundle (JSON + SHA-256)
+									</a>
+									<a className="button" href={`/api/magpie/evidence.pdf${qs}`}>
+										Download PDF
+									</a>
+									<a className="button" href={`/api/magpie/evidence.csv${qs}`}>
+										Download CSV
+									</a>
+								</>
+							) : null}
 							{data.canExportPolicy ? (
 								<a className="button" href="/use-cases.csv">
 									AI Use-Case Register (CSV)

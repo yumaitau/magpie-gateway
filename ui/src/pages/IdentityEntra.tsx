@@ -38,7 +38,18 @@ type IdentityData = {
 	roles: { id: string; name: string }[];
 	appRoles: { value: string; name: string; description: string }[];
 	canManageAccess: boolean;
+	canChangeEnforcement?: boolean;
 };
+
+function psSingleQuote(value: string): string {
+	// Strip ASCII control characters so a malformed URL cannot break lines or inject PowerShell commands.
+	let clean = '';
+	for (const ch of value) {
+		const code = ch.charCodeAt(0);
+		if (code >= 0x20 && code !== 0x7f) clean += ch;
+	}
+	return `'${clean.replace(/'/g, "''")}'`;
+}
 
 type OidcTestResult = {
 	ok: boolean;
@@ -162,20 +173,26 @@ export function IdentityEntraPage() {
 	}
 
 	const data = query.data;
+	const canChangeEnforcement = data.canManageAccess && data.canChangeEnforcement !== false;
 	const defaultRoleId = data.roles.some(r => r.id === 'viewer')
 		? 'viewer'
 		: (data.roles[0]?.id ?? 'viewer');
+	const safePublicUrl = psSingleQuote(data.publicUrl);
+	const safeRedirectUri = psSingleQuote(data.redirectUri);
+	const safeScimUrl = psSingleQuote(data.scimUrl);
 	const entraScript = `# Register Magpie Gateway in Microsoft Entra ID (PowerShell / Azure CLI)
-$DisplayName = "Magpie Gateway"
-$RedirectUri = "${data.redirectUri}"
+$DisplayName = 'Magpie Gateway'
+$RedirectUri = ${safeRedirectUri}
+$PublicUrl = ${safePublicUrl}
+$ScimUrl = ${safeScimUrl}
 $App = az ad app create --display-name $DisplayName --web-redirect-uris $RedirectUri --sign-in-audience AzureADMyOrg | ConvertFrom-Json
 az ad sp create --id $App.appId | Out-Null
 Write-Host "MAGPIE_ENTRA_TENANT_ID=$((az account show --query tenantId -o tsv))"
 Write-Host "MAGPIE_OIDC_CLIENT_ID=$($App.appId)"
-Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
-# Configure SCIM Provisioning in Entra Enterprise Applications:
-# Tenant URL:   ${data.scimUrl}
-# Secret Token: (generate below in Magpie Identity & Microsoft Entra)`;
+Write-Host "MAGPIE_PUBLIC_URL=$PublicUrl"
+Write-Host "SCIM Tenant URL: $ScimUrl"
+# Configure SCIM Provisioning in Entra Enterprise Applications using the Tenant URL above
+# and generate the Secret Token below in Magpie Identity & Microsoft Entra.`;
 
 	return (
 		<div className="page-stack control-centre-page">
@@ -358,6 +375,9 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 							<button type="button" className="button" onClick={() => void handleCopyScimToken()}>
 								Copy token
 							</button>
+							<button type="button" className="button" onClick={() => setNewScimToken('')}>
+								Hide token
+							</button>
 						</div>
 					</div>
 				) : null}
@@ -409,8 +429,13 @@ Write-Host "MAGPIE_PUBLIC_URL=${data.publicUrl}"
 										<td>
 											<select
 												aria-label={`Enforcement mode for ${group.displayName}`}
-												disabled={!data.canManageAccess}
-												value={mapMode[group.id] || 'follow'}
+												disabled={!canChangeEnforcement}
+												title={
+													!canChangeEnforcement && data.canManageAccess
+														? 'Requires the Change enforcement mode permission.'
+														: undefined
+												}
+												value={canChangeEnforcement ? mapMode[group.id] || 'follow' : 'follow'}
 												onChange={e =>
 													setMapMode(prev => ({ ...prev, [group.id]: e.target.value }))
 												}
