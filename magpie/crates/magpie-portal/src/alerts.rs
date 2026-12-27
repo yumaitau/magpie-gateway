@@ -199,8 +199,8 @@ fn validate(d: &Destination) -> Result<(), &'static str> {
 			return Err("Webhook URLs must use HTTPS, with no embedded login or fragment.");
 		}
 	}
-	if d.bearer.chars().any(char::is_control) {
-		return Err("Bearer tokens cannot contain control characters.");
+	if d.bearer.len() > 8192 || d.bearer.chars().any(|c| c.is_control() || !c.is_ascii()) {
+		return Err("Bearer tokens must be valid printable ASCII (up to 8192 characters).");
 	}
 	Ok(())
 }
@@ -685,6 +685,18 @@ mod tests {
 		mail.smtp_username = "user".into();
 		mail.name = "Bad\x07Name".into();
 		assert!(validate(&mail).is_err());
+
+		let mut hook = Destination {
+			name: "Hook".into(),
+			trigger: "security".into(),
+			kind: "webhook".into(),
+			url: "https://example.gov.au/hook".into(),
+			bearer: "bad-non-ascii-£".into(),
+			..Default::default()
+		};
+		assert!(validate(&hook).is_err());
+		hook.bearer = "valid-ascii-token".into();
+		assert!(validate(&hook).is_ok());
 	}
 	#[tokio::test]
 	async fn delivery_reports_http_failure_without_leaking_url() {

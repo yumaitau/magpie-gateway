@@ -71,56 +71,135 @@ async fn deliver_all(state: &AppState) -> Result<(), String> {
 	Ok(())
 }
 
+fn managed_identity_request(
+	identity_endpoint: Option<&str>,
+	identity_header: Option<&str>,
+	sink_client_id: &str,
+	env_client_id: Option<&str>,
+) -> Result<(String, &'static str, String), (bool, String)> {
+	let client_id = {
+		let explicit = sink_client_id.trim();
+		if !explicit.is_empty() {
+			explicit
+		} else {
+			env_client_id.map(str::trim).unwrap_or("")
+		}
+	};
+	if let Some(raw_endpoint) = identity_endpoint.map(str::trim).filter(|v| !v.is_empty()) {
+		let secret_header = identity_header
+			.map(str::trim)
+			.filter(|v| !v.is_empty())
+			.ok_or_else(|| {
+				(
+					false,
+					"Azure Managed Identity IDENTITY_ENDPOINT is set without IDENTITY_HEADER.".to_string(),
+				)
+			})?;
+		let mut url = validate_http_url(raw_endpoint).map_err(|_| {
+			(
+				false,
+				"Azure Managed Identity IDENTITY_ENDPOINT is not a valid HTTP URL.".to_string(),
+			)
+		})?;
+		{
+			let mut pairs = url.query_pairs_mut();
+			pairs.append_pair("api-version", "2019-08-01");
+			pairs.append_pair("resource", "https://monitor.azure.com/");
+			if !client_id.is_empty() {
+				pairs.append_pair("client_id", client_id);
+			}
+		}
+		return Ok((
+			url.to_string(),
+			"X-IDENTITY-HEADER",
+			secret_header.to_string(),
+		));
+	}
+
+	let mut url =
+		reqwest::Url::parse("http://169.254.169.254/metadata/identity/oauth2/token").expect("imds url");
+	{
+		let mut pairs = url.query_pairs_mut();
+		pairs.append_pair("api-version", "2018-02-01");
+		pairs.append_pair("resource", "https://monitor.azure.com/");
+		if !client_id.is_empty() {
+			pairs.append_pair("client_id", client_id);
+		}
+	}
+	Ok((url.to_string(), "Metadata", "true".to_string()))
+}
+
+async fn fetch_managed_identity_token(
+	client: &reqwest::Client,
+	identity_endpoint: Option<&str>,
+	identity_header: Option<&str>,
+	sink_client_id: &str,
+	env_client_id: Option<&str>,
+) -> Result<String, (bool, String)> {
+	let (url, header_name, header_value) = managed_identity_request(
+		identity_endpoint,
+		identity_header,
+		sink_client_id,
+		env_client_id,
+	)?;
+	let resp = client
+		.get(&url)
+		.header(header_name, header_value)
+		.timeout(Duration::from_secs(8))
+		.send()
+		.await
+		.map_err(|_| {
+			(
+				true,
+				"Azure Managed Identity endpoint unreachable.".to_string(),
+			)
+		})?;
+	if !resp.status().is_success() {
+		return Err((
+			true,
+			format!(
+				"Managed Identity token returned HTTP {}",
+				resp.status().as_u16()
+			),
+		));
+	}
+	let bytes = crate::read_body_limited(resp, 256 * 1024)
+		.await
+		.map_err(|_| {
+			(
+				true,
+				"Managed Identity token response unreadable.".to_string(),
+			)
+		})?;
+	let body: Value = serde_json::from_slice(&bytes)
+		.map_err(|_| (true, "Invalid Managed Identity token JSON.".to_string()))?;
+	body["access_token"]
+		.as_str()
+		.map(str::to_string)
+		.ok_or_else(|| {
+			(
+				true,
+				"Managed Identity response missing access_token.".to_string(),
+			)
+		})
+}
+
 async fn acquire_sentinel_token(
 	client: &reqwest::Client,
 	sink: &AuditSink,
 ) -> Result<String, (bool, String)> {
 	if sink.auth_mode == "managed-identity" {
-		let mut url = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://monitor.azure.com/".to_string();
-		if !sink.client_id.trim().is_empty() {
-			url.push_str("&client_id=");
-			url.push_str(sink.client_id.trim());
-		}
-		let resp = client
-			.get(&url)
-			.header("Metadata", "true")
-			.timeout(Duration::from_secs(8))
-			.send()
-			.await
-			.map_err(|_| {
-				(
-					true,
-					"Azure Managed Identity endpoint (IMDS) unreachable.".to_string(),
-				)
-			})?;
-		if !resp.status().is_success() {
-			return Err((
-				true,
-				format!(
-					"Managed Identity token returned HTTP {}",
-					resp.status().as_u16()
-				),
-			));
-		}
-		let bytes = crate::read_body_limited(resp, 256 * 1024)
-			.await
-			.map_err(|_| {
-				(
-					true,
-					"Managed Identity token response unreadable.".to_string(),
-				)
-			})?;
-		let body: Value = serde_json::from_slice(&bytes)
-			.map_err(|_| (true, "Invalid Managed Identity token JSON.".to_string()))?;
-		return body["access_token"]
-			.as_str()
-			.map(str::to_string)
-			.ok_or_else(|| {
-				(
-					true,
-					"Managed Identity response missing access_token.".to_string(),
-				)
-			});
+		let identity_endpoint = std::env::var("IDENTITY_ENDPOINT").ok();
+		let identity_header = std::env::var("IDENTITY_HEADER").ok();
+		let env_client_id = std::env::var("AZURE_CLIENT_ID").ok();
+		return fetch_managed_identity_token(
+			client,
+			identity_endpoint.as_deref(),
+			identity_header.as_deref(),
+			&sink.client_id,
+			env_client_id.as_deref(),
+		)
+		.await;
 	}
 
 	if sink.tenant_id.trim().is_empty()
@@ -391,8 +470,8 @@ fn validate_sink(sink: &AuditSink) -> Result<(), &'static str> {
 	if sink.kind == "sentinel" && url.query().is_some() {
 		return Err("Microsoft Sentinel DCE endpoint must not include query parameters.");
 	}
-	if sink.secret.chars().any(char::is_control) {
-		return Err("Sink secret must not contain control characters.");
+	if sink.secret.len() > 8192 || sink.secret.chars().any(|c| c.is_control() || !c.is_ascii()) {
+		return Err("Sink secret must be valid printable ASCII (up to 8192 characters).");
 	}
 	if sink.kind == "sentinel" {
 		if !is_safe_url_segment(&sink.dcr_immutable_id) {
@@ -692,5 +771,71 @@ mod tests {
 		assert!(validate_sink(&sentinel).is_ok());
 		sentinel.endpoint = "https://dce.australiaeast-1.ingest.monitor.azure.com?foo=bar".into();
 		assert!(validate_sink(&sentinel).is_err());
+
+		// Non-ASCII tokens are rejected at save time so HTTP Authorization headers cannot fail later.
+		sink.secret = "token-with-non-ascii-£".into();
+		assert!(validate_sink(&sink).is_err());
+	}
+
+	#[tokio::test]
+	async fn managed_identity_supports_aca_identity_endpoint_and_imds_fallback() {
+		// 1. IMDS fallback when IDENTITY_ENDPOINT is unset, falling back to AZURE_CLIENT_ID.
+		let (imds_url, imds_hdr, imds_val) =
+			managed_identity_request(None, None, "", Some("env-uami-1")).unwrap();
+		assert!(imds_url.starts_with("http://169.254.169.254/metadata/identity/oauth2/token?"));
+		assert!(imds_url.contains("api-version=2018-02-01"));
+		assert!(imds_url.contains("client_id=env-uami-1"));
+		assert_eq!(imds_hdr, "Metadata");
+		assert_eq!(imds_val, "true");
+
+		// Explicit sink client_id overrides AZURE_CLIENT_ID.
+		let (override_url, _, _) =
+			managed_identity_request(None, None, "explicit-uami", Some("env-uami-1")).unwrap();
+		assert!(override_url.contains("client_id=explicit-uami"));
+		assert!(!override_url.contains("env-uami-1"));
+
+		// 2. Missing IDENTITY_HEADER fails fast without retrying.
+		let (retryable, _) =
+			managed_identity_request(Some("http://127.0.0.1:42356/msi/token"), None, "", None)
+				.unwrap_err();
+		assert!(!retryable);
+
+		// 3. Azure Container Apps / App Service IDENTITY_ENDPOINT sends X-IDENTITY-HEADER.
+		let app = Router::new().route(
+			"/msi/token",
+			get(
+				|headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+					if headers
+						.get("x-identity-header")
+						.and_then(|v| v.to_str().ok())
+						!= Some("aca-secret")
+					{
+						return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+					}
+					if q.get("api-version").map(String::as_str) != Some("2019-08-01")
+						|| q.get("resource").map(String::as_str) != Some("https://monitor.azure.com/")
+						|| q.get("client_id").map(String::as_str) != Some("uami-123")
+					{
+						return (StatusCode::BAD_REQUEST, Json(json!({}))).into_response();
+					}
+					Json(json!({"access_token": "aca-monitor-token"})).into_response()
+				},
+			),
+		);
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("http://{}/msi/token", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+		let token = fetch_managed_identity_token(
+			&reqwest::Client::new(),
+			Some(&endpoint),
+			Some("aca-secret"),
+			"",
+			Some("uami-123"),
+		)
+		.await
+		.unwrap();
+		assert_eq!(token, "aca-monitor-token");
+		server.abort();
 	}
 }

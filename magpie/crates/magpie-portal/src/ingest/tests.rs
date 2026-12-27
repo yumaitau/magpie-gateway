@@ -718,4 +718,51 @@ fn telemetry_sanitises_secret_or_oversized_span_names_control_chars_and_large_by
 			.iter()
 			.any(|v| v == "name")
 	);
+
+	// Secret or oversized scope.name is omitted, and control chars in status.message are stripped.
+	let mut scoped = span("anthropic.messages.create", 2, vec![]);
+	scoped.status = Some(Status {
+		code: 2,
+		message: "upstream\r\nfailed\tbadly".into(),
+	});
+	let scope_body = Traces {
+		resource_spans: vec![ResourceSpans {
+			resource: Some(Resource {
+				attributes: vec![s("service.name", "claude-platform")],
+			}),
+			scope_spans: vec![ScopeSpans {
+				scope: Some(Scope {
+					name: "scope Bearer sk-ant-api03-1234567890abcdefghijklmnop".into(),
+				}),
+				spans: vec![scoped],
+			}],
+		}],
+	}
+	.encode_to_vec();
+	let scope_state = self::state(TOKEN);
+	assert_eq!(
+		receive(
+			&scope_state,
+			&headers(TOKEN, "application/x-protobuf"),
+			&scope_body,
+			Signal::Trace
+		)
+		.status(),
+		StatusCode::OK
+	);
+	let scope_ev = &telemetry(&scope_state)[0];
+	assert_eq!(scope_ev.detail["scope"], "");
+	assert_eq!(scope_ev.detail["statusMessage"], "upstream failed badly");
+	assert!(
+		!serde_json::to_string(scope_ev)
+			.unwrap()
+			.contains("sk-ant-api03")
+	);
+	assert!(
+		scope_ev.detail["contentOmitted"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|v| v == "scope")
+	);
 }

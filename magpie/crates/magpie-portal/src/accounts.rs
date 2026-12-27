@@ -363,7 +363,7 @@ fn issue(state: &AppState, session: &SessionRecord, link: AccountLink) -> Respon
 		.store
 		.lock()
 		.expect("db")
-		.issue_account_link(&link, &token, &session.subject)
+		.issue_account_link(&link, &token, session_actor(session))
 		.is_err()
 	{
 		return fail(
@@ -395,7 +395,7 @@ async fn revoke(
 		.store
 		.lock()
 		.expect("db")
-		.revoke_account_link(&id, &session.subject)
+		.revoke_account_link(&id, session_actor(&session))
 	{
 		Ok(()) => private(json!({"ok":true})),
 		Err(magpie::Error::Msg(message)) => fail(StatusCode::NOT_FOUND, &message),
@@ -522,10 +522,11 @@ pub(super) async fn local_login(state: AppState, headers: HeaderMap, form: Glass
 	.ok()
 	.flatten();
 	let Some(account) = verified else {
+		let audit_actor: String = login.chars().filter(|c| !c.is_control()).collect();
 		let _ = record_audit(
 			&state,
 			"login",
-			&login,
+			&audit_actor,
 			"",
 			"",
 			"",

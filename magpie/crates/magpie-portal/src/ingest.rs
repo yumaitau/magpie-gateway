@@ -144,7 +144,7 @@ fn receive(state: &AppState, headers: &HeaderMap, body: &[u8], signal: Signal) -
 		return (StatusCode::NOT_FOUND, "OTLP ingest is off").into_response();
 	}
 	let presented = header_str(headers, "authorization")
-		.and_then(|value| value.trim().split_once(' '))
+		.and_then(|value| value.trim().split_once([' ', '\t']))
 		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
 		.map(|(_, tok)| tok.trim())
 		.unwrap_or("");
@@ -410,11 +410,12 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 	if record.body.is_some() {
 		omitted.push("body".to_string());
 	}
+	let scope = sanitise_scope(&record.scope, &mut omitted);
 	let mut detail = json!({
 		"source": source.id(),
 		"signal": if signal == Signal::Trace { "trace" } else { "log" },
 		"name": name,
-		"scope": record.scope,
+		"scope": scope,
 		"status": if failed { "error" } else { "ok" },
 		"attributes": attributes,
 		"resource": resource,
@@ -442,7 +443,17 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 		if record.status_message.len() <= MAX_VALUE
 			&& magpie::secrets::scan(&record.status_message).is_empty()
 		{
-			detail["statusMessage"] = json!(record.status_message);
+			let clean_msg: String = record
+				.status_message
+				.chars()
+				.map(|c| if c.is_control() { ' ' } else { c })
+				.collect::<String>()
+				.split_whitespace()
+				.collect::<Vec<_>>()
+				.join(" ");
+			if !clean_msg.is_empty() {
+				detail["statusMessage"] = json!(clean_msg);
+			}
 		} else {
 			omitted.push("statusMessage".to_string());
 		}
@@ -497,6 +508,30 @@ fn event(record: &Record, signal: Signal) -> Option<AuditEvent> {
 			.flatten(),
 	};
 	Some(event)
+}
+
+fn sanitise_scope(raw: &str, omitted: &mut Vec<String>) -> String {
+	if raw.is_empty() {
+		return String::new();
+	}
+	if !magpie::secrets::scan(raw).is_empty() {
+		omitted.push("scope".to_string());
+		return String::new();
+	}
+	let cleaned: String = raw
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.collect();
+	let trimmed = cleaned.trim();
+	if trimmed.len() <= 128 {
+		return trimmed.to_string();
+	}
+	let mut end = 128;
+	while end > 0 && !trimmed.is_char_boundary(end) {
+		end -= 1;
+	}
+	omitted.push("scope".to_string());
+	trimmed[..end].trim_end().to_string()
 }
 
 fn sanitise_event_name(raw: &str, signal: Signal, omitted: &mut Vec<String>) -> String {
