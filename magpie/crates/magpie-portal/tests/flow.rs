@@ -4001,3 +4001,119 @@ async fn auth_cookie_lifetime_fail_closed_protected_and_revision_status_codes() 
 	assert_eq!(rotate.status(), StatusCode::OK);
 	assert_eq!(rotate.headers()["cache-control"], "no-store");
 }
+
+#[tokio::test]
+async fn approval_register_hygiene_evidence_no_store_and_kill_switch_dedup() {
+	let mut cfg = config(BreakGlassConfig::default(), false);
+	cfg.seed_examples = false;
+	let base = spawn_with(cfg).await;
+	let (sam, _) = client(&base);
+	let (alex, _) = client(&base);
+	login(&sam, &base, "sam").await;
+	login(&alex, &base, "alex").await;
+
+	// 1. Submitted approval creates clean UseCase without synthetic example placeholders.
+	let created: serde_json::Value = sam
+		.post(format!("{base}/api/magpie/approvals"))
+		.json(&json!({
+			"name": "briefing_summariser",
+			"kind": "tool",
+			"businessOwner": "Casey Taylor",
+			"purpose": "Draft internal summaries",
+			"classification": "OFFICIAL",
+			"expiresOn": "2099-06-30"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(created["status"], "pending");
+
+	let csv_resp = sam
+		.get(format!("{base}/use-cases.csv"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(csv_resp.status(), StatusCode::OK);
+	assert_eq!(csv_resp.headers()["cache-control"], "no-store");
+	let csv_text = csv_resp.text().await.unwrap();
+	assert!(csv_text.contains("briefing_summariser"), "{csv_text}");
+	assert!(csv_text.contains("REQ-"), "{csv_text}");
+	assert!(csv_text.contains("sam.patel@example.gov.au"), "{csv_text}");
+	assert!(
+		!csv_text.contains("alex.nguyen@example.gov.au"),
+		"{csv_text}"
+	);
+	assert!(!csv_text.contains("Appendix C"), "{csv_text}");
+
+	// 2. Evidence exports set Cache-Control: no-store and carry clean useCaseRegister.
+	for path in [
+		"/api/magpie/evidence.csv",
+		"/api/magpie/evidence.pdf",
+		"/api/magpie/evidence-pack.json",
+	] {
+		let resp = sam.get(format!("{base}{path}")).send().await.unwrap();
+		assert_eq!(resp.status(), StatusCode::OK, "{path}");
+		assert_eq!(resp.headers()["cache-control"], "no-store", "{path}");
+		if path.ends_with(".json") {
+			let body: serde_json::Value = resp.json().await.unwrap();
+			let register = body["pack"]["useCaseRegister"].to_string();
+			assert!(register.contains("briefing_summariser"), "{register}");
+			assert!(
+				!register.contains("alex.nguyen@example.gov.au"),
+				"{register}"
+			);
+		}
+	}
+
+	// 3. Separation of duties blocks approval when businessOwner matches approver's subject.
+	let subject_owned: serde_json::Value = sam
+		.post(format!("{base}/api/magpie/approvals"))
+		.json(&json!({
+			"name": "alex_owned_tool",
+			"kind": "tool",
+			"businessOwner": "  example-user  ",
+			"purpose": "Owned by Alex by subject",
+			"classification": "OFFICIAL",
+			"expiresOn": "2099-06-30"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let owned_id = subject_owned["id"].as_str().unwrap();
+	let self_approve = alex
+		.post(format!(
+			"{base}/api/magpie/approvals/items/{owned_id}/decide"
+		))
+		.json(&json!({"decision": "approve"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(self_approve.status(), StatusCode::FORBIDDEN);
+
+	// 4. Kill switch deduplicates before checking the 64-agent cap.
+	let dup_agents = vec!["agent-alpha"; 80];
+	let kill_res = sam
+		.post(format!("{base}/api/magpie/control-centre/kill-switch"))
+		.json(&json!({"global": false, "agents": dup_agents}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(kill_res.status(), StatusCode::OK);
+
+	// 5. Control Centre overview readiness counts only decision audit events (not logins/approvals/exports).
+	let overview: serde_json::Value = sam
+		.get(format!("{base}/api/magpie/control-centre"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(overview["readiness"]["recentDecisions"], 0, "{overview}");
+}

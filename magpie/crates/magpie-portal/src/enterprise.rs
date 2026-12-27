@@ -270,15 +270,28 @@ async fn test_oidc_discovery(State(state): State<AppState>, headers: HeaderMap) 
 		},
 	};
 	match serde_json::from_slice::<Discovery>(&bytes) {
-		Ok(disc) => Json(json!({
-			"ok": true,
-			"url": url,
-			"issuer": disc.issuer,
-			"authorizationEndpoint": disc.authorization_endpoint,
-			"tokenEndpoint": disc.token_endpoint,
-			"jwksUri": disc.jwks_uri,
-		}))
-		.into_response(),
+		Ok(disc) => {
+			if validate_http_url(&disc.authorization_endpoint).is_err()
+				|| validate_http_url(&disc.token_endpoint).is_err()
+				|| validate_http_url(&disc.jwks_uri).is_err()
+			{
+				return Json(json!({
+					"ok": false,
+					"url": url,
+					"error": "Discovery metadata contained an invalid or unsupported endpoint URL."
+				}))
+				.into_response();
+			}
+			Json(json!({
+				"ok": true,
+				"url": url,
+				"issuer": disc.issuer,
+				"authorizationEndpoint": disc.authorization_endpoint,
+				"tokenEndpoint": disc.token_endpoint,
+				"jwksUri": disc.jwks_uri,
+			}))
+			.into_response()
+		},
 		Err(_) => Json(json!({
 			"ok": false,
 			"url": url,
@@ -582,6 +595,7 @@ async fn evidence_csv(
 				header::CONTENT_DISPOSITION,
 				format!("attachment; filename=\"{filename}\""),
 			),
+			(header::CACHE_CONTROL, "no-store".to_string()),
 		],
 		magpie::evidence::to_csv(&rows),
 	)
@@ -636,6 +650,7 @@ async fn evidence_pdf(
 				header::CONTENT_DISPOSITION,
 				format!("attachment; filename=\"{filename}\""),
 			),
+			(header::CACHE_CONTROL, "no-store".to_string()),
 		],
 		magpie::evidence::to_pdf(&title, &rows),
 	)
@@ -749,6 +764,7 @@ async fn evidence_pack_json(
 				header::CONTENT_DISPOSITION,
 				format!("attachment; filename=\"{filename}\""),
 			),
+			(header::CACHE_CONTROL, "no-store".to_string()),
 		],
 		serde_json::to_string_pretty(&envelope).unwrap_or_default(),
 	)

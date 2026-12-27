@@ -1950,10 +1950,18 @@ async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Re
 		.expect("db")
 		.list_documents("approval")
 		.unwrap_or_default();
+	let today = Utc::now().date_naive();
+	let default_expiry = (today + chrono::Duration::days(180))
+		.format("%Y-%m-%d")
+		.to_string();
 	let mut rows = Vec::new();
 	for doc in &docs {
+		if !doc.active {
+			continue;
+		}
 		let approval: Approval =
 			serde_json::from_value(doc.body.clone()).unwrap_or_else(|_| placeholder_approval(&doc.id));
+		let effective = magpie::approvals::effective_status(&approval, today);
 		rows.push(vec![
 			approval.name,
 			format!("{:?}", approval.kind),
@@ -1961,7 +1969,7 @@ async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Re
 			approval.purpose,
 			approval.classification,
 			approval.expires_on,
-			format!("{:?}", approval.status),
+			format!("{effective:?}"),
 			format!("<form method=\"post\" action=\"/approvals/{}/approve\"><button type=\"submit\">Approve</button></form>", ui::esc(&doc.id)),
 		]);
 	}
@@ -1981,7 +1989,7 @@ async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Re
 <label for="classification">Data classification</label>
 <input id="classification" name="classification" value="OFFICIAL" required>
 <label for="expires_on">Expiry</label>
-<input id="expires_on" name="expires_on" value="2027-06-01" required>
+<input id="expires_on" name="expires_on" value="{}" required>
 <button type="submit">Queue request</button>
 </form>
 <p><a href="/use-cases.csv">Export use-case register (CSV)</a></p>"#,
@@ -1998,7 +2006,8 @@ async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Re
 			],
 			&rows,
 			&[7]
-		)
+		),
+		ui::esc(&default_expiry),
 	);
 	page(&state, &headers, "/approvals", "Approvals", body)
 }
@@ -2037,10 +2046,7 @@ async fn approve(
 			.into_response();
 	}
 	let actor = session_actor(&session);
-	if doc.updated_by.eq_ignore_ascii_case(actor)
-		|| (!session.email.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.email))
-		|| (!session.name.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.name))
-	{
+	if is_self_approval_item(&doc.updated_by, &approval.business_owner, &session) {
 		return (
 			StatusCode::FORBIDDEN,
 			"You cannot approve your own request.",
@@ -2061,11 +2067,17 @@ async fn approve(
 			.into_response();
 	}
 	if approval.kind == ItemKind::Tool {
+		let tool_rev = store
+			.get_document("tool", &approval.name)
+			.ok()
+			.flatten()
+			.map(|d| d.revision + 1)
+			.unwrap_or(1);
 		let _ = store.put_document(&Document {
 			kind: "tool".into(),
 			id: approval.name.clone(),
 			body: json!({"server": "approved", "name": approval.name, "status": "approved", "classification": approval.classification}),
-			revision: 1,
+			revision: tool_rev,
 			updated_at: Utc::now().to_rfc3339(),
 			updated_by: actor.to_string(),
 			active: true,
@@ -2117,19 +2129,27 @@ async fn approvals_post(
 				.into_response();
 		},
 	};
-	let mut use_case = magpie::register::UseCase::example();
-	use_case.name = form.name.clone();
-	use_case.description = form.purpose.clone();
-	use_case.owner_name = form.business_owner.clone();
-	use_case.reference = format!("EXAMPLE-{}", magpie::new_id());
+	let name = form.name.trim().to_string();
+	let business_owner = form.business_owner.trim().to_string();
+	let purpose = form.purpose.trim().to_string();
+	let classification = form.classification.trim().to_string();
+	let expires_on = form.expires_on.trim().to_string();
+	let use_case = magpie::register::UseCase::for_request(
+		&name,
+		&purpose,
+		&business_owner,
+		&session.email,
+		&expires_on,
+		Utc::now().date_naive(),
+	);
 	let approval = Approval {
 		id: magpie::new_id(),
 		kind,
-		name: form.name,
-		business_owner: form.business_owner,
-		purpose: form.purpose,
-		classification: form.classification,
-		expires_on: form.expires_on,
+		name,
+		business_owner,
+		purpose,
+		classification,
+		expires_on,
 		status: ApprovalStatus::Pending,
 		use_case,
 	};
@@ -2512,13 +2532,26 @@ async fn settings_post(
 			.into_response();
 	}
 	let actor = session_actor(&session);
-	let agents = form
+	let mut agents = form
 		.kill_agent
 		.split(',')
 		.map(str::trim)
 		.filter(|item| !item.is_empty())
 		.map(str::to_string)
 		.collect::<Vec<_>>();
+	agents.sort();
+	agents.dedup();
+	if agents.len() > 64
+		|| agents
+			.iter()
+			.any(|a| a.len() > 128 || a.chars().any(char::is_control))
+	{
+		return (
+			StatusCode::BAD_REQUEST,
+			"Provide at most 64 agent IDs, each 128 characters or fewer without control characters.",
+		)
+			.into_response();
+	}
 	let kill = KillSwitch {
 		global: form.kill_global == "true",
 		agents,
@@ -2591,6 +2624,7 @@ async fn use_cases_csv(State(state): State<AppState>, headers: HeaderMap) -> Res
 		.unwrap_or_default();
 	let cases = docs
 		.iter()
+		.filter(|doc| doc.active)
 		.filter_map(|doc| serde_json::from_value::<Approval>(doc.body.clone()).ok())
 		.map(|approval| approval.use_case)
 		.collect::<Vec<_>>();
@@ -2628,6 +2662,9 @@ async fn use_cases_import(
 		)
 			.into_response();
 	}
+	let default_expiry = (Utc::now().date_naive() + chrono::Duration::days(180))
+		.format("%Y-%m-%d")
+		.to_string();
 	let mut approvals = Vec::with_capacity(cases.len());
 	for case in cases {
 		let approval = Approval {
@@ -2637,10 +2674,10 @@ async fn use_cases_import(
 			business_owner: case.owner_name.clone(),
 			purpose: case.description.clone(),
 			classification: "OFFICIAL".into(),
-			expires_on: if case.next_review.is_empty() {
-				"2027-06-01".into()
+			expires_on: if case.next_review.trim().is_empty() {
+				default_expiry.clone()
 			} else {
-				case.next_review.clone()
+				case.next_review.trim().to_string()
 			},
 			status: ApprovalStatus::Pending,
 			use_case: case,
@@ -3859,6 +3896,25 @@ pub(crate) fn session_actor(session: &SessionRecord) -> &str {
 	} else {
 		&session.email
 	}
+}
+
+pub(crate) fn is_self_approval_item(
+	doc_updated_by: &str,
+	business_owner: &str,
+	session: &SessionRecord,
+) -> bool {
+	let actor = session_actor(session).trim();
+	let submitter = doc_updated_by.trim();
+	let owner = business_owner.trim();
+	let email = session.email.trim();
+	let name = session.name.trim();
+	let subject = session.subject.trim();
+	submitter.eq_ignore_ascii_case(actor)
+		|| (!subject.is_empty()
+			&& (submitter.eq_ignore_ascii_case(subject) || owner.eq_ignore_ascii_case(subject)))
+		|| (!email.is_empty()
+			&& (submitter.eq_ignore_ascii_case(email) || owner.eq_ignore_ascii_case(email)))
+		|| (!name.is_empty() && owner.eq_ignore_ascii_case(name))
 }
 
 pub fn validate_http_url(raw: &str) -> Result<reqwest::Url, &'static str> {

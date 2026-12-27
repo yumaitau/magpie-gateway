@@ -6,6 +6,7 @@
 //! High-risk reviews are included. They are required when the inherent risk
 //! is high. Magpie stores them either way so an export is not missing columns.
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,6 +49,45 @@ impl UseCase {
 			impact_assessment_date: "2026-09-01".into(),
 			last_review: "2026-09-01".into(),
 			next_review: "2027-03-01".into(),
+		}
+	}
+
+	/// Build a clean use-case register record for a submitted approval request
+	/// without copying synthetic example placeholders into production exports.
+	pub fn for_request(
+		name: &str,
+		purpose: &str,
+		business_owner: &str,
+		submitter_email: &str,
+		expires_on: &str,
+		today: NaiveDate,
+	) -> Self {
+		let owner = business_owner.trim();
+		let submitter = submitter_email.trim();
+		let owner_email = if owner.contains('@') {
+			owner.to_string()
+		} else if submitter.contains('@') {
+			submitter.to_string()
+		} else {
+			"owner@invalid".to_string()
+		};
+		Self {
+			name: name.trim().to_string(),
+			reference: format!("REQ-{}", crate::new_id()),
+			description: purpose.trim().to_string(),
+			technology: "Generative AI".into(),
+			lifecycle: "Discover".into(),
+			technical_standard: String::new(),
+			domains: String::new(),
+			usage_patterns: String::new(),
+			owner_name: owner.to_string(),
+			owner_email,
+			criteria: String::new(),
+			inherent_risk: String::new(),
+			residual_risk: String::new(),
+			impact_assessment_date: String::new(),
+			last_review: today.format("%Y-%m-%d").to_string(),
+			next_review: expires_on.trim().to_string(),
 		}
 	}
 }
@@ -174,5 +214,47 @@ mod tests {
 		assert_eq!(parsed[0].description, "'@SUM(A1:A2)");
 		assert_eq!(parsed[0].owner_name, "'+cmd|test");
 		assert_eq!(parsed[0].owner_email, "alex.nguyen@example.gov.au");
+	}
+
+	#[test]
+	fn for_request_never_leaks_example_placeholders() {
+		let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+		let with_owner_email = UseCase::for_request(
+			"  briefing-tool ",
+			" Summarise cabinet papers ",
+			" owner@agency.gov.au ",
+			"submitter@agency.gov.au",
+			" 2027-06-30 ",
+			today,
+		);
+		assert!(with_owner_email.reference.starts_with("REQ-"));
+		assert_eq!(with_owner_email.name, "briefing-tool");
+		assert_eq!(with_owner_email.description, "Summarise cabinet papers");
+		assert_eq!(with_owner_email.owner_email, "owner@agency.gov.au");
+		assert_eq!(with_owner_email.last_review, "2026-12-27");
+		assert_eq!(with_owner_email.next_review, "2027-06-30");
+		assert!(with_owner_email.criteria.is_empty());
+		assert!(with_owner_email.inherent_risk.is_empty());
+
+		let fallback_submitter = UseCase::for_request(
+			"briefing-tool",
+			"Summarise notes",
+			"Jordan Lee",
+			"submitter@agency.gov.au",
+			"2027-06-30",
+			today,
+		);
+		assert_eq!(fallback_submitter.owner_email, "submitter@agency.gov.au");
+
+		let fallback_invalid = UseCase::for_request(
+			"briefing-tool",
+			"Summarise notes",
+			"Jordan Lee",
+			"",
+			"2027-06-30",
+			today,
+		);
+		assert_eq!(fallback_invalid.owner_email, "owner@invalid");
+		assert!(!to_csv(&[fallback_invalid]).contains("alex.nguyen@example.gov.au"));
 	}
 }

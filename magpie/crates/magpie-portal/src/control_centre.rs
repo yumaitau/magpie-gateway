@@ -378,6 +378,7 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
 		let readiness = if can_read_audit || can_read_settings || can_change_enforcement {
 			let recent = store
 				.search_audit(&AuditQuery {
+					kind: Some("decision".into()),
 					limit: 200,
 					..AuditQuery::default()
 				})
@@ -623,6 +624,8 @@ async fn set_kill_switch(
 		.map(|a| a.trim().to_string())
 		.filter(|a| !a.is_empty())
 		.collect();
+	agents.sort();
+	agents.dedup();
 	if agents.len() > 64
 		|| agents
 			.iter()
@@ -633,8 +636,6 @@ async fn set_kill_switch(
 			"Provide at most 64 agent IDs, each 128 characters or fewer without control characters.",
 		);
 	}
-	agents.sort();
-	agents.dedup();
 	let kill = KillSwitch {
 		global: body.global,
 		agents: agents.clone(),
@@ -1001,11 +1002,7 @@ async fn list_approvals(State(state): State<AppState>, headers: HeaderMap) -> Re
 			let is_pending = approval.status == ApprovalStatus::Pending;
 			let is_expired = chrono::NaiveDate::parse_from_str(&approval.expires_on, "%Y-%m-%d")
 				.is_ok_and(|expiry| expiry < today);
-			let is_own = doc.updated_by.eq_ignore_ascii_case(actor)
-				|| (!session.email.is_empty()
-					&& approval.business_owner.eq_ignore_ascii_case(&session.email))
-				|| (!session.name.is_empty()
-					&& approval.business_owner.eq_ignore_ascii_case(&session.name));
+			let is_own = is_self_approval_item(&doc.updated_by, &approval.business_owner, &session);
 			let cannot_reason = if !is_pending {
 				None
 			} else if !can_approve {
@@ -1207,11 +1204,7 @@ async fn decide_item_approval(
 					"Correct the request and expiry before approving it.",
 				);
 			}
-			if doc.updated_by.eq_ignore_ascii_case(actor)
-				|| (!session.email.is_empty()
-					&& approval.business_owner.eq_ignore_ascii_case(&session.email))
-				|| (!session.name.is_empty() && approval.business_owner.eq_ignore_ascii_case(&session.name))
-			{
+			if is_self_approval_item(&doc.updated_by, &approval.business_owner, &session) {
 				return json_error(
 					StatusCode::FORBIDDEN,
 					"You cannot approve your own request.",
@@ -1314,19 +1307,27 @@ async fn submit_approval(
 			return json_error(StatusCode::BAD_REQUEST, "Choose tool, model, or mcpServer.");
 		},
 	};
-	let mut use_case = magpie::register::UseCase::example();
-	use_case.name = body.name.trim().to_string();
-	use_case.description = body.purpose.trim().to_string();
-	use_case.owner_name = body.business_owner.trim().to_string();
-	use_case.reference = format!("REQ-{}", magpie::new_id());
+	let name = body.name.trim().to_string();
+	let business_owner = body.business_owner.trim().to_string();
+	let purpose = body.purpose.trim().to_string();
+	let classification = body.classification.trim().to_string();
+	let expires_on = body.expires_on.trim().to_string();
+	let use_case = magpie::register::UseCase::for_request(
+		&name,
+		&purpose,
+		&business_owner,
+		&session.email,
+		&expires_on,
+		Utc::now().date_naive(),
+	);
 	let approval = Approval {
 		id: magpie::new_id(),
 		kind,
-		name: body.name.trim().to_string(),
-		business_owner: body.business_owner.trim().to_string(),
-		purpose: body.purpose.trim().to_string(),
-		classification: body.classification.trim().to_string(),
-		expires_on: body.expires_on.trim().to_string(),
+		name,
+		business_owner,
+		purpose,
+		classification,
+		expires_on,
 		status: ApprovalStatus::Pending,
 		use_case,
 	};
