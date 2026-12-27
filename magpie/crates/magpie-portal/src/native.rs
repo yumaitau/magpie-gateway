@@ -1,5 +1,7 @@
 //! Authenticated bridge for the upstream Agentgateway UI and management API.
 //! Only explicit management routes are forwarded; admin/debug endpoints stay private.
+use std::time::Duration;
+
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -239,6 +241,12 @@ fn action(method: &Method, path: &str) -> Option<Permission> {
 	None
 }
 
+fn matches_prefix(path: &str, prefix: &str) -> bool {
+	path
+		.strip_prefix(prefix)
+		.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 	use Permission::*;
 	fn walk(before: &Value, after: &Value, path: &str, out: &mut Vec<Permission>) {
@@ -263,19 +271,19 @@ fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 				return;
 			}
 		}
-		let permission = if path.starts_with("/llm/policies/apiKey") {
+		let permission = if matches_prefix(path, "/llm/policies/apiKey") {
 			EditGatewayKeys
-		} else if path.starts_with("/llm/models") || path.starts_with("/llm/virtualModels") {
+		} else if matches_prefix(path, "/llm/models") || matches_prefix(path, "/llm/virtualModels") {
 			EditGatewayModels
-		} else if path.starts_with("/llm/providers") {
+		} else if matches_prefix(path, "/llm/providers") {
 			EditGatewayProviders
-		} else if path.starts_with("/llm/policies") {
+		} else if matches_prefix(path, "/llm/policies") {
 			EditGatewayPolicies
-		} else if path == "/mcp" || path.starts_with("/mcp/") {
+		} else if matches_prefix(path, "/mcp") {
 			EditGatewayMcp
 		} else if ["/binds", "/gateways", "/routes", "/tcpRoutes", "/policies"]
 			.iter()
-			.any(|p| path == *p || path.starts_with(&format!("{p}/")))
+			.any(|p| matches_prefix(path, p))
 		{
 			EditGatewayTraffic
 		} else {
@@ -288,6 +296,32 @@ fn changed_actions(before: &Value, after: &Value) -> Vec<Permission> {
 	let mut out = vec![];
 	walk(before, after, "", &mut out);
 	out
+}
+
+fn audit_gateway_action(
+	state: &AppState,
+	session: &magpie::identity::SessionRecord,
+	decision: &str,
+	reason: &str,
+	method: &Method,
+	path: &str,
+	status: StatusCode,
+) {
+	let _ = state
+		.inner
+		.store
+		.lock()
+		.expect("db")
+		.append_audit(&AuditEvent::new(
+			"gateway-config",
+			crate::session_actor(session),
+			"",
+			"",
+			"",
+			decision,
+			reason,
+			json!({"method": method.as_str(), "path": path, "status": status.as_u16()}),
+		));
 }
 
 async fn proxy(State(state): State<AppState>, request: Request) -> Response {
@@ -391,10 +425,14 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			.inner
 			.gateway_client
 			.get(format!("{base}/api/config"))
+			.timeout(Duration::from_secs(30))
 			.send()
 			.await
 		{
-			Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+			Ok(r) if r.status().is_success() => crate::read_body_limited(r, 16 * 1024 * 1024)
+				.await
+				.ok()
+				.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()),
 			_ => None,
 		};
 		let Some(before) = before else {
@@ -407,6 +445,15 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			"/config/statsAddr",
 		] {
 			if before.pointer(pointer) != after.pointer(pointer) {
+				audit_gateway_action(
+					&state,
+					&session,
+					"deny",
+					"Blocked attempt to change managed gateway listener address.",
+					&method,
+					&path,
+					StatusCode::BAD_REQUEST,
+				);
 				return (
 					StatusCode::BAD_REQUEST,
 					"Management and health listener addresses are managed by the deployment.",
@@ -420,6 +467,15 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 				name.starts_with("editGateway") && access::allows(&state, &session, *p)
 			});
 			if !can_edit {
+				audit_gateway_action(
+					&state,
+					&session,
+					"deny",
+					"Role lacks permission to modify gateway configuration.",
+					&method,
+					&path,
+					StatusCode::FORBIDDEN,
+				);
 				return (
 					StatusCode::FORBIDDEN,
 					"Your role cannot modify gateway configuration.",
@@ -429,6 +485,15 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 		}
 		for p in changes {
 			if !access::allows(&state, &session, p) {
+				audit_gateway_action(
+					&state,
+					&session,
+					"deny",
+					"Role lacks permission for requested gateway configuration change.",
+					&method,
+					&path,
+					StatusCode::FORBIDDEN,
+				);
 				return (
 					StatusCode::FORBIDDEN,
 					format!("Your role lacks {p:?} for this configuration change."),
@@ -441,6 +506,14 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 		.inner
 		.gateway_client
 		.request(method.clone(), format!("{base}{uri}"));
+	if path != "/api/logs/tail" {
+		let timeout_secs = if path == "/api/costs/refresh-base" {
+			60
+		} else {
+			30
+		};
+		upstream_req = upstream_req.timeout(Duration::from_secs(timeout_secs));
+	}
 	if method != Method::GET {
 		upstream_req = upstream_req.header(header::CONTENT_TYPE, "application/json");
 	}
@@ -465,21 +538,15 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			|| path.starts_with("/api/config/resources/")
 			|| path == "/api/costs/refresh-base")
 	{
-		let _ = state
-			.inner
-			.store
-			.lock()
-			.expect("db")
-			.append_audit(&AuditEvent::new(
-				"gateway-config",
-				crate::session_actor(&session),
-				"",
-				"",
-				"",
-				if status.is_success() { "allow" } else { "deny" },
-				"Native gateway management action.",
-				json!({"method": method.as_str(), "path": path, "status": status.as_u16()}),
-			));
+		audit_gateway_action(
+			&state,
+			&session,
+			if status.is_success() { "allow" } else { "deny" },
+			"Native gateway management action.",
+			&method,
+			&path,
+			status,
+		);
 	}
 	let response_body = if path.starts_with("/ui") && is_html && status.is_success() {
 		let bytes = match crate::read_body_limited(upstream, 16 * 1024 * 1024).await {
@@ -502,9 +569,20 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 			.iter()
 			.any(|(p, name, _)| name.starts_with("editGateway") && access::allows(&state, &session, *p));
 		if !can_edit {
-			runtime["ui"]["configStoreMode"] = "readOnly".into();
+			let ui = runtime
+				.as_object_mut()
+				.expect("runtime checked as object")
+				.entry("ui")
+				.or_insert_with(|| json!({}));
+			if !ui.is_object() {
+				*ui = json!({});
+			}
+			ui["configStoreMode"] = "readOnly".into();
 		}
-		Body::from(serde_json::to_vec(&runtime).unwrap())
+		match serde_json::to_vec(&runtime) {
+			Ok(encoded) => Body::from(encoded),
+			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+		}
 	} else {
 		Body::from_stream(upstream.bytes_stream())
 	};
@@ -670,6 +748,31 @@ mod tests {
 				&json!({"llm": {"models": {}}})
 			),
 			vec![Permission::EditGatewayModels]
+		);
+	}
+
+	#[test]
+	fn changed_actions_matches_exact_segments_only() {
+		assert_eq!(
+			changed_actions(
+				&json!({"llm": {"policies": {"apiKeyExtra": false}}}),
+				&json!({"llm": {"policies": {"apiKeyExtra": true}}})
+			),
+			vec![Permission::EditGatewayPolicies]
+		);
+		assert_eq!(
+			changed_actions(
+				&json!({"llm": {"modelsMeta": "a"}}),
+				&json!({"llm": {"modelsMeta": "b"}})
+			),
+			vec![Permission::EditGatewaySettings]
+		);
+		assert_eq!(
+			changed_actions(
+				&json!({"llm": {"policies": {"apiKey": {"keys": []}}}}),
+				&json!({"llm": {"policies": {"apiKey": {"keys": ["k"]}}}})
+			),
+			vec![Permission::EditGatewayKeys]
 		);
 	}
 }

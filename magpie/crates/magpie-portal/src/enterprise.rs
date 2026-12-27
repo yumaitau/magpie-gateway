@@ -323,6 +323,42 @@ struct MapScimGroupBody {
 	enforcement: String,
 }
 
+fn scim_group_slug(display: &str) -> String {
+	let mut slug = String::new();
+	let mut prev_dash = true;
+	for c in display.to_ascii_lowercase().chars() {
+		if c.is_ascii_alphanumeric() {
+			slug.push(c);
+			prev_dash = false;
+		} else if !prev_dash {
+			slug.push('-');
+			prev_dash = true;
+		}
+		if slug.len() >= 48 {
+			break;
+		}
+	}
+	slug.trim_matches('-').to_string()
+}
+
+fn scim_id_suffix(scim_group_id: &str) -> String {
+	let suffix: String = scim_group_id
+		.to_ascii_lowercase()
+		.chars()
+		.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+		.take(8)
+		.collect();
+	if suffix.is_empty() {
+		magpie::new_id()
+			.chars()
+			.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+			.take(8)
+			.collect()
+	} else {
+		suffix
+	}
+}
+
 async fn map_scim_group(
 	State(state): State<AppState>,
 	headers: HeaderMap,
@@ -361,33 +397,15 @@ async fn map_scim_group(
 		.to_string();
 	let mut claim_ids = Vec::new();
 	if !external_id.is_empty() {
-		claim_ids.push(external_id);
+		claim_ids.push(external_id.clone());
 	}
 	if !display.is_empty() && !claim_ids.contains(&display) {
 		claim_ids.push(display.clone());
 	}
-	let slug: String = display
-		.to_ascii_lowercase()
-		.chars()
-		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-		.collect::<String>()
-		.trim_matches('-')
-		.chars()
-		.take(48)
-		.collect();
-	let group_id = if slug.is_empty() {
-		let fallback: String = body
-			.scim_group_id
-			.to_ascii_lowercase()
-			.chars()
-			.filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-			.take(8)
-			.collect();
-		if fallback.is_empty() {
-			format!("entra-{}", magpie::new_id())
-		} else {
-			format!("entra-{fallback}")
-		}
+	let slug = scim_group_slug(&display);
+	let id_suffix = scim_id_suffix(&body.scim_group_id);
+	let base_group_id = if slug.is_empty() {
+		format!("entra-{id_suffix}")
 	} else {
 		format!("entra-{slug}")
 	};
@@ -404,7 +422,22 @@ async fn map_scim_group(
 			return Err(magpie::Error::Msg("Choose an existing role.".into()));
 		}
 		let can_enforce = access.allows(&session, Permission::ChangeEnforcement);
-		if let Some(existing) = access.groups.iter_mut().find(|g| g.id == group_id) {
+		let matched_idx = if !external_id.is_empty() {
+			access
+				.groups
+				.iter()
+				.position(|g| g.identity_groups.contains(&external_id))
+				.or_else(|| {
+					access.groups.iter().position(|g| {
+						g.id == base_group_id
+							&& (g.identity_groups.is_empty() || g.identity_groups.contains(&display))
+					})
+				})
+		} else {
+			access.groups.iter().position(|g| g.id == base_group_id)
+		};
+		let resolved_id = if let Some(idx) = matched_idx {
+			let existing = &mut access.groups[idx];
 			if !existing.roles.contains(&body.role_id) {
 				existing.roles.push(body.role_id.clone());
 			}
@@ -416,7 +449,14 @@ async fn map_scim_group(
 			if can_enforce {
 				existing.enforcement = enforcement;
 			}
+			existing.id.clone()
 		} else {
+			let group_id = if access.groups.iter().any(|g| g.id == base_group_id) {
+				let stem: String = base_group_id.chars().take(55).collect();
+				format!("{}-{id_suffix}", stem.trim_end_matches('-'))
+			} else {
+				base_group_id.clone()
+			};
 			let eff_enforcement = if can_enforce {
 				enforcement
 			} else {
@@ -431,10 +471,11 @@ async fn map_scim_group(
 				traffic_names: vec![],
 				enforcement: eff_enforcement,
 			});
-		}
+			group_id
+		};
 		access.validate()?;
 		store.set_access_control(&access, session_actor(&session))?;
-		Ok(json!({ "id": group_id, "name": display, "identityGroups": claim_ids }))
+		Ok(json!({ "id": resolved_id, "name": display, "identityGroups": claim_ids }))
 	})();
 	match result {
 		Ok(v) => Json(v).into_response(),
@@ -809,5 +850,18 @@ mod tests {
 			})
 			.is_err()
 		);
+	}
+
+	#[test]
+	fn scim_group_slug_collapses_hyphens_and_trims_after_truncation() {
+		assert_eq!(
+			scim_group_slug("  AI   Pilot --- Team (AU)! "),
+			"ai-pilot-team-au"
+		);
+		let long_name = format!("{} - suffix", "a".repeat(47));
+		let slug = scim_group_slug(&long_name);
+		assert!(!slug.ends_with('-'));
+		assert!(slug.len() <= 48);
+		assert_eq!(slug, "a".repeat(47));
 	}
 }

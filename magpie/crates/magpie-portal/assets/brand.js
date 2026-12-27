@@ -30,6 +30,7 @@
     if (queued) return; queued = true;
     requestAnimationFrame(() => { queued = false; enhance(); });
   }).observe(document.body, { childList: true, subtree: true });
-  if (!/^\/ui\/(login|accept-invitation|reset-password)/.test(location.pathname)) refresh();
-  setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 60000);
+  const isPublicPath = () => /^\/ui\/(login|accept-invitation|reset-password)/.test(location.pathname);
+  if (!isPublicPath()) refresh();
+  setInterval(() => { if (document.visibilityState === 'visible' && !isPublicPath()) refresh(); }, 60000);
 })();

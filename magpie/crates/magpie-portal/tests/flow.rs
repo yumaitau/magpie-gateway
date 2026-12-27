@@ -1490,6 +1490,22 @@ async fn native_console_protects_configuration_and_each_changed_action() {
 			.status(),
 		StatusCode::BAD_REQUEST
 	);
+	let gw_audit = admin
+		.get(format!("{base}/audit?kind=gateway-config"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		gw_audit.contains("Blocked attempt to change managed gateway listener address."),
+		"expected denied listener change audit event: {gw_audit}"
+	);
+	assert!(
+		gw_audit.contains("Role lacks permission for requested gateway configuration change."),
+		"expected denied apiKey config change audit event: {gw_audit}"
+	);
 	assert_eq!(
 		admin
 			.post(format!("{base}/api/logs/delete"))
@@ -3249,6 +3265,77 @@ async fn enterprise_scim_sync_sentinel_sinks_and_live_evidence_pack() {
 		.await
 		.unwrap();
 	assert_eq!(mapped["name"], "Entra AI Pilot Team");
+
+	// A second distinct Entra group whose display name slugifies identically gets its own group ID.
+	let scim_group_b: serde_json::Value = sam
+		.post(format!("{base}/scim/v2/Groups"))
+		.bearer_auth(&new_token)
+		.json(&json!({
+			"displayName": "Entra AI Pilot - Team!",
+			"externalId": "00000000-1111-2222-3333-555555555555"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let scim_group_b_id = scim_group_b["id"].as_str().unwrap().to_string();
+	let mapped_b: serde_json::Value = sam
+		.post(format!("{base}/api/magpie/identity/map-scim-group"))
+		.json(&json!({
+			"scimGroupId": scim_group_b_id,
+			"roleId": "viewer",
+			"enforcement": "log-only"
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_ne!(
+		mapped["id"], mapped_b["id"],
+		"distinct Entra groups with colliding slugs must not overwrite each other"
+	);
+
+	// Updating a group via /access/groups without identity_groups preserves its Entra mappings.
+	assert_eq!(
+		sam
+			.post(format!("{base}/access/groups"))
+			.form(&[
+				("id", mapped["id"].as_str().unwrap()),
+				("name", "Entra AI Pilot Team"),
+				("role.viewer", "1"),
+			])
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::SEE_OTHER
+	);
+	let identity_after: serde_json::Value = sam
+		.get(format!("{base}/api/magpie/identity"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let preserved = identity_after["groups"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|g| g["id"] == mapped["id"])
+		.expect("mapped group should still exist");
+	assert!(
+		preserved["identityGroups"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|v| v == "00000000-1111-2222-3333-444444444444"),
+		"identity_groups must be preserved when omitted from /access/groups form: {preserved}"
+	);
 
 	// Deactivate alex via SCIM -> alex's existing portal session is immediately revoked!
 	assert_eq!(

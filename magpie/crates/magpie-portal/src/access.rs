@@ -374,16 +374,25 @@ pub(super) async fn group_post(
 				magpie::rbac::traffic_names_from_lines(value(&form, "traffic_names"))?
 			} else {
 				previous
-					.map(|group| group.traffic_names)
+					.as_ref()
+					.map(|group| group.traffic_names.clone())
 					.unwrap_or_default()
 			};
-			let mut identity_groups: Vec<String> = Vec::new();
-			for raw in value(&form, "identity_groups").lines() {
-				let item = raw.trim();
-				if !item.is_empty() && !identity_groups.iter().any(|existing| existing == item) {
-					identity_groups.push(item.to_string());
+			let identity_groups = if form.contains_key("identity_groups") {
+				let mut items: Vec<String> = Vec::new();
+				for raw in value(&form, "identity_groups").lines() {
+					let item = raw.trim();
+					if !item.is_empty() && !items.iter().any(|existing| existing == item) {
+						items.push(item.to_string());
+					}
 				}
-			}
+				items
+			} else {
+				previous
+					.as_ref()
+					.map(|group| group.identity_groups.clone())
+					.unwrap_or_default()
+			};
 			access.groups.push(UserGroup {
 				id: id.into(),
 				name: value(&form, "name").into(),
