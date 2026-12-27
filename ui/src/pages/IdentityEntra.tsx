@@ -132,7 +132,12 @@ export function IdentityEntraPage() {
 		}
 	}
 
-	async function handleMapGroup(scimGroupId: string, displayName: string, defaultRoleId: string) {
+	async function handleMapGroup(
+		scimGroupId: string,
+		displayName: string,
+		defaultRoleId: string,
+		allowEnforcement: boolean
+	) {
 		setError('');
 		setNotice('');
 		setBusy(`map:${scimGroupId}`);
@@ -140,7 +145,7 @@ export function IdentityEntraPage() {
 			await magpieApi('/api/magpie/identity/map-scim-group', {
 				scimGroupId,
 				roleId: mapRole[scimGroupId] || defaultRoleId,
-				enforcement: mapMode[scimGroupId] || 'follow'
+				enforcement: allowEnforcement ? mapMode[scimGroupId] || 'follow' : 'follow'
 			});
 			await queryClient.invalidateQueries({ queryKey: ['magpie-identity'] });
 			await queryClient.invalidateQueries({ queryKey: ['magpie-control-centre'] });
@@ -227,7 +232,7 @@ Write-Host "SCIM Tenant URL: $ScimUrl"
 					</strong>
 					<span className="cc-kpi-sub">
 						{data.oidcEnabled
-							? 'Phishing-resistant MFA enforced by Entra Conditional Access'
+							? 'Enforce MFA via your identity provider (for example Entra Conditional Access)'
 							: 'Using local administrator accounts only'}
 					</span>
 				</div>
@@ -451,7 +456,12 @@ Write-Host "SCIM Tenant URL: $ScimUrl"
 												className="button primary"
 												disabled={!data.canManageAccess || busy !== ''}
 												onClick={() =>
-													void handleMapGroup(group.id, group.displayName, defaultRoleId)
+													void handleMapGroup(
+														group.id,
+														group.displayName,
+														defaultRoleId,
+														canChangeEnforcement
+													)
 												}
 											>
 												{busy === `map:${group.id}` ? 'Mapping…' : 'Bind group'}

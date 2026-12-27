@@ -53,6 +53,7 @@ type View = { title: string; body: string };
 export function MagpieGovernancePage() {
 	const router = useRouterState();
 	const slug = router.location.pathname.split('/').filter(Boolean).at(-1) || 'dashboard';
+	const search = router.location.searchStr || '';
 	const [view, setView] = useState<View>();
 	const [error, setError] = useState('');
 	const [busy, setBusy] = useState(false);
@@ -95,9 +96,9 @@ export function MagpieGovernancePage() {
 	}, []);
 	useEffect(() => {
 		setView(undefined);
-		if (pages.has(slug)) void load(`/${slug}${window.location.search}`);
+		if (pages.has(slug)) void load(`/${slug}${search}`);
 		else setError('Page not found.');
-	}, [slug, load]);
+	}, [slug, search, load]);
 	function submit(event: FormEvent<HTMLDivElement>) {
 		const form = event.target;
 		if (!(form instanceof HTMLFormElement)) return;

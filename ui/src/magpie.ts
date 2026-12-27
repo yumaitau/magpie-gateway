@@ -36,19 +36,36 @@ export function enforcementLabel(
 export async function magpieApi<T>(path: string, body?: unknown): Promise<T> {
 	const response = await fetch(path, {
 		credentials: 'same-origin',
-		headers: { 'Content-Type': 'application/json' },
-		...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) })
+		...(body === undefined
+			? {}
+			: {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(body)
+				})
 	});
-	const result = await response.json().catch(() => ({ error: response.statusText }));
-	if (!response.ok) throw new Error(result.error || 'The request could not be completed.');
-	return result;
+	const text = await response.text();
+	let parsed: unknown;
+	try {
+		parsed = text ? JSON.parse(text) : undefined;
+	} catch {
+		parsed = undefined;
+	}
+	if (!response.ok) {
+		const message =
+			parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string'
+				? parsed.error
+				: text.trim() || response.statusText || 'The request could not be completed.';
+		throw new Error(message);
+	}
+	return parsed as T;
 }
 export function useMagpieSession() {
 	return useQuery<MagpieSession>({
 		queryKey: ['magpie-session'],
 		enabled: isMagpie,
 		queryFn: async () => {
-			const r = await fetch('/api/magpie/session');
+			const r = await fetch('/api/magpie/session', { credentials: 'same-origin' });
 			if (r.status === 401) {
 				location.assign('/ui/login');
 				throw new Error('Sign in required');

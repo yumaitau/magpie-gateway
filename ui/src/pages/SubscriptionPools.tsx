@@ -102,7 +102,7 @@ export function SubscriptionPoolsPage() {
 							className="button"
 							type="button"
 							onClick={() => {
-								if (!navigator.clipboard) {
+								if (!navigator.clipboard?.writeText) {
 									setError('Clipboard unavailable. Use HTTPS or localhost to copy this key.');
 									return;
 								}
@@ -459,7 +459,15 @@ function SubscriptionForm({
 			</label>
 			<label>
 				Subscription provider
-				<select value={provider} onChange={e => setProvider(e.target.value as 'claude' | 'codex')}>
+				<select
+					value={provider}
+					onChange={e => {
+						const next = e.target.value as 'claude' | 'codex';
+						setProvider(next);
+						setCredential('');
+						if (next === 'codex') setParallel(1);
+					}}
+				>
 					<option value="claude">Claude</option>
 					<option value="codex">ChatGPT / Codex</option>
 				</select>
