@@ -230,9 +230,15 @@ export function ControlCentrePage() {
 		setNotice('');
 		setBusy('settings');
 		try {
-			const parsedRetention = Number.parseInt(retentionDays, 10);
-			if (!Number.isFinite(parsedRetention) || parsedRetention < 1 || parsedRetention > 3650) {
-				throw new Error('Audit retention target must be between 1 and 3650 days.');
+			const trimmedRetention = retentionDays.trim();
+			const parsedRetention = Number(trimmedRetention);
+			if (
+				!trimmedRetention ||
+				!Number.isInteger(parsedRetention) ||
+				parsedRetention < 1 ||
+				parsedRetention > 3650
+			) {
+				throw new Error('Audit retention target must be a whole number between 1 and 3650 days.');
 			}
 			const res = await magpieApi<{ pending: boolean }>('/api/magpie/control-centre/settings', {
 				sovereignMode,

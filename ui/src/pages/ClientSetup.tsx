@@ -474,9 +474,14 @@ function CopyButton(props: { value: string }) {
 			className="button"
 			type="button"
 			onClick={async () => {
-				await navigator.clipboard.writeText(props.value);
-				setCopied(true);
-				window.setTimeout(() => setCopied(false), 1200);
+				if (!navigator.clipboard?.writeText) return;
+				try {
+					await navigator.clipboard.writeText(props.value);
+					setCopied(true);
+					window.setTimeout(() => setCopied(false), 1200);
+				} catch {
+					// Ignore clipboard permission errors on restricted origins.
+				}
 			}}
 		>
 			{copied ? <Check size={16} /> : <Clipboard size={16} />}

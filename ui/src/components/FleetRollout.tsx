@@ -60,7 +60,7 @@ export function FleetRolloutPanel(props: { baseUrl: string }) {
 	const claudeManagedJson = JSON.stringify(
 		{
 			env: {
-				ANTHROPIC_BASE_URL: `${cleanBase}/v1`,
+				ANTHROPIC_BASE_URL: cleanBase,
 				DISABLE_TELEMETRY: '1'
 			},
 			allowManagedMcpServersOnly: true,
@@ -151,11 +151,16 @@ if ($Raw -match [regex]::Escape(${psSingleQuote(`${cleanBase}/mcp`)})) { exit 0 
 exit 1
 `;
 
+	const cleanHost = hostname.replace(/^\[|\]$/g, '');
+	const gatewayIndicatorType =
+		/^\d{1,3}(\.\d{1,3}){3}$/.test(cleanHost) || cleanHost.includes(':')
+			? 'IpAddress'
+			: 'DomainName';
 	const defenderCsv = [
 		'IndicatorType,IndicatorValue,ExpirationTime,Action,Severity,Title,Description,RecommendedActions,RbacGroups,Category,MitreTechniques,GenerateAlert',
-		`DomainName,${hostname},,Allowed,Informational,"Allow Magpie Gateway","Approved sovereign AI gateway endpoint","Permit traffic to approved Magpie Gateway",,,TRUE`,
-		'DomainName,api.openai.com,,Warn,Medium,"Review direct OpenAI traffic","Example template: change Action to Block after pilot sign-off","Route coding agents through Magpie Gateway instead",,,TRUE',
-		'DomainName,api.anthropic.com,,Warn,Medium,"Review direct Anthropic traffic","Example template: change Action to Block after pilot sign-off","Route coding agents through Magpie Gateway instead",,,TRUE'
+		`${gatewayIndicatorType},${cleanHost},,Allowed,Informational,"Allow Magpie Gateway","Approved sovereign AI gateway endpoint","Permit traffic to approved Magpie Gateway",,,,FALSE`,
+		'DomainName,api.openai.com,,Warn,Medium,"Review direct OpenAI traffic","Example template: change Action to Block after pilot sign-off","Route coding agents through Magpie Gateway instead",,,,TRUE',
+		'DomainName,api.anthropic.com,,Warn,Medium,"Review direct Anthropic traffic","Example template: change Action to Block after pilot sign-off","Route coding agents through Magpie Gateway instead",,,,TRUE'
 	].join('\n');
 
 	const activeScript =

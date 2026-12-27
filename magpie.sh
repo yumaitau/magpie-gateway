@@ -425,8 +425,8 @@ pin_image() {
 	repo="${image#ghcr.io/}"
 	tag="${repo##*:}"
 	repo="${repo%:*}"
-	token="$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)" || die "Cannot read $image from GHCR."
-	digest="$(curl -fsSI -H "Authorization: Bearer $token" \
+	token="$(curl -fsS --max-time 30 "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)" || die "Cannot read $image from GHCR."
+	digest="$(curl -fsSI --max-time 30 -H "Authorization: Bearer $token" \
 		-H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' \
 		"https://ghcr.io/v2/$repo/manifests/$tag" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest" {print $2}')"
 	[[ $digest == sha256:* ]] || die "Cannot resolve $image to a digest."
@@ -494,7 +494,7 @@ output "cluster_name" {
 EOF
 	# A created cluster's Kubernetes API only answers this machine.
 	local operator
-	operator="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')" || die "Cannot work out this machine's public address."
+	operator="$(curl -fsS --max-time 30 https://checkip.amazonaws.com | tr -d '[:space:]')" || die "Cannot work out this machine's public address."
 	(
 		umask 077
 		jq -n \
@@ -752,7 +752,7 @@ EOF
 
 cmd_sso() {
 	load "${1:-}"
-	need az jq
+	need az jq uuidgen
 	local base tenant app_id sp_id secret me
 	base="$(url)"
 	tenant="$(az account show --query tenantId -o tsv)" || die "Run az login against the client's tenant first."
@@ -769,16 +769,15 @@ cmd_sso() {
 	local ids=()
 	for _ in 1 2 3 4; do ids+=("$(uuidgen | tr '[:upper:]' '[:lower:]')"); done
 	roles="$(jq --arg a "${ids[0]}" --arg b "${ids[1]}" --arg c "${ids[2]}" --arg d "${ids[3]}" '[.[0] + {id: $a}, .[1] + {id: $b}, .[2] + {id: $c}, .[3] + {id: $d}]' <<<"$roles")"
-	local file
-	file="$(mktemp)"
-	# shellcheck disable=SC2064
-	trap "rm -f '$file'" RETURN
-	printf '%s' "$roles" >"$file"
-	app_id="$(az ad app create --display-name "Magpie Gateway ($CLIENT)" \
-		--sign-in-audience AzureADMyOrg \
-		--web-redirect-uris "$base/api/auth/callback" \
-		--app-roles "@$file" --query appId -o tsv)"
-	rm -f "$file"
+	app_id="$(
+		file="$(mktemp)"
+		trap 'rm -f "$file"' EXIT
+		printf '%s' "$roles" >"$file"
+		az ad app create --display-name "Magpie Gateway ($CLIENT)" \
+			--sign-in-audience AzureADMyOrg \
+			--web-redirect-uris "$base/api/auth/callback" \
+			--app-roles "@$file" --query appId -o tsv
+	)"
 	sp_id="$(az ad sp create --id "$app_id" --query id -o tsv)"
 	az ad sp update --id "$sp_id" --set appRoleAssignmentRequired=true >/dev/null
 	secret="$(az ad app credential reset --id "$app_id" --display-name magpie --years 1 --query password -o tsv)"
@@ -820,6 +819,7 @@ cmd_check() {
 	local base key person model failed=0 code body mode
 	base="$(url)"
 	person="$(first_person)"
+	[[ -n $person ]] || die "No keys. Add one: ./magpie.sh key add $CLIENT <person>"
 	key="$(<"$DIR/keys/$person.key")"
 	model="$(first_model 'claude-haiku*')"
 	model="${model:-$(first_model '*')}"
@@ -888,6 +888,7 @@ cmd_uitest() {
 	need npm npx
 	local person model
 	person="$(first_person)"
+	[[ -n $person ]] || die "No keys. Add one: ./magpie.sh key add $CLIENT <person>"
 	model="$(first_model 'claude-haiku*')"
 	model="${model:-$(first_model '*')}"
 	(
@@ -1087,17 +1088,19 @@ cmd_use() {
 		codex_strip
 		local tmp
 		tmp="$(mktemp)"
-		{
-			printf '# >>> magpie (./magpie.sh unuse removes this block)\nmodel = "%s"\nmodel_provider = "magpie"\n# <<< magpie\n' "$sonnet"
-			# Top-level model keys must come before any table, so the old ones are parked.
-			awk 'BEGIN { top = 1 }
-				/^\[/ { top = 0 }
-				top && /^(model|model_provider)[[:space:]]*=/ { print "# magpie-was: " $0; next }
-				{ print }' "$CODEX_CONFIG"
-			printf '# >>> magpie providers\n[model_providers.magpie]\nname = "Magpie Gateway (%s)"\nbase_url = "%s/v1"\nwire_api = "responses"\n\n[model_providers.magpie.auth]\ncommand = "cat"\nargs = ["%s"]\n# <<< magpie providers\n' \
-				"$CLIENT" "$base" "$keyfile"
-		} >"$tmp" && cat "$tmp" >"$CODEX_CONFIG"
-		rm -f "$tmp"
+		(
+			trap 'rm -f "$tmp"' EXIT
+			{
+				printf '# >>> magpie (./magpie.sh unuse removes this block)\nmodel = "%s"\nmodel_provider = "magpie"\n# <<< magpie\n' "$sonnet"
+				# Top-level model keys must come before any table, so the old ones are parked.
+				awk 'BEGIN { top = 1 }
+					/^\[/ { top = 0 }
+					top && /^(model|model_provider)[[:space:]]*=/ { print "# magpie-was: " $0; next }
+					{ print }' "$CODEX_CONFIG"
+				printf '# >>> magpie providers\n[model_providers.magpie]\nname = "Magpie Gateway (%s)"\nbase_url = "%s/v1"\nwire_api = "responses"\n\n[model_providers.magpie.auth]\ncommand = "cat"\nargs = ["%s"]\n# <<< magpie providers\n' \
+					"$CLIENT" "$base" "$keyfile"
+			} >"$tmp" && cat "$tmp" >"$CODEX_CONFIG"
+		)
 		say "  model $sonnet through provider magpie"
 	fi
 
@@ -1136,11 +1139,13 @@ cmd_use() {
 				toolCalling: true, vision: true, maxInputTokens: 200000, maxOutputTokens: 32000})')"
 		local tmp
 		tmp="$(mktemp)"
-		jq --argjson models "$entries" '
-			map(select((.name // "") | startswith("Magpie Gateway") | not))
-			+ [{name: "Magpie Gateway", vendor: "customendpoint", apiType: "messages",
-				apiKey: "${input:magpieKey}", models: $models}]' "$VSCODE_MODELS" >"$tmp" && cat "$tmp" >"$VSCODE_MODELS"
-		rm -f "$tmp"
+		(
+			trap 'rm -f "$tmp"' EXIT
+			jq --argjson models "$entries" '
+				map(select((.name // "") | startswith("Magpie Gateway") | not))
+				+ [{name: "Magpie Gateway", vendor: "customendpoint", apiType: "messages",
+					apiKey: "${input:magpieKey}", models: $models}]' "$VSCODE_MODELS" >"$tmp" && cat "$tmp" >"$VSCODE_MODELS"
+		)
 		say "  VS Code asks for the key once: paste the contents of $keyfile"
 		say "  Inline completions still go to GitHub; chat and agent mode can pick the Magpie models."
 	fi

@@ -143,7 +143,7 @@ const guides: Guide[] = [
 			},
 			{
 				title: 'Choose a narrow adjustment',
-				body: 'Choose Monitor only to keep findings without enforcing that detector’s action. For one known harmless value, open Exact-value exceptions and enter the exact detected value and a descriptive label. Exceptions apply to that detector across all connected traffic, not just one user or app.',
+				body: 'Choose Record it to keep findings without enforcing that detector’s action. For one known harmless value, open Exact-value exceptions and enter the exact detected value and a descriptive label. Exceptions apply to that detector across all connected traffic, not just one user or app.',
 				to: '/dlp-tuning',
 				link: 'Open Tune DLP'
 			},

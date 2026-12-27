@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
+import { Link, useRouterState } from '@tanstack/react-router';
 import { useState } from 'react';
 
 import { PageHeader, StatusBanner } from '@/components/Primitives';
@@ -109,9 +109,10 @@ export function DlpTuningPage() {
 		queryKey: ['dlp-tuning'],
 		queryFn: () => magpieApi<Settings>('/api/magpie/dlp')
 	});
+	const searchStr = useRouterState({ select: state => state.location.searchStr });
 	const [chosen, setChosen] = useState('');
 	const [notice, setNotice] = useState('');
-	const initial = new URLSearchParams(window.location.search).get('detector');
+	const initial = new URLSearchParams(searchStr).get('detector');
 	const rule =
 		query.data?.rules.find(r => r.kind === (chosen || initial)) ||
 		query.data?.rules.find(r => r.kind === 'email') ||

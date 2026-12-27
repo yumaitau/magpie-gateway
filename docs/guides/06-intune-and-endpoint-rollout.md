@@ -18,7 +18,7 @@ Paths and registry policies follow vendor specifications verified in `docs/windo
 
 | Coding agent | Windows managed file | Windows HKLM Registry policy | macOS managed location | What Magpie enforces |
 |---|---|---|---|---|
-| **Claude Code** | `C:\Program Files\ClaudeCode\managed-settings.json` | `HKLM\SOFTWARE\Policies\ClaudeCode` (`Settings`, `REG_SZ`) | `/Library/Application Support/ClaudeCode/managed-settings.json` | Sets `ANTHROPIC_BASE_URL` to Magpie `/v1`, sets `DISABLE_TELEMETRY=1`, restricts MCP servers to `https://<magpie>/mcp` (`allowManagedMcpServersOnly: true`) |
+| **Claude Code** | `C:\Program Files\ClaudeCode\managed-settings.json` | `HKLM\SOFTWARE\Policies\ClaudeCode` (`Settings`, `REG_SZ`) | `/Library/Application Support/ClaudeCode/managed-settings.json` | Sets `ANTHROPIC_BASE_URL` to your Magpie gateway base URL, sets `DISABLE_TELEMETRY=1`, restricts MCP servers to `https://<magpie>/mcp` (`allowManagedMcpServersOnly: true`) |
 | **Codex CLI** | `%ProgramData%\OpenAI\Codex\requirements.toml` | *(Platform script, no vendor ADMX)* | `/etc/codex/requirements.toml` (or MDM `com.openai.codex`) | Locks `[mcp_servers.magpie]` streamable HTTP identity to `https://<magpie>/mcp` |
 | **VS Code & GitHub Copilot** | `%ProgramFiles%\GitHubCopilot\managed-settings.json` | `HKLM\SOFTWARE\Policies\GitHubCopilot` (`ChatMCP = registryOnly`) | `/Library/Application Support/GitHubCopilot/managed-settings.json` | Restricts MCP access to registry/approved endpoints (`allowedMcpServers` pointing at `https://<magpie>/mcp`) |
 
@@ -56,7 +56,7 @@ Managed settings steer compliant tools toward Magpie, while **Microsoft Defender
 
 1. In **Enterprise Fleet Rollout**, select **Download Defender Indicators (.csv)**.
 2. Open the CSV and review every row carefully before importing:
-   - `Allow` row for your Magpie Gateway domain (`magpie.agency.gov.au`), `GenerateAlert = FALSE` or `TRUE` per SOC policy.
+   - `Allowed` row for your Magpie Gateway domain (`magpie.agency.gov.au`), `GenerateAlert = FALSE` by default (can be changed to `TRUE` per SOC policy).
    - Reviewable template rows (`Warn` by default) for direct public LLM hosts (`api.openai.com`, `api.anthropic.com`). **Confirm which hosts your agency still permits before changing `Warn` to `Block`.**
 3. In **Microsoft Defender XDR** (`https://security.microsoft.com`), navigate to **Settings → Endpoints → Indicators → URLs/Domains → Import** and upload your reviewed CSV.
 4. For **Essential Eight Application Control**, manage signed `claude`, `codex`, and `Code.exe` publisher rules separately via **Windows App Control for Business (WDAC)** in a pilot ring.
