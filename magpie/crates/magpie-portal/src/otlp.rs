@@ -21,7 +21,13 @@ pub fn configure(env: impl Fn(&str) -> Option<String>) -> Result<Option<Exporter
 		var("OTEL_EXPORTER_OTLP_ENDPOINT"),
 	) {
 		(Some(logs), _) => logs.trim().to_string(),
-		(None, Some(base)) => format!("{}/v1/logs", base.trim().trim_end_matches('/')),
+		(None, Some(base)) => {
+			let mut url = reqwest::Url::parse(base.trim())
+				.map_err(|_| "OTLP endpoint is invalid: Use an http:// or https:// URL.".to_string())?;
+			let trimmed_path = url.path().trim_end_matches('/');
+			url.set_path(&format!("{trimmed_path}/v1/logs"));
+			url.to_string()
+		},
 		(None, None) => return Ok(None),
 	};
 	validate_http_url(&endpoint).map_err(|msg| format!("OTLP endpoint is invalid: {msg}"))?;
@@ -42,10 +48,19 @@ pub fn configure(env: impl Fn(&str) -> Option<String>) -> Result<Option<Exporter
 				.ok_or("OTLP headers must be name=value pairs.")?;
 			let name = name.trim();
 			let decoded = percent_decode(value.trim())?;
-			header::HeaderName::from_bytes(name.as_bytes())
+			let parsed_name = header::HeaderName::from_bytes(name.as_bytes())
 				.map_err(|_| "OTLP header names must be valid HTTP header names.")?;
-			header::HeaderValue::from_str(&decoded)
-				.map_err(|_| "OTLP header values must not contain control characters.")?;
+			if matches!(
+				parsed_name.as_str(),
+				"host" | "content-length" | "transfer-encoding" | "connection"
+			) {
+				return Err("OTLP headers cannot override HTTP framing headers.");
+			}
+			if decoded.chars().any(|c| c.is_control() || !c.is_ascii())
+				|| header::HeaderValue::from_str(&decoded).is_err()
+			{
+				return Err("OTLP header values must be printable ASCII without control characters.");
+			}
 			Ok((name.to_string(), decoded))
 		})
 		.collect::<Result<_, &str>>()?;

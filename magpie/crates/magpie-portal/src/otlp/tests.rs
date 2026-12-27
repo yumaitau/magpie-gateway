@@ -76,6 +76,32 @@ fn configuration_follows_the_standard_exporter_variables() {
 		]))
 		.is_err()
 	);
+	// Query parameters on base endpoint must be preserved after appending /v1/logs.
+	let with_query = configure(env(&[(
+		"OTEL_EXPORTER_OTLP_ENDPOINT",
+		"https://collector.example/otlp?api_key=tok",
+	)]))
+	.unwrap()
+	.unwrap();
+	assert_eq!(
+		with_query.endpoint,
+		"https://collector.example/otlp/v1/logs?api_key=tok"
+	);
+	// Non-ASCII header values and HTTP framing headers must be rejected.
+	assert!(
+		configure(env(&[
+			("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example"),
+			("OTEL_EXPORTER_OTLP_HEADERS", "x-bad=tok%C2%A3"),
+		]))
+		.is_err()
+	);
+	assert!(
+		configure(env(&[
+			("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example"),
+			("OTEL_EXPORTER_OTLP_HEADERS", "Host=evil.example"),
+		]))
+		.is_err()
+	);
 }
 
 #[test]

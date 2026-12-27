@@ -631,26 +631,38 @@ fn decrypt(state: &AppState, id: &str, sealed: &str) -> Result<Credentials, ()> 
 
 #[allow(clippy::result_large_err)]
 fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(PoolKey, Pool), Response> {
-	let bearer = headers
-		.get(header::AUTHORIZATION)
-		.and_then(|h| h.to_str().ok())
-		.and_then(|h| h.trim().split_once([' ', '\t']))
-		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-		.map(|(_, token)| token.trim())
-		.filter(|t| !t.is_empty());
-	let api_key = headers
-		.get("x-api-key")
-		.and_then(|h| h.to_str().ok())
-		.map(str::trim)
-		.filter(|t| !t.is_empty());
-	if bearer.is_some() && api_key.is_some() && bearer != api_key {
+	let mut tokens: Vec<&str> = Vec::new();
+	for value in headers.get_all(header::AUTHORIZATION) {
+		if let Some(token) = value
+			.to_str()
+			.ok()
+			.and_then(|h| h.trim().split_once([' ', '\t']))
+			.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+			.map(|(_, token)| token.trim())
+			.filter(|t| !t.is_empty())
+		{
+			tokens.push(token);
+		}
+	}
+	for value in headers.get_all("x-api-key") {
+		if let Some(token) = value.to_str().ok().map(str::trim).filter(|t| !t.is_empty()) {
+			tokens.push(token);
+		}
+	}
+	if let Some(first) = tokens.first().copied()
+		&& tokens.iter().any(|t| *t != first)
+	{
 		return Err(api_error(
 			StatusCode::UNAUTHORIZED,
 			"authentication_error",
 			"Conflicting API keys.",
 		));
 	}
-	let Some(token) = bearer.or(api_key).filter(|t| t.starts_with("mp_pool_")) else {
+	let Some(token) = tokens
+		.first()
+		.copied()
+		.filter(|t| t.starts_with("mp_pool_"))
+	else {
 		return Err(api_error(
 			StatusCode::UNAUTHORIZED,
 			"authentication_error",
@@ -994,11 +1006,11 @@ async fn forward(
 	// Inspect the entire input, including tool arguments, images' metadata and system instructions.
 	// Identity and destination are derived from the key, never client-supplied headers.
 	let mut governance = governance_headers(&key, provider, &model);
-	if let Some(marking) = headers.get("x-magpie-marking") {
-		governance.insert("x-magpie-marking", marking.clone());
+	for marking in headers.get_all("x-magpie-marking") {
+		governance.append("x-magpie-marking", marking.clone());
 	}
-	if let Some(caveat) = headers.get("x-magpie-caveat") {
-		governance.insert("x-magpie-caveat", caveat.clone());
+	for caveat in headers.get_all("x-magpie-caveat") {
+		governance.append("x-magpie-caveat", caveat.clone());
 	}
 	crate::copy_correlation(&headers, &mut governance);
 	if !governance.contains_key("x-magpie-actor") {
@@ -1347,28 +1359,71 @@ fn add_usage(telemetry: &mut magpie::audit::Telemetry, value: &Value) {
 	}
 }
 
+/// Protocol envelope keys whose numeric values (timestamps, token counts, indices)
+/// are not user/tool payloads. String values are still always inspected.
+const NUMERIC_PROTOCOL_KEYS: &[&str] = &[
+	"created",
+	"created_at",
+	"usage",
+	"input_tokens",
+	"output_tokens",
+	"cache_creation_input_tokens",
+	"cache_read_input_tokens",
+	"total_tokens",
+	"max_tokens",
+	"max_completion_tokens",
+	"index",
+];
+
 fn inspection_text(value: &Value) -> String {
-	fn collect(value: &Value, text: &mut String) {
+	const MAX_DEPTH: usize = 64;
+	fn collect(value: &Value, depth: usize, text: &mut String) {
+		if depth >= MAX_DEPTH {
+			return;
+		}
 		match value {
 			Value::String(s) => {
 				text.push_str(s);
 				text.push('\n');
 			},
+			Value::Number(n) => {
+				text.push_str(&n.to_string());
+				text.push('\n');
+			},
 			Value::Array(values) => {
 				for v in values {
-					collect(v, text);
+					collect(v, depth + 1, text);
 				}
 			},
 			Value::Object(values) => {
-				for v in values.values() {
-					collect(v, text);
+				for (k, v) in values {
+					let is_proto_num = NUMERIC_PROTOCOL_KEYS.contains(&k.as_str());
+					match v {
+						Value::String(s) => {
+							if !is_proto_num {
+								text.push_str(k);
+								text.push_str(": ");
+							}
+							text.push_str(s);
+							text.push('\n');
+						},
+						Value::Number(n) if !is_proto_num => {
+							text.push_str(k);
+							text.push_str(": ");
+							text.push_str(&n.to_string());
+							text.push('\n');
+						},
+						Value::Object(_) if k == "usage" => {},
+						_ if !is_proto_num => collect(v, depth + 1, text),
+						_ => {},
+					}
 				}
 			},
 			_ => {},
 		}
 	}
 	let mut text = String::new();
-	collect(value, &mut text);
+	collect(value, 0, &mut text);
 	text
 }
 
@@ -1446,6 +1501,7 @@ fn guarded_stream(
 		text: String,
 		audited: std::collections::HashSet<String>,
 		total: usize,
+		eof: bool,
 		ended: bool,
 	}
 	let pending = Pending {
@@ -1457,6 +1513,7 @@ fn guarded_stream(
 		text: String::new(),
 		audited: std::collections::HashSet::new(),
 		total: 0,
+		eof: false,
 		ended: false,
 	};
 	futures_util::stream::unfold(pending, |mut p| async move {
@@ -1464,7 +1521,14 @@ fn guarded_stream(
 			if p.ended {
 				return None;
 			}
-			if let Some(frame) = take_sse_frame(&mut p.buffer) {
+			let frame = take_sse_frame(&mut p.buffer).or_else(|| {
+				if p.eof && p.buffer.iter().any(|b| !b.is_ascii_whitespace()) {
+					Some(std::mem::take(&mut p.buffer))
+				} else {
+					None
+				}
+			});
+			if let Some(frame) = frame {
 				let inspect = if let Some(event) = sse_value(&frame) {
 					add_usage(&mut p.completion.telemetry, &event);
 					let delta = event["delta"]
@@ -1512,6 +1576,18 @@ fn guarded_stream(
 				}
 				return Some((Ok(axum::body::Bytes::from(frame)), p));
 			}
+			if p.eof {
+				// Recorded only when the provider finishes; an abandoned or blocked stream keeps its forward event.
+				p.ended = true;
+				let _ = p
+					.state
+					.inner
+					.store
+					.lock()
+					.expect("db")
+					.append_audit(&p.completion);
+				return None;
+			}
 			match p.stream.next().await {
 				Some(Ok(bytes)) => {
 					p.total += bytes.len();
@@ -1532,15 +1608,7 @@ fn guarded_stream(
 					));
 				},
 				None => {
-					// Recorded only when the provider finishes; an abandoned stream keeps its forward event.
-					let _ = p
-						.state
-						.inner
-						.store
-						.lock()
-						.expect("db")
-						.append_audit(&p.completion);
-					return None;
+					p.eof = true;
 				},
 			}
 		}
@@ -1662,6 +1730,19 @@ async fn collect_response(response: reqwest::Response) -> Result<Value, ()> {
 					return Err(());
 				}
 			}
+		}
+	}
+	if buffer.iter().any(|b| !b.is_ascii_whitespace())
+		&& let Some(event) = sse_value(&buffer)
+	{
+		if matches!(
+			event["type"].as_str(),
+			Some("response.completed" | "response.incomplete")
+		) {
+			return event.get("response").cloned().ok_or(());
+		}
+		if matches!(event["type"].as_str(), Some("response.failed" | "error")) {
+			return Err(());
 		}
 	}
 	Err(())

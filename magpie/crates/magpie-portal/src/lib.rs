@@ -3199,14 +3199,14 @@ async fn mcp_check(
 		},
 		Err(err) => return err.into_response(),
 	}
-	if let Some(value) = headers.get("x-magpie-marking") {
-		extra.insert("x-magpie-marking", value.clone());
+	for value in headers.get_all("x-magpie-marking") {
+		extra.append("x-magpie-marking", value.clone());
 	}
-	if let Some(value) = headers.get("x-magpie-caveat") {
-		extra.insert("x-magpie-caveat", value.clone());
+	for value in headers.get_all("x-magpie-caveat") {
+		extra.append("x-magpie-caveat", value.clone());
 	}
-	if let Some(value) = headers.get("x-magpie-groups") {
-		extra.insert("x-magpie-groups", value.clone());
+	for value in headers.get_all("x-magpie-groups") {
+		extra.append("x-magpie-groups", value.clone());
 	}
 	copy_correlation(&headers, &mut extra);
 	let outcome = run_decision(&state, &extra, &text, phase, body.arguments.as_ref()).await;
@@ -3895,9 +3895,11 @@ fn cohort_names(state: &AppState) -> (Vec<String>, Vec<String>) {
 }
 
 fn presented_groups(headers: &HeaderMap) -> Vec<String> {
-	header_str(headers, "x-magpie-groups")
-		.unwrap_or("")
-		.split(',')
+	headers
+		.get_all("x-magpie-groups")
+		.iter()
+		.filter_map(|value| value.to_str().ok())
+		.flat_map(|header| header.split(','))
 		.map(str::trim)
 		.filter(|value| !value.is_empty() && value.len() <= 100)
 		.take(32)
@@ -4713,13 +4715,27 @@ pub(crate) fn telemetry_from(headers: &HeaderMap) -> magpie::audit::Telemetry {
 	}
 }
 
+fn join_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
+	let values: Vec<&str> = headers
+		.get_all(name)
+		.iter()
+		.filter_map(|value| value.to_str().ok())
+		.filter(|value| !value.trim().is_empty())
+		.collect();
+	if values.is_empty() {
+		None
+	} else {
+		Some(values.join("\n"))
+	}
+}
+
 fn metadata_from(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
 	let mut map = std::collections::BTreeMap::new();
-	if let Some(value) = header_str(headers, "x-magpie-marking") {
-		map.insert("classification".into(), value.to_string());
+	if let Some(value) = join_header_values(headers, "x-magpie-marking") {
+		map.insert("classification".into(), value);
 	}
-	if let Some(value) = header_str(headers, "x-magpie-caveat") {
-		map.insert("caveat".into(), value.to_string());
+	if let Some(value) = join_header_values(headers, "x-magpie-caveat") {
+		map.insert("caveat".into(), value);
 	}
 	map
 }
@@ -4859,6 +4875,24 @@ mod tests {
 			Some("PROTECTED")
 		);
 		assert_eq!(meta.get("caveat").map(String::as_str), Some("CABINET"));
+
+		// Multiple marking, caveat, and group headers must all be honoured so a
+		// lower-classification or trial header cannot shadow a stricter header.
+		let mut multi_marked = HeaderMap::new();
+		multi_marked.append("x-magpie-marking", "OFFICIAL".parse().unwrap());
+		multi_marked.append("x-magpie-marking", "PROTECTED".parse().unwrap());
+		multi_marked.append("x-magpie-caveat", "NONE".parse().unwrap());
+		multi_marked.append("x-magpie-caveat", "CABINET".parse().unwrap());
+		multi_marked.append("x-magpie-groups", "trial-team".parse().unwrap());
+		multi_marked.append("x-magpie-groups", "enforced-team, ops".parse().unwrap());
+		let multi_meta = metadata_from(&multi_marked);
+		let scanned = magpie::pspf::scan_metadata(&multi_meta);
+		assert_eq!(scanned.highest(), Some(magpie::pspf::Marking::Protected));
+		assert!(scanned.caveats.contains(&magpie::pspf::Caveat::Cabinet));
+		assert_eq!(
+			presented_groups(&multi_marked),
+			vec!["trial-team", "enforced-team", "ops"]
+		);
 
 		// HTTP/2 (RFC 9113) may split cookies across multiple Cookie header fields.
 		let mut multi_cookie = HeaderMap::new();

@@ -1068,4 +1068,129 @@ fn authenticate_trims_headers_and_rejects_conflicts() {
 		authenticate(&state, &conflicting).err().unwrap().status(),
 		StatusCode::UNAUTHORIZED
 	);
+
+	// Duplicate conflicting x-api-key headers must also be rejected.
+	let mut dup_key = HeaderMap::new();
+	dup_key.append("x-api-key", "mp_pool_test".parse().unwrap());
+	dup_key.append("x-api-key", "mp_pool_other".parse().unwrap());
+	assert_eq!(
+		authenticate(&state, &dup_key).err().unwrap().status(),
+		StatusCode::UNAUTHORIZED
+	);
+}
+
+#[test]
+fn inspection_text_covers_numeric_tool_args_and_skips_protocol_numbers() {
+	let payload = json!({
+		"model": "claude-sonnet",
+		"created": 1700000000,
+		"max_tokens": 1024,
+		"usage": {"input_tokens": 123456782, "output_tokens": 10},
+		"messages": [{
+			"role": "user",
+			"content": [{"type": "tool_use", "input": {"tfn": 123456782_i64, "abn": 12000000041_i64}}]
+		}]
+	});
+	let extracted = inspection_text(&payload);
+	assert!(extracted.contains("tfn: 123456782"), "{extracted}");
+	assert!(extracted.contains("abn: 12000000041"), "{extracted}");
+	assert!(!extracted.contains("1700000000"), "{extracted}");
+	assert!(!extracted.contains("input_tokens"), "{extracted}");
+	let inspected = magpie::dlp::inspect(
+		&extracted,
+		&Default::default(),
+		&magpie::dlp::default_rules(),
+		&[],
+		b"k",
+	);
+	assert!(
+		inspected
+			.hits
+			.iter()
+			.any(|h| h.kind == magpie::dlp::HitKind::Tfn)
+	);
+	assert!(
+		inspected
+			.hits
+			.iter()
+			.any(|h| h.kind == magpie::dlp::HitKind::Abn)
+	);
+}
+
+#[tokio::test]
+async fn sse_eof_trailing_frame_is_inspected_and_collected() {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let app = Router::new()
+		.route(
+			"/leak",
+			axum::routing::get(|| async {
+				(
+					[(header::CONTENT_TYPE, "text/event-stream")],
+					// Missing trailing \n\n before EOF: must still be inspected and blocked.
+					"data: {\"delta\":\"TFN 123 456 782\"}",
+				)
+			}),
+		)
+		.route(
+			"/complete",
+			axum::routing::get(|| async {
+				(
+					[(header::CONTENT_TYPE, "text/event-stream")],
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}",
+				)
+			}),
+		);
+	let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let client = reqwest::Client::new();
+
+	// 1. collect_response handles EOF-terminated response.completed without trailing \n\n.
+	let completed_resp = client
+		.get(format!("http://{addr}/complete"))
+		.send()
+		.await
+		.unwrap();
+	let collected = collect_response(completed_resp).await.unwrap();
+	assert_eq!(collected["id"], "resp_1");
+
+	// 2. guarded_stream inspects and blocks a DLP leak in an EOF-terminated trailing frame.
+	let state = test_state();
+	state
+		.inner
+		.store
+		.lock()
+		.unwrap()
+		.set_guardrail_mode(guardrail::Mode::Enforce, "owner")
+		.unwrap();
+	let leak_resp = client
+		.get(format!("http://{addr}/leak"))
+		.send()
+		.await
+		.unwrap();
+	let mut headers = HeaderMap::new();
+	headers.insert("x-magpie-actor", "owner".parse().unwrap());
+	headers.insert("x-magpie-agent", "key".parse().unwrap());
+	headers.insert("x-magpie-model", "model".parse().unwrap());
+	headers.insert("x-magpie-region", "ap-southeast-2".parse().unwrap());
+	headers.insert("x-magpie-destination", "claude".parse().unwrap());
+	let completion = AuditEvent::new(
+		"subscription-pool",
+		"owner",
+		"key",
+		"",
+		"model",
+		"complete",
+		"done",
+		json!({}),
+	);
+	let chunks: Vec<_> = guarded_stream(leak_resp, state, completion, headers)
+		.collect()
+		.await;
+	let body: String = chunks
+		.into_iter()
+		.map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap())
+		.collect();
+	assert!(body.contains("permission_error"), "{body}");
+	assert!(!body.contains("123 456 782"), "{body}");
+	server.abort();
 }
