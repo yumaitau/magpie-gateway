@@ -258,10 +258,14 @@ export function ControlCentrePage() {
 		setNotice('');
 		setBusy('kill');
 		try {
-			const agents = killAgentsText
-				.split(/[\n,]/)
-				.map(v => v.trim())
-				.filter(Boolean);
+			const agents = [
+				...new Set(
+					killAgentsText
+						.split(/[\n,]/)
+						.map(v => v.trim())
+						.filter(Boolean)
+				)
+			];
 			await magpieApi('/api/magpie/control-centre/kill-switch', {
 				global: nextGlobal,
 				agents

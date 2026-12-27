@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import type { FormEvent, ReactNode } from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { PageHeader, Panel, StatusBanner } from '@/components/Primitives';
 import { magpieApi } from '@/magpie';
@@ -275,21 +275,22 @@ export function MagpiePeoplePage() {
 					)}
 					<Panel>
 						<h3>People with access</h3>
-						<div className="table-wrap">
+						{/* biome-ignore lint/a11y/noNoninteractiveTabindex: Scrollable table region requires keyboard access (WCAG 2.1.1). */}
+						<section className="table-wrap" tabIndex={0} aria-label="People with access">
 							<table>
 								<thead>
 									<tr>
-										<th>Name</th>
-										<th>Email</th>
-										<th>Sign-in</th>
-										<th>Status</th>
-										<th>Actions</th>
+										<th scope="col">Name</th>
+										<th scope="col">Email</th>
+										<th scope="col">Sign-in</th>
+										<th scope="col">Status</th>
+										<th scope="col">Actions</th>
 									</tr>
 								</thead>
 								<tbody>
 									{people.data.users.map(u => (
 										<tr key={u.subject}>
-											<td>{u.name}</td>
+											<th scope="row">{u.name}</th>
 											<td>{u.email}</td>
 											<td>{u.local ? 'Password' : 'Single sign-on'}</td>
 											<td>{u.disabled ? 'Disabled' : 'Enabled'}</td>
@@ -316,29 +317,34 @@ export function MagpiePeoplePage() {
 									))}
 								</tbody>
 							</table>
-						</div>
+						</section>
 					</Panel>
 					<Panel>
 						<h3>Outstanding invitations and resets</h3>
 						{people.data.links.length ? (
-							<div className="table-wrap">
+							<section
+								className="table-wrap"
+								// biome-ignore lint/a11y/noNoninteractiveTabindex: Scrollable table region requires keyboard access (WCAG 2.1.1).
+								tabIndex={0}
+								aria-label="Outstanding invitations and resets"
+							>
 								<table>
 									<thead>
 										<tr>
-											<th>Person</th>
-											<th>Type</th>
-											<th>Expires</th>
-											<th>Action</th>
+											<th scope="col">Person</th>
+											<th scope="col">Type</th>
+											<th scope="col">Expires</th>
+											<th scope="col">Action</th>
 										</tr>
 									</thead>
 									<tbody>
 										{people.data.links.map(l => (
 											<tr key={l.id}>
-												<td>
+												<th scope="row">
 													{l.name}
 													<br />
 													{l.email}
-												</td>
+												</th>
 												<td>{l.kind === 'invite' ? 'Invitation' : 'Password reset'}</td>
 												<td>
 													{new Date(l.expiresAt).toLocaleString()}
@@ -358,7 +364,7 @@ export function MagpiePeoplePage() {
 										))}
 									</tbody>
 								</table>
-							</div>
+							</section>
 						) : (
 							<p>No outstanding links.</p>
 						)}
@@ -456,6 +462,11 @@ export function MagpieAcceptPage() {
 	const [busy, setBusy] = useState(false);
 	const [done, setDone] = useState(false);
 	const invited = location.pathname.endsWith('accept-invitation');
+	useEffect(() => {
+		if (location.hash) {
+			history.replaceState(null, '', location.pathname);
+		}
+	}, []);
 	async function submit(e: FormEvent<HTMLFormElement>) {
 		e.preventDefault();
 		setError('');

@@ -62,6 +62,8 @@ export function SiemSinksPage() {
 		setNotice('');
 		setBusy('save');
 		try {
+			const isSentinel = kind === 'sentinel';
+			const useClientCreds = isSentinel && authMode === 'client-credentials';
 			await magpieApi('/api/magpie/sinks', {
 				id: '',
 				name,
@@ -69,12 +71,12 @@ export function SiemSinksPage() {
 				enabled,
 				capturePayloads: false,
 				endpoint,
-				dcrImmutableId,
-				streamName,
-				authMode,
-				tenantId,
-				clientId,
-				secret
+				dcrImmutableId: isSentinel ? dcrImmutableId : '',
+				streamName: isSentinel ? streamName : '',
+				authMode: isSentinel ? authMode : 'managed-identity',
+				tenantId: useClientCreds ? tenantId : '',
+				clientId: isSentinel ? clientId : '',
+				secret: isSentinel && !useClientCreds ? '' : secret
 			});
 			setSecret('');
 			setEndpoint('');
@@ -99,6 +101,7 @@ export function SiemSinksPage() {
 				`/api/magpie/sinks/${encodeURIComponent(id)}/test`,
 				{}
 			);
+			await queryClient.invalidateQueries({ queryKey: ['magpie-sinks'] });
 			if (res.ok) setNotice(res.message || 'Test event delivered.');
 			else setError(res.error || 'Test delivery failed.');
 		} catch (err) {
@@ -303,7 +306,10 @@ export function SiemSinksPage() {
 								<select
 									id="sink-kind"
 									value={kind}
-									onChange={e => setKind(e.target.value as AuditSink['kind'])}
+									onChange={e => {
+										setKind(e.target.value as AuditSink['kind']);
+										setSecret('');
+									}}
 								>
 									<option value="sentinel">Microsoft Sentinel (Logs Ingestion API)</option>
 									<option value="otlp">OpenTelemetry (OTLP/HTTP JSON)</option>
@@ -355,9 +361,10 @@ export function SiemSinksPage() {
 									<select
 										id="sink-auth"
 										value={authMode}
-										onChange={e =>
-											setAuthMode(e.target.value as 'managed-identity' | 'client-credentials')
-										}
+										onChange={e => {
+											setAuthMode(e.target.value as 'managed-identity' | 'client-credentials');
+											setSecret('');
+										}}
 									>
 										<option value="managed-identity">
 											Azure Managed Identity (recommended on Azure)

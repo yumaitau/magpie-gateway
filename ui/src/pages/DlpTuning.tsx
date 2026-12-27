@@ -459,11 +459,11 @@ function Tuner({
 							<table>
 								<thead>
 									<tr>
-										<th>Version</th>
-										<th>Detector</th>
-										<th>Action</th>
-										<th>Why it matched</th>
-										<th>Position (UTF-8 bytes)</th>
+										<th scope="col">Version</th>
+										<th scope="col">Detector</th>
+										<th scope="col">Action</th>
+										<th scope="col">Why it matched</th>
+										<th scope="col">Position (UTF-8 bytes)</th>
 									</tr>
 								</thead>
 								<tbody>

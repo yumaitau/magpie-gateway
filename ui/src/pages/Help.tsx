@@ -33,7 +33,7 @@ const guides: Guide[] = [
 			},
 			{
 				title: 'Connect your app',
-				body: 'Press Copy bootstrap prompt above and paste it into your coding agent. Leave the model on automatic or search the full catalog. For manual setup, open Client Setup. Select your app or SDK, model, gateway base URL and gateway key. Copy the generated settings into your app, send a request and confirm it worked.',
+				body: 'Press Copy bootstrap prompt above and paste it into your coding agent. Leave the model on automatic or search the full catalogue. For manual setup, open Client Setup. Select your app or SDK, model, gateway base URL and gateway key. Copy the generated settings into your app, send a request and confirm it worked.',
 				to: '/llm/client-setup',
 				link: 'Open Client Setup'
 			},
@@ -71,21 +71,21 @@ const guides: Guide[] = [
 		id: 'model-sync',
 		title: 'Find new Claude, Codex, Grok and OpenCode models',
 		description:
-			'Model suggestions sync automatically. A catalog entry describes a model; your provider account and gateway policies determine whether you can use it.',
+			'Model suggestions sync automatically. A catalogue entry describes a model; your provider account and gateway policies determine whether you can use it.',
 		steps: [
 			{
-				title: 'Check catalog freshness',
-				body: 'Open Models and expand Model catalog. Magpie checks models.dev on startup and hourly. Administrators can press Sync now. If the source is unavailable, the last successful catalog stays available and Magpie retries after five minutes.',
+				title: 'Check catalogue freshness',
+				body: 'Open Models and expand Model catalogue. Magpie checks models.dev on startup and hourly. Administrators can press Sync now. If the source is unavailable, the last successful catalogue stays available and Magpie retries after five minutes.',
 				to: '/llm/models',
 				link: 'Open Models'
 			},
 			{
 				title: 'Choose the correct provider',
-				body: 'Claude Code uses models from your Anthropic route; Codex uses your OpenAI route. Grok uses xAI. OpenCode can use many providers; OpenCode Zen and Go are separate catalog providers. For a custom endpoint, select Catalog provider in the model picker. Model IDs may differ between providers.'
+				body: 'Claude Code uses models from your Anthropic route; Codex uses your OpenAI route. Grok uses xAI. OpenCode can use many providers; OpenCode Zen and Go are separate catalogue providers. For a custom endpoint, select Catalogue provider in the model picker. Model IDs may differ between providers.'
 			},
 			{
 				title: 'Select or type a model',
-				body: 'Open Models → All catalog models to browse every provider, even those not yet connected. Search by name, such as Opus 5.5 or Codex, and press Configure to start a draft. Configured routes shows only routes already added to your gateway. Getting Started, Client Setup, Chat Playground and virtual routing share a Model picker that searches the full catalog. It selects a matching configured route or offers Set up this model. Existing wildcard routes can also choose a Specific model in Chat Playground or Client Setup. A model missing from the public catalog can still be typed by its exact provider ID. Sync does not change cost rates or the models advertised by the gateway discovery endpoint.'
+				body: 'Open Models → All catalogue models to browse every provider, even those not yet connected. Search by name, such as Opus 5.5 or Codex, and press Configure to start a draft. Configured routes shows only routes already added to your gateway. Getting Started, Client Setup, Chat Playground and virtual routing share a Model picker that searches the full catalogue. It selects a matching configured route or offers Set up this model. Existing wildcard routes can also choose a Specific model in Chat Playground or Client Setup. A model missing from the public catalogue can still be typed by its exact provider ID. Sync does not change cost rates or the models advertised by the gateway discovery endpoint.'
 			},
 			{
 				title: 'Verify access and connect',
