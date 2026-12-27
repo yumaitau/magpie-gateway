@@ -828,7 +828,11 @@ async fn apply_preset(
 		},
 	};
 
-	// 2. Settings document (respects second-person approval).
+	// 2. Collect settings and DLP rule changes and persist them atomically in one transaction.
+	let now = Utc::now();
+	let now_rfc3339 = now.to_rfc3339();
+	let mut batch_changes: Vec<(magpie::change::Revision, Option<Document>)> = Vec::new();
+
 	let settings_changed = settings.sovereign_mode != preset.sovereign_mode
 		|| settings.telemetry_enabled != preset.telemetry_enabled
 		|| settings.retention_days != preset.retention_days;
@@ -839,6 +843,20 @@ async fn apply_preset(
 		{
 			skipped_pending.push("Governance settings (already has a pending change)".into());
 		} else {
+			let existing = match store.get_document("settings", "global") {
+				Ok(doc) => doc,
+				Err(_) => {
+					return json_error(
+						StatusCode::INTERNAL_SERVER_ERROR,
+						"Could not load governance settings.",
+					);
+				},
+			};
+			let before = existing
+				.as_ref()
+				.map(|doc| doc.body.clone())
+				.unwrap_or(json!({}));
+			let next_revision = existing.as_ref().map(|doc| doc.revision + 1).unwrap_or(1);
 			let next_body = json!({
 				"sovereignMode": preset.sovereign_mode,
 				"telemetryEnabled": preset.telemetry_enabled,
@@ -848,27 +866,31 @@ async fn apply_preset(
 				"requireApproval": settings.require_approval,
 				"approvedProtected": settings.approved_protected,
 			});
-			match save_revision_in_store(
-				&store,
+			let revision = magpie::change::propose(
 				"settings",
 				"global",
 				actor,
-				next_body,
+				before,
+				next_body.clone(),
 				settings.require_approval,
-			) {
-				Ok(magpie::change::RevisionStatus::Pending) => {
-					pending_approval.push("Governance settings".into());
-				},
-				Ok(_) => {
-					applied_immediate.push("Governance settings updated".into());
-				},
-				Err(_) => {
-					return json_error(
-						StatusCode::INTERNAL_SERVER_ERROR,
-						"Could not save governance settings.",
-					);
-				},
+				now,
+			);
+			let document =
+				(revision.status == magpie::change::RevisionStatus::Active).then(|| Document {
+					kind: "settings".into(),
+					id: "global".into(),
+					body: next_body,
+					revision: next_revision,
+					updated_at: now_rfc3339.clone(),
+					updated_by: actor.into(),
+					active: true,
+				});
+			if revision.status == magpie::change::RevisionStatus::Pending {
+				pending_approval.push("Governance settings".into());
+			} else {
+				applied_immediate.push("Governance settings updated".into());
 			}
+			batch_changes.push((revision, document));
 		}
 	}
 
@@ -890,34 +912,59 @@ async fn apply_preset(
 			));
 			continue;
 		}
-		let mut updated = rule.clone();
-		updated.enabled = enabled;
-		updated.action = action;
-		match save_revision_in_store(
-			&store,
-			"dlp_rule",
-			&updated.id,
-			actor,
-			json!(updated),
-			settings.require_approval,
-		) {
-			Ok(magpie::change::RevisionStatus::Pending) => {
-				pending_approval.push(format!("DLP · {}", dlp::kind_name(rule.kind)));
-			},
-			Ok(_) => {
-				applied_immediate.push(format!(
-					"DLP · {} set to {}",
-					dlp::kind_name(rule.kind),
-					rule_state_label(enabled, action)
-				));
-			},
+		let existing = match store.get_document("dlp_rule", &rule.id) {
+			Ok(doc) => doc,
 			Err(_) => {
 				return json_error(
 					StatusCode::INTERNAL_SERVER_ERROR,
-					"Could not save DLP rule change.",
+					"Could not load DLP rule.",
 				);
 			},
+		};
+		let before = existing
+			.as_ref()
+			.map(|doc| doc.body.clone())
+			.unwrap_or(json!({}));
+		let next_revision = existing.as_ref().map(|doc| doc.revision + 1).unwrap_or(1);
+		let mut updated = rule.clone();
+		updated.enabled = enabled;
+		updated.action = action;
+		let after = json!(updated);
+		let revision = magpie::change::propose(
+			"dlp_rule",
+			&updated.id,
+			actor,
+			before,
+			after.clone(),
+			settings.require_approval,
+			now,
+		);
+		let document = (revision.status == magpie::change::RevisionStatus::Active).then(|| Document {
+			kind: "dlp_rule".into(),
+			id: updated.id.clone(),
+			body: after,
+			revision: next_revision,
+			updated_at: now_rfc3339.clone(),
+			updated_by: actor.into(),
+			active: true,
+		});
+		if revision.status == magpie::change::RevisionStatus::Pending {
+			pending_approval.push(format!("DLP · {}", dlp::kind_name(rule.kind)));
+		} else {
+			applied_immediate.push(format!(
+				"DLP · {} set to {}",
+				dlp::kind_name(rule.kind),
+				rule_state_label(enabled, action)
+			));
 		}
+		batch_changes.push((revision, document));
+	}
+
+	if !batch_changes.is_empty() && store.save_changes(&batch_changes).is_err() {
+		return json_error(
+			StatusCode::INTERNAL_SERVER_ERROR,
+			"Could not save posture preset changes.",
+		);
 	}
 
 	let _ = store.append_audit(&AuditEvent::new(
@@ -964,11 +1011,10 @@ async fn list_approvals(State(state): State<AppState>, headers: HeaderMap) -> Re
 	let approval_docs = store.list_documents("approval").unwrap_or_default();
 	drop(store);
 
-	let actor = session_actor(&session);
 	let revisions: Vec<Value> = pending_revisions
 		.into_iter()
 		.map(|rev| {
-			let is_own = actor.trim().eq_ignore_ascii_case(rev.actor.trim());
+			let is_own = is_self_approval_item(&rev.actor, "", &session);
 			let cannot_reason = if !can_approve {
 				Some("Requires the Approve permission.")
 			} else if is_own {
@@ -1069,6 +1115,12 @@ async fn decide_revision(
 				return json_error(
 					StatusCode::CONFLICT,
 					"Only a pending revision can be approved.",
+				);
+			}
+			if is_self_approval_item(&revision.actor, "", &session) {
+				return json_error(
+					StatusCode::FORBIDDEN,
+					"A different person must approve this change.",
 				);
 			}
 			if let Err(error) = magpie::change::approve(&mut revision, actor) {

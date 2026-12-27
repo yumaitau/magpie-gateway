@@ -2286,6 +2286,13 @@ async fn approve_revision(
 		)
 			.into_response();
 	}
+	if is_self_approval_item(&revision.actor, "", &session) {
+		return (
+			StatusCode::FORBIDDEN,
+			"A different person must approve this change.",
+		)
+			.into_response();
+	}
 	if let Err(error) = magpie::change::approve(&mut revision, actor) {
 		return (StatusCode::FORBIDDEN, error.to_string()).into_response();
 	}
@@ -2612,6 +2619,26 @@ async fn settings_post(
 		)
 			.into_response();
 	}
+	let parse_bool = |raw: &str, allow_empty: bool, label: &str| -> Result<bool, String> {
+		match raw.trim() {
+			"true" => Ok(true),
+			"false" => Ok(false),
+			"" if allow_empty => Ok(false),
+			_ => Err(format!("{label} must be true or false.")),
+		}
+	};
+	let sovereign = match parse_bool(&form.sovereign, false, "Sovereign mode") {
+		Ok(v) => v,
+		Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+	};
+	let telemetry = match parse_bool(&form.telemetry, false, "Telemetry") {
+		Ok(v) => v,
+		Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+	};
+	let kill_global = match parse_bool(&form.kill_global, true, "Global kill switch") {
+		Ok(v) => v,
+		Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+	};
 	let actor = session_actor(&session);
 	let mut agents = form
 		.kill_agent
@@ -2634,7 +2661,7 @@ async fn settings_post(
 			.into_response();
 	}
 	let kill = KillSwitch {
-		global: form.kill_global == "true",
+		global: kill_global,
 		agents,
 	};
 	if save_revision(
@@ -2655,8 +2682,8 @@ async fn settings_post(
 	}
 	let current = load_settings(&state);
 	let body = json!({
-		"sovereignMode": form.sovereign == "true",
-		"telemetryEnabled": form.telemetry == "true",
+		"sovereignMode": sovereign,
+		"telemetryEnabled": telemetry,
 		"presidioAnalyzerUrl": presidio,
 		"capturePayloads": current.capture_payloads,
 		"retentionDays": form.retention,
@@ -2693,9 +2720,10 @@ async fn settings_post(
 }
 
 async fn use_cases_csv(State(state): State<AppState>, headers: HeaderMap) -> Response {
-	if let Err(response) = require(&state, &headers, Permission::ExportPolicy) {
-		return response;
-	}
+	let session = match require(&state, &headers, Permission::ExportPolicy) {
+		Ok(session) => session,
+		Err(response) => return response,
+	};
 	let docs = state
 		.inner
 		.store
@@ -2709,6 +2737,16 @@ async fn use_cases_csv(State(state): State<AppState>, headers: HeaderMap) -> Res
 		.filter_map(|doc| serde_json::from_value::<Approval>(doc.body.clone()).ok())
 		.map(|approval| approval.use_case)
 		.collect::<Vec<_>>();
+	let _ = record_audit(
+		&state,
+		"audit",
+		session_actor(&session),
+		"",
+		"",
+		"",
+		"allow",
+		"Exported AI use-case register CSV",
+	);
 	(
 		[
 			(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -2824,9 +2862,10 @@ async fn use_cases_import(
 }
 
 async fn export_docs(State(state): State<AppState>, headers: HeaderMap) -> Response {
-	if let Err(response) = require(&state, &headers, Permission::ExportPolicy) {
-		return response;
-	}
+	let session = match require(&state, &headers, Permission::ExportPolicy) {
+		Ok(session) => session,
+		Err(response) => return response,
+	};
 	let mut docs = state
 		.inner
 		.store
@@ -2841,6 +2880,16 @@ async fn export_docs(State(state): State<AppState>, headers: HeaderMap) -> Respo
 				"policy" | "dlp_rule" | "approval" | "provider" | "agent" | "argument_rule"
 			)
 	});
+	let _ = record_audit(
+		&state,
+		"audit",
+		session_actor(&session),
+		"",
+		"",
+		"",
+		"allow",
+		"Exported policy bundle JSON",
+	);
 	Json(json!({"example": state.inner.config.demo, "documents": docs})).into_response()
 }
 
@@ -3095,10 +3144,16 @@ async fn mcp_check(
 	headers: HeaderMap,
 	Json(body): Json<McpCheckRequest>,
 ) -> Response {
-	let phase = if body.phase == "response" {
-		Phase::Response
-	} else {
-		Phase::Request
+	let phase = match body.phase.trim().to_ascii_lowercase().as_str() {
+		"" | "request" => Phase::Request,
+		"response" => Phase::Response,
+		_ => {
+			return (
+				StatusCode::BAD_REQUEST,
+				"Phase must be request or response.",
+			)
+				.into_response();
+		},
 	};
 	let text = body
 		.result_text
@@ -3281,7 +3336,9 @@ async fn fetch_presidio(
 	if !response.status().is_success() {
 		return Err(format!("HTTP {}", response.status().as_u16()));
 	}
-	let bytes = read_body_limited(response, 2 * 1024 * 1024).await?;
+	let bytes = read_body_limited(response, 2 * 1024 * 1024)
+		.await
+		.map_err(|_| "response unreadable or too large".to_string())?;
 	let body = String::from_utf8(bytes).map_err(|_| "non-UTF-8 response".to_string())?;
 	presidio::parse_analyzer_response(&body).map_err(|_| "invalid analyser response".to_string())
 }

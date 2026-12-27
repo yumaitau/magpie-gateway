@@ -8,8 +8,28 @@ fn env(name: &str) -> Option<String> {
 	std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+fn clean_trimmed(raw: Option<String>) -> Option<String> {
+	raw
+		.map(|value| value.trim().to_string())
+		.filter(|value| !value.is_empty())
+}
+
+fn env_trimmed(name: &str) -> Option<String> {
+	clean_trimmed(std::env::var(name).ok())
+}
+
+fn clean_secret(raw: Option<String>) -> Option<String> {
+	raw
+		.map(|value| value.trim_end_matches(['\r', '\n']).to_string())
+		.filter(|value| !value.trim().is_empty())
+}
+
+fn env_secret(name: &str) -> Option<String> {
+	clean_secret(std::env::var(name).ok())
+}
+
 fn flag(name: &str) -> bool {
-	env(name).as_deref() == Some("1")
+	env_trimmed(name).as_deref() == Some("1")
 }
 
 fn fail(message: &str) -> ! {
@@ -19,10 +39,10 @@ fn fail(message: &str) -> ! {
 
 #[tokio::main]
 async fn main() {
-	let database = env("MAGPIE_DATABASE_URL").unwrap_or_else(|| "magpie.sqlite".into());
+	let database = env_trimmed("MAGPIE_DATABASE_URL").unwrap_or_else(|| "magpie.sqlite".into());
 	let demo = flag("MAGPIE_DEMO");
 	let mock_idp = flag("MAGPIE_MOCK_IDP");
-	let secret = magpie::resolve_session_secret(env("MAGPIE_SESSION_SECRET").as_deref(), demo)
+	let secret = magpie::resolve_session_secret(env_secret("MAGPIE_SESSION_SECRET").as_deref(), demo)
 		.unwrap_or_else(|error| fail(&error.to_string()));
 
 	// MAGPIE_ADMIN_PASSWORD turns on the local administrator. MAGPIE_BREAK_GLASS=1
@@ -30,7 +50,7 @@ async fn main() {
 	let mut break_glass = BreakGlassConfig::default();
 	let password = match (env("MAGPIE_ADMIN_PASSWORD"), flag("MAGPIE_BREAK_GLASS")) {
 		(Some(password), _) => {
-			break_glass.username = env("MAGPIE_ADMIN_USER").unwrap_or_else(|| "admin".into());
+			break_glass.username = env_trimmed("MAGPIE_ADMIN_USER").unwrap_or_else(|| "admin".into());
 			Some(password)
 		},
 		(None, true) => Some(env("MAGPIE_BREAK_GLASS_PASSWORD").unwrap_or_else(|| {
@@ -48,11 +68,12 @@ async fn main() {
 	}
 
 	// MAGPIE_ENTRA_TENANT_ID is a shortcut for the Entra v2.0 issuer.
-	let (oidc_kind, issuer) = match (env("MAGPIE_ENTRA_TENANT_ID"), env("MAGPIE_OIDC_ISSUER")) {
+	let (oidc_kind, issuer) = match (
+		env_trimmed("MAGPIE_ENTRA_TENANT_ID"),
+		env_trimmed("MAGPIE_OIDC_ISSUER"),
+	) {
 		(Some(tenant), _) => {
-			let tenant = tenant.trim().to_string();
-			if tenant.is_empty()
-				|| tenant.len() > 200
+			if tenant.len() > 200
 				|| tenant.contains("..")
 				|| tenant
 					.chars()
@@ -74,7 +95,7 @@ async fn main() {
 		),
 		(None, None) => (OidcProviderKind::Generic, String::new()),
 	};
-	let client_id = env("MAGPIE_OIDC_CLIENT_ID").unwrap_or_else(|| {
+	let client_id = env_trimmed("MAGPIE_OIDC_CLIENT_ID").unwrap_or_else(|| {
 		if mock_idp {
 			"magpie".into()
 		} else {
@@ -82,9 +103,9 @@ async fn main() {
 		}
 	});
 	let mut role_map = RoleMap::default();
-	role_map.extend_from(env);
+	role_map.extend_from(env_trimmed);
 
-	let guardrail_mode = env("MAGPIE_GUARDRAIL_MODE")
+	let guardrail_mode = env_trimmed("MAGPIE_GUARDRAIL_MODE")
 		.unwrap_or_else(|| "enforce".into())
 		.parse::<magpie::guardrail::Mode>()
 		.unwrap_or_else(|error| fail(&error.to_string()));
@@ -92,13 +113,13 @@ async fn main() {
 		"Magpie initial guardrail mode (used only when unset): {}",
 		guardrail_mode.as_str()
 	);
-	let gateway_admin_url = env("MAGPIE_GATEWAY_ADMIN_URL").unwrap_or_default();
+	let gateway_admin_url = env_trimmed("MAGPIE_GATEWAY_ADMIN_URL").unwrap_or_default();
 	if !gateway_admin_url.is_empty()
 		&& let Err(msg) = magpie_portal::validate_http_url(&gateway_admin_url)
 	{
 		fail(&format!("MAGPIE_GATEWAY_ADMIN_URL is invalid: {msg}"));
 	}
-	let public_url = env("MAGPIE_PUBLIC_URL").unwrap_or_default();
+	let public_url = env_trimmed("MAGPIE_PUBLIC_URL").unwrap_or_default();
 	if !public_url.is_empty()
 		&& let Err(msg) = magpie_portal::validate_http_url(&public_url)
 	{
@@ -125,23 +146,23 @@ async fn main() {
 		}
 	}
 	let config = magpie_portal::Config {
-		gateway_ui_dir: env("MAGPIE_GATEWAY_UI_DIR").unwrap_or_default(),
+		gateway_ui_dir: env_trimmed("MAGPIE_GATEWAY_UI_DIR").unwrap_or_default(),
 		gateway_admin_url,
 		guardrail_mode,
 		database_path: database,
-		cookie_secure: env("MAGPIE_COOKIE_SECURE").as_deref() != Some("0"),
+		cookie_secure: env_trimmed("MAGPIE_COOKIE_SECURE").as_deref() != Some("0"),
 		demo,
 		seed_examples: flag("MAGPIE_SEED_EXAMPLES"),
 		mock_idp,
 		oidc_kind,
 		issuer,
-		audience: env("MAGPIE_OIDC_AUDIENCE").unwrap_or_else(|| client_id.clone()),
+		audience: env_trimmed("MAGPIE_OIDC_AUDIENCE").unwrap_or_else(|| client_id.clone()),
 		client_id,
-		client_secret: env("MAGPIE_OIDC_CLIENT_SECRET").unwrap_or_default(),
+		client_secret: env_secret("MAGPIE_OIDC_CLIENT_SECRET").unwrap_or_default(),
 		public_url,
 		role_map,
-		webhook_token: env("MAGPIE_WEBHOOK_TOKEN").unwrap_or_default(),
-		otlp_token: env("MAGPIE_OTLP_TOKEN").unwrap_or_default(),
+		webhook_token: env_secret("MAGPIE_WEBHOOK_TOKEN").unwrap_or_default(),
+		otlp_token: env_secret("MAGPIE_OTLP_TOKEN").unwrap_or_default(),
 		bootstrap_models,
 		bootstrap_protected: env("MAGPIE_APPROVED_PROTECTED")
 			.unwrap_or_default()
@@ -149,14 +170,14 @@ async fn main() {
 			.map(|item| item.trim().to_string())
 			.filter(|item| !item.is_empty())
 			.collect(),
-		bootstrap_owner: env("MAGPIE_BOOTSTRAP_OWNER").unwrap_or_default(),
+		bootstrap_owner: env_trimmed("MAGPIE_BOOTSTRAP_OWNER").unwrap_or_default(),
 		hmac_secret: secret.clone(),
 		session_secret: secret,
-		scim_token: env("MAGPIE_SCIM_TOKEN").unwrap_or_default(),
+		scim_token: env_secret("MAGPIE_SCIM_TOKEN").unwrap_or_default(),
 		break_glass,
 		idle: Duration::from_secs(30 * 60),
 		absolute: Duration::from_secs(12 * 60 * 60),
-		listen: env("MAGPIE_LISTEN").unwrap_or_else(|| "127.0.0.1:8088".into()),
+		listen: env_trimmed("MAGPIE_LISTEN").unwrap_or_else(|| "127.0.0.1:8088".into()),
 	};
 	if !config.oidc_enabled() && !config.break_glass.enabled && !demo {
 		fail(
@@ -205,4 +226,29 @@ async fn shutdown_signal() {
 		() = terminate => {},
 	}
 	println!("Magpie Gateway portal shutting down cleanly.");
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn env_helpers_trim_config_and_strip_secret_newlines() {
+		assert_eq!(
+			clean_trimmed(Some("  client-1 \n".into())),
+			Some("client-1".into())
+		);
+		assert_eq!(clean_trimmed(Some("  \t\n ".into())), None);
+		assert_eq!(clean_trimmed(None), None);
+
+		assert_eq!(
+			clean_secret(Some("tok-with-trailing-lf\r\n".into())),
+			Some("tok-with-trailing-lf".into())
+		);
+		assert_eq!(clean_secret(Some("   \n".into())), None);
+		assert_eq!(
+			clean_secret(Some(" leading-space-kept\n".into())),
+			Some(" leading-space-kept".into())
+		);
+	}
 }

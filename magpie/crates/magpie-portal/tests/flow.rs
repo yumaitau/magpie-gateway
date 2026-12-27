@@ -4491,4 +4491,78 @@ async fn scim_auth_presidio_redaction_audit_export_and_import_guards() {
 		.await
 		.unwrap();
 	assert_eq!(test_oidc.status(), StatusCode::BAD_REQUEST);
+
+	// 8. POST /settings rejects malformed boolean values instead of silently disabling sovereign mode.
+	let bad_bool = sam
+		.post(format!("{base}/settings"))
+		.form(&[
+			("sovereign", "yes"),
+			("telemetry", "false"),
+			("presidio", ""),
+			("retention", "365"),
+		])
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_bool.status(), StatusCode::BAD_REQUEST);
+
+	// 9. GET /use-cases.csv and GET /api/export record audit events.
+	assert_eq!(
+		sam
+			.get(format!("{base}/use-cases.csv"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::OK
+	);
+	assert_eq!(
+		sam
+			.get(format!("{base}/api/export"))
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::OK
+	);
+	let export_audit = sam
+		.get(format!("{base}/audit?kind=audit"))
+		.send()
+		.await
+		.unwrap()
+		.text()
+		.await
+		.unwrap();
+	assert!(
+		export_audit.contains("Exported AI use-case register CSV"),
+		"expected use-cases.csv export audit row: {export_audit}"
+	);
+	assert!(
+		export_audit.contains("Exported policy bundle JSON"),
+		"expected /api/export audit row: {export_audit}"
+	);
+
+	// 10. POST /mcp/check rejects unknown phase strings instead of silently treating them as request.
+	let bad_phase = reqwest::Client::new()
+		.post(format!("{base}/mcp/check"))
+		.json(&json!({
+			"method": "tools/call",
+			"agentId": "agent-1",
+			"phase": "resp",
+			"tool": "example_search",
+			"destinationRegion": "ap-southeast-2",
+			"destinationName": "example-au",
+			"actor": "sam"
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(bad_phase.status(), StatusCode::BAD_REQUEST);
+	assert!(
+		bad_phase
+			.text()
+			.await
+			.unwrap()
+			.contains("Phase must be request or response.")
+	);
 }
