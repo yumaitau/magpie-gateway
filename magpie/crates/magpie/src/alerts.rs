@@ -68,7 +68,14 @@ impl Destination {
 			"blocked" => matches!(decision, "block" | "deny" | "reject" | "require approval"),
 			"changes" => matches!(
 				event.kind.as_str(),
-				"settings" | "policy" | "access" | "config" | "gateway-config" | "account"
+				"settings"
+					| "policy"
+					| "access"
+					| "config"
+					| "gateway-config"
+					| "account"
+					| "sinks"
+					| "subscription-pool"
 			),
 			_ => false,
 		}
@@ -389,5 +396,47 @@ mod tests {
 		);
 		// Negative attempt count must never panic when computing exponential backoff.
 		s.finish_alert("does-not-exist", -1, Some("err")).unwrap();
+	}
+
+	#[test]
+	fn changes_trigger_covers_siem_sinks_and_subscription_pools_without_looping() {
+		let d = Destination {
+			trigger: "changes".into(),
+			enabled: true,
+			..Default::default()
+		};
+		for kind in [
+			"settings",
+			"policy",
+			"access",
+			"gateway-config",
+			"account",
+			"sinks",
+			"subscription-pool",
+		] {
+			assert!(
+				d.matches(&AuditEvent::new(
+					kind,
+					"admin",
+					"",
+					"",
+					"",
+					"allow",
+					"",
+					json!({})
+				)),
+				"expected changes trigger to match {kind}"
+			);
+		}
+		assert!(!d.matches(&AuditEvent::new(
+			"alerts",
+			"admin",
+			"",
+			"",
+			"",
+			"allow",
+			"",
+			json!({})
+		)));
 	}
 }

@@ -4,7 +4,7 @@
 //! `postgres://` URL is refused by the portal rather than opened as a file.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -172,6 +172,17 @@ impl Store {
 		let store = Self { conn };
 		store.migrate()?;
 		Ok(store)
+	}
+
+	/// Open an existing SQLite database strictly read-only without creating a
+	/// new file or running DDL migrations.
+	pub fn open_read_only(path: &str) -> Result<Self> {
+		let conn = Connection::open_with_flags(
+			path,
+			OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+		)?;
+		conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+		Ok(Self { conn })
 	}
 
 	pub fn migrate(&self) -> Result<()> {
@@ -769,7 +780,7 @@ impl Store {
 						if lower.contains("sovereign")
 							|| lower.contains("australia")
 							|| lower.contains("protected")
-							|| lower.contains("secret")
+							|| reason.contains("SECRET")
 						{
 							stats.sovereign_denies += 1;
 						}
@@ -1079,6 +1090,32 @@ mod tests {
 				serde_json::json!({"hits": [{"kind": "marking"}]}),
 			))
 			.unwrap();
+		// PSPF SECRET block counts as a sovereign/classification deny.
+		store
+			.append_audit(&AuditEvent::new(
+				"decision",
+				"alex@example.gov.au",
+				"agent-1",
+				"",
+				"example-au",
+				"block",
+				"SECRET and TOP SECRET are not authorised for this gateway.",
+				serde_json::json!({"hits": []}),
+			))
+			.unwrap();
+		// Non-sovereign DLP secret block must NOT inflate sovereign_denies.
+		store
+			.append_audit(&AuditEvent::new(
+				"decision",
+				"alex@example.gov.au",
+				"agent-1",
+				"",
+				"example-au",
+				"block",
+				"Blocked: AWS secret detected.",
+				serde_json::json!({"hits": [{"kind": "aws-secret"}]}),
+			))
+			.unwrap();
 		// Login event recorded with kind = "login".
 		store
 			.append_audit(&AuditEvent::new(
@@ -1093,11 +1130,41 @@ mod tests {
 			))
 			.unwrap();
 		let stats = store.monthly_stats(None, None).unwrap();
-		assert_eq!(stats.requests, 2);
-		assert_eq!(stats.blocks, 1);
-		assert_eq!(stats.dlp_hits, 1);
-		assert_eq!(stats.sovereign_denies, 1);
+		assert_eq!(stats.requests, 4);
+		assert_eq!(stats.blocks, 3);
+		assert_eq!(stats.dlp_hits, 2);
+		assert_eq!(stats.sovereign_denies, 2);
 		assert_eq!(stats.logins, 1);
+	}
+
+	#[test]
+	fn open_read_only_rejects_missing_file_without_creating_it() {
+		let missing = std::env::temp_dir().join(format!("magpie-missing-{}.sqlite", crate::new_id()));
+		assert!(Store::open_read_only(missing.to_str().unwrap()).is_err());
+		assert!(!missing.exists());
+
+		let existing = std::env::temp_dir().join(format!("magpie-ro-{}.sqlite", crate::new_id()));
+		let writer = Store::open_path(existing.to_str().unwrap()).unwrap();
+		writer
+			.append_audit(&AuditEvent::new(
+				"login",
+				"alex@example.gov.au",
+				"",
+				"",
+				"",
+				"allow",
+				"signed in",
+				json!({}),
+			))
+			.unwrap();
+		drop(writer);
+
+		let reader = Store::open_read_only(existing.to_str().unwrap()).unwrap();
+		assert_eq!(reader.monthly_stats(None, None).unwrap().logins, 1);
+		drop(reader);
+		let _ = std::fs::remove_file(&existing);
+		let _ = std::fs::remove_file(format!("{}-wal", existing.display()));
+		let _ = std::fs::remove_file(format!("{}-shm", existing.display()));
 	}
 
 	#[test]

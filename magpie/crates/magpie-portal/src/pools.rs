@@ -440,13 +440,28 @@ fn mutate(
 			Ok(json!({"key":key,"token":token}))
 		},
 		Change::RevokeKey { pool_id, id } => {
+			let pool = store
+				.subscription_pool(&pool_id)
+				.map_err(db_error)?
+				.ok_or_else(|| bad("Pool not found."))?;
+			let can_see_pool = pool.visible_to(&session.subject) || manage;
+			let can_manage_pool_keys = manage_keys && can_see_pool;
 			let key = store
 				.pool_keys(&pool_id)
 				.map_err(db_error)?
 				.into_iter()
-				.find(|k| k.id == id)
-				.ok_or_else(|| bad("Key not found."))?;
-			if key.owner != session.subject && !manage_keys {
+				.find(|k| k.id == id);
+			let Some(key) = key else {
+				return if !can_see_pool {
+					Err(fail(
+						StatusCode::FORBIDDEN,
+						"You can revoke only your own keys.",
+					))
+				} else {
+					Err(bad("Key not found."))
+				};
+			};
+			if key.owner != session.subject && !can_manage_pool_keys {
 				return Err(fail(
 					StatusCode::FORBIDDEN,
 					"You can revoke only your own keys.",
@@ -619,10 +634,15 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(PoolKey, Pool)
 	let bearer = headers
 		.get(header::AUTHORIZATION)
 		.and_then(|h| h.to_str().ok())
-		.and_then(|h| h.split_once(' '))
+		.and_then(|h| h.trim().split_once([' ', '\t']))
 		.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-		.map(|(_, token)| token);
-	let api_key = headers.get("x-api-key").and_then(|h| h.to_str().ok());
+		.map(|(_, token)| token.trim())
+		.filter(|t| !t.is_empty());
+	let api_key = headers
+		.get("x-api-key")
+		.and_then(|h| h.to_str().ok())
+		.map(str::trim)
+		.filter(|t| !t.is_empty());
 	if bearer.is_some() && api_key.is_some() && bearer != api_key {
 		return Err(api_error(
 			StatusCode::UNAUTHORIZED,

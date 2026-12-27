@@ -938,3 +938,134 @@ fn add_usage_saturates_and_codex_credentials_reject_whitespace_or_control_chars(
 	.to_string();
 	assert!(parse_credential("codex", &bad_ctrl).is_err());
 }
+
+#[tokio::test]
+async fn private_pool_key_revocation_enforces_pool_visibility() {
+	let state = test_state();
+	{
+		let store = state.inner.store.lock().unwrap();
+		store
+			.save_subscription_pool(
+				&Pool {
+					id: "private-pool".into(),
+					name: "Owner Private".into(),
+					owner: "owner".into(),
+					shared: false,
+					enabled: true,
+				},
+				"owner",
+			)
+			.unwrap();
+		store
+			.issue_pool_key(
+				&PoolKey {
+					id: "owner-key".into(),
+					pool_id: "private-pool".into(),
+					owner: "owner".into(),
+					name: "Private Key".into(),
+					models: vec!["model".into()],
+					expires_at: Utc::now().timestamp() + 3600,
+					revoked: false,
+				},
+				"mp_pool_private_owner",
+				"owner",
+			)
+			.unwrap();
+	}
+	let (key_admin, _) = session(&state, "outsider", vec![Role::Viewer]);
+	// A user with EditGatewayKeys only (manage=false, manage_keys=true) cannot revoke
+	// or probe keys in another user's private pool.
+	assert_eq!(
+		mutate(
+			&state,
+			&state.inner.store.lock().unwrap(),
+			&key_admin,
+			false,
+			true,
+			Change::RevokeKey {
+				pool_id: "private-pool".into(),
+				id: "owner-key".into(),
+			},
+		)
+		.unwrap_err()
+		.status(),
+		StatusCode::FORBIDDEN
+	);
+	assert_eq!(
+		mutate(
+			&state,
+			&state.inner.store.lock().unwrap(),
+			&key_admin,
+			false,
+			true,
+			Change::RevokeKey {
+				pool_id: "private-pool".into(),
+				id: "nonexistent-key".into(),
+			},
+		)
+		.unwrap_err()
+		.status(),
+		StatusCode::FORBIDDEN
+	);
+	// That same EditGatewayKeys-only user CAN revoke another user's key in a shared pool.
+	assert!(
+		mutate(
+			&state,
+			&state.inner.store.lock().unwrap(),
+			&key_admin,
+			false,
+			true,
+			Change::RevokeKey {
+				pool_id: "pool".into(),
+				id: "key".into(),
+			},
+		)
+		.is_ok()
+	);
+	// A full admin who can see all pools (manage=true, manage_keys=true) can revoke
+	// keys in the private pool.
+	let (full_admin, _) = session(&state, "outsider", vec![Role::Admin]);
+	assert!(
+		mutate(
+			&state,
+			&state.inner.store.lock().unwrap(),
+			&full_admin,
+			true,
+			true,
+			Change::RevokeKey {
+				pool_id: "private-pool".into(),
+				id: "owner-key".into(),
+			},
+		)
+		.is_ok()
+	);
+}
+
+#[test]
+fn authenticate_trims_headers_and_rejects_conflicts() {
+	let state = test_state();
+
+	let mut padded_bearer = HeaderMap::new();
+	padded_bearer.insert(
+		header::AUTHORIZATION,
+		"  bearer   mp_pool_test  ".parse().unwrap(),
+	);
+	let (key, pool) = authenticate(&state, &padded_bearer).unwrap();
+	assert_eq!(key.id, "key");
+	assert_eq!(pool.id, "pool");
+
+	let mut matching_both = padded_bearer.clone();
+	matching_both.insert("x-api-key", "  mp_pool_test ".parse().unwrap());
+	assert!(authenticate(&state, &matching_both).is_ok());
+
+	let mut blank_api_key = padded_bearer.clone();
+	blank_api_key.insert("x-api-key", "   ".parse().unwrap());
+	assert!(authenticate(&state, &blank_api_key).is_ok());
+
+	let mut conflicting = padded_bearer;
+	conflicting.insert("x-api-key", "mp_pool_other".parse().unwrap());
+	assert_eq!(
+		authenticate(&state, &conflicting).err().unwrap().status(),
+		StatusCode::UNAUTHORIZED
+	);
+}

@@ -1312,11 +1312,12 @@ async fn submit_approval(
 	let purpose = body.purpose.trim().to_string();
 	let classification = body.classification.trim().to_string();
 	let expires_on = body.expires_on.trim().to_string();
+	let actor = session_actor(&session);
 	let use_case = magpie::register::UseCase::for_request(
 		&name,
 		&purpose,
 		&business_owner,
-		&session.email,
+		actor,
 		&expires_on,
 		Utc::now().date_naive(),
 	);
@@ -1335,7 +1336,6 @@ async fn submit_approval(
 		return json_error(StatusCode::BAD_REQUEST, error.to_string());
 	}
 	let id = approval.id.clone();
-	let actor = session_actor(&session);
 	if save_revision(
 		&state,
 		"approval",

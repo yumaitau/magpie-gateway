@@ -57,7 +57,8 @@ const INSECURE_SESSION_SECRETS: &[&str] =
 /// including the old tokenisation fallback `magpie-example-key`.
 pub fn resolve_session_secret(supplied: Option<&str>, demo: bool) -> Result<String> {
 	let secret = supplied.unwrap_or("");
-	if secret.is_empty() {
+	let trimmed = secret.trim();
+	if trimmed.is_empty() {
 		if demo {
 			return Ok("dev-only-change-me".to_string());
 		}
@@ -66,7 +67,7 @@ pub fn resolve_session_secret(supplied: Option<&str>, demo: bool) -> Result<Stri
 				.into(),
 		));
 	}
-	if !demo && INSECURE_SESSION_SECRETS.contains(&secret) {
+	if !demo && INSECURE_SESSION_SECRETS.contains(&trimmed) {
 		return Err(Error::Msg(
 			"MAGPIE_SESSION_SECRET is still a default. Set a real secret, or MAGPIE_DEMO=1 for a local demo."
 				.into(),
@@ -106,12 +107,24 @@ mod tests {
 	fn production_refuses_missing_and_default_secrets() {
 		assert!(resolve_session_secret(None, false).is_err());
 		assert!(resolve_session_secret(Some(""), false).is_err());
-		for secret in ["change-me", "dev-only-change-me", "magpie-example-key"] {
+		assert!(resolve_session_secret(Some("   "), false).is_err());
+		assert!(resolve_session_secret(Some("\t\n"), false).is_err());
+		for secret in [
+			"change-me",
+			" change-me ",
+			"dev-only-change-me",
+			"dev-only-change-me\n",
+			"magpie-example-key",
+		] {
 			assert!(
 				resolve_session_secret(Some(secret), false).is_err(),
 				"{secret}"
 			);
 		}
+		assert_eq!(
+			resolve_session_secret(Some("   "), true).unwrap(),
+			"dev-only-change-me"
+		);
 		assert_eq!(
 			resolve_session_secret(Some("a-real-secret"), false).unwrap(),
 			"a-real-secret"

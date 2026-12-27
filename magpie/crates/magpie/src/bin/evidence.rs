@@ -7,6 +7,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -49,7 +50,7 @@ where
 				return Err("--to requires a YYYY-MM-DD date".into());
 			};
 			opts.to_raw = Some(value);
-		} else if arg.starts_with("--") {
+		} else if arg.starts_with('-') {
 			return Err(format!("unknown option {arg}"));
 		} else if opts.pdf_path.is_none() {
 			opts.pdf_path = Some(arg);
@@ -121,15 +122,21 @@ fn main() -> ExitCode {
 			},
 		};
 	let (stats, title) = match opts.db_path {
-		Some(path) => match Store::open_path(&path).and_then(|s| s.monthly_stats(from, to)) {
-			Ok(stats) => (
-				stats,
-				format!("Magpie Gateway operational evidence report{period_suffix}"),
-			),
-			Err(error) => {
-				let _ = writeln!(stderr, "could not query {path}: {error}");
+		Some(path) => {
+			if !Path::new(&path).is_file() {
+				let _ = writeln!(stderr, "could not query {path}: database file not found");
 				return ExitCode::from(1);
-			},
+			}
+			match Store::open_read_only(&path).and_then(|s| s.monthly_stats(from, to)) {
+				Ok(stats) => (
+					stats,
+					format!("Magpie Gateway operational evidence report{period_suffix}"),
+				),
+				Err(error) => {
+					let _ = writeln!(stderr, "could not query {path}: {error}");
+					return ExitCode::from(1);
+				},
+			}
 		},
 		None => {
 			let _ = writeln!(
@@ -188,5 +195,6 @@ mod tests {
 		assert!(parse_date_bounds(Some("01/02/2026"), None).is_err());
 		assert!(parse_args(["--from".into()]).is_err());
 		assert!(parse_args(["--unknown".into()]).is_err());
+		assert!(parse_args(["-x".into()]).is_err());
 	}
 }
