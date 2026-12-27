@@ -26,9 +26,10 @@ sensitive: `readGatewayConfig` explicitly includes credential visibility.
 Do not give this permission to ordinary model consumers. Configuration writes
 check every changed section against individual model/provider/key/policy/MCP/
 traffic/settings actions. Log reads and CEL have separate permissions. Request
-cookies and authorization headers are not forwarded to the private admin API.
-Cross-origin writes are refused, and JSON is required. Management actions are
-audited without their configuration bodies or credentials.
+cookies and authorisation headers are not forwarded to the private admin API.
+Cross-origin writes are refused, and JSON is required. Management actions,
+including denied listener-address or permission attempts, are audited without
+their configuration bodies or credentials.
 
 Owner gains newly introduced actions during upgrade. Existing custom roles and
 Admin grants are preserved; review and grant the new actions in Access control.

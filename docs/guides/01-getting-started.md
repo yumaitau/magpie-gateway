@@ -33,7 +33,7 @@ Users who authenticate for the first time without a matching Entra App Role or g
 
    ![Magpie Gateway sign-in screen featuring the Australian magpie artwork and local/Entra authentication form.](../screenshots/01-login.png)
 
-2. Select **Sign in with SSO** (when Microsoft Entra ID is configured) and complete your agency's Entra ID and MFA prompts. If using a local account during initial setup, enter your **Email or username** and **Password** and select **Sign in**.
+2. Select **Sign in with your organisation** (when Microsoft Entra ID is configured) and complete your agency's Entra ID and MFA prompts. If using a local account during initial setup, enter your **Email or username** and **Password** and select **Sign in**.
 3. Upon sign-in:
    - Administrators with gateway configuration permissions (`readGatewayConfig`) land on **Home** (`/ui/`).
    - Restricted users (such as Auditors, Approvers, or Viewers without raw gateway credential visibility) land on **My account** (`/ui/account`) inside the same native console and see only the navigation items permitted by their role.

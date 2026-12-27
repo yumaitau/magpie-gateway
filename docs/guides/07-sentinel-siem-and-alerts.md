@@ -14,7 +14,7 @@ To support **ISM-2159** (central logging of agentic tool invocations, external r
 
 1. Every guardrail decision, MCP tool check, approval, access update, and kill switch change is appended to Magpie's immutable `audit_events` table.
 2. Magpie's background SIEM worker (`siem.rs`) polls each enabled sink every 5 seconds, tracking an **independent cursor (`audit_sink_cursors`) per sink** so enabling a new sink starts from current events without flooding your workspace with historical noise.
-3. For **Microsoft Sentinel**, Magpie acquires a short-lived OAuth2 bearer token for `https://monitor.azure.com/` (passwordlessly via **Azure Managed Identity** on Azure Container Apps, or via Entra **Client Credentials** when hosted on AWS/on-premises) and posts batches of up to 512 records to:
+3. For **Microsoft Sentinel**, Magpie acquires a short-lived OAuth2 bearer token for `https://monitor.azure.com/` (passwordlessly via **Azure Managed Identity** using Azure Container Apps `IDENTITY_ENDPOINT`/`IDENTITY_HEADER` with automatic `AZURE_CLIENT_ID` fallback or VM/AKS IMDS, or via Entra **Client Credentials** when hosted on AWS/on-premises) and posts batches of up to 512 records to:
 
    ```text
    POST <DCE_ENDPOINT>/dataCollectionRules/<DCR_IMMUTABLE_ID>/streams/Custom-MagpieAudit_CL?api-version=2023-01-01
@@ -51,9 +51,9 @@ If you are wiring into an **existing** Microsoft Sentinel workspace:
    - **Data Collection Endpoint (DCE) URL**: paste your `https://dce-...ingest.monitor.azure.com` URL.
    - **DCR immutable ID**: paste `dcr-...`.
    - **Stream name**: keep `Custom-MagpieAudit_CL`.
-   - **Azure authentication**: choose **Azure Managed Identity (recommended on Azure)** and optionally enter the User-Assigned Managed Identity Client ID (or choose **Entra App Registration** when running outside Azure).
+   - **Azure authentication**: choose **Azure Managed Identity (recommended on Azure)** and optionally enter the User-Assigned Managed Identity Client ID (leave blank on Azure Container Apps to use `AZURE_CLIENT_ID` automatically, or choose **Entra App Registration** when running outside Azure).
    - Tick **Enable live export immediately after saving** and select **Save SIEM sink**.
-3. In the **Configured SIEM sinks** table, select **Send test** beside your Sentinel sink.
+3. In the **Configured SIEM sinks** table, select **Send test** beside your Sentinel sink (you can also **Pause** and **Resume** any sink during maintenance without losing its export cursor or stored secret).
 4. Confirm the green banner reports **Delivered synthetic test event**.
 
 ### 3. Import the six built-in Sentinel KQL detection rules

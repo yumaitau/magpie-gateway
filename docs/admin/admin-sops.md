@@ -176,8 +176,8 @@ These standard operating procedures (SOPs) cover routine day-2 administration an
 1. Open **Protection → SIEM & Sentinel** and read the exact **Last error** column on the affected sink:
    - `HTTP 401` / `HTTP 403`: Verify Magpie's User-Assigned Managed Identity (or Entra App) holds the **Monitoring Metrics Publisher** role on the target DCR resource.
    - `HTTP 404`: Confirm `DCR immutable ID` (`dcr-...`) and `Stream name` (`Custom-MagpieAudit_CL`) match the DCR JSON.
-   - `IMDS unreachable`: Managed Identity auth works only on Azure hosts; switch to **Entra App Registration (client credentials)** if running on AWS or on-premises.
-   - `HTTP 408` / `429` / `5xx`: Transient timeout, throttling, or server error. Magpie automatically preserves its cursor and retries every 5 seconds with no event loss.
+   - `Azure Managed Identity endpoint unreachable.`: Managed Identity auth works only on Azure hosts (Azure Container Apps `IDENTITY_ENDPOINT` or VM/AKS IMDS); switch to **Entra App Registration (client credentials)** if running on AWS or on-premises.
+   - `HTTP 408` / `429` / `5xx`: Transient timeout, throttling, or server error. Magpie automatically preserves its cursor and retries every 5 seconds with no event loss. You can also select **Pause** during planned SIEM maintenance and **Resume** afterwards without dropping buffered events or clearing the saved secret.
 2. Once corrected, select **Send test** on the sink row.
 
 **Verification.**

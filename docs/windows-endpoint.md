@@ -55,7 +55,7 @@ Example, with the host replaced:
 ```json
 {
   "env": {
-    "ANTHROPIC_BASE_URL": "https://magpie.example/anthropic",
+    "ANTHROPIC_BASE_URL": "https://magpie.example",
     "DISABLE_TELEMETRY": "1"
   },
   "allowManagedMcpServersOnly": true,

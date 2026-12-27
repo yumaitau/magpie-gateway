@@ -1,7 +1,7 @@
 # Automatic model suggestions
 
-Magpie fetches the public [models.dev catalog](https://models.dev) on startup and
-hourly while the gateway console is enabled. This is also a catalog source used
+Magpie fetches the public [models.dev catalogue](https://models.dev) on startup and
+hourly while the gateway console is enabled. This is also a catalogue source used
 by [OpenCode](https://opencode.ai/v2/docs/models). No provider credentials or
 local coding-tool sessions are sent to this source. New entries become searchable
 in outgoing model, wildcard model, playground and client setup selectors.
@@ -22,7 +22,7 @@ survives restarts. Bundled/custom suggestions remain available as well.
 
 Anthropic, OpenAI, xAI, Copilot, OpenCode Zen, OpenCode Go and other source
 providers retain their own model IDs. Compatible endpoints are matched by exact
-hostname; unknown/custom endpoints expose a catalog-provider selector. A model
+hostname; unknown/custom endpoints expose a catalogue-provider selector. A model
 can always be entered manually. The source may lag a provider's rollout, and
 subscription-only coding models may not be offered through API credentials.
 
@@ -36,10 +36,10 @@ updated Client Setup configuration. The built-in Help guide covers these steps.
 
 A shared **Model** picker in the playground, Getting Started, Client Setup and
 weighted/failover/conditional virtual routing searches configured routes and every synced
-catalog entry. “Opus 5.5” matches punctuation variants; “Codex” also searches
+catalogue entry. “Opus 5.5” matches punctuation variants; “Codex” also searches
 OpenAI entries. The menu renders the first 100 matches to stay responsive; refine
 the search to reach any entry. A matching explicit route takes precedence over a
-provider wildcard. Choosing a catalog model on a wildcard fills its concrete
+provider wildcard. Choosing a catalogue model on a wildcard fills its concrete
 request name. Entries without a matching route show **Setup required** and link
 to a prefilled draft; sending remains disabled until a configured route is selected.
 Access, keys and approval checks still run at the gateway.
@@ -50,7 +50,7 @@ Access, keys and approval checks still run at the gateway.
 prompt.md** and **Download rollout.md** under **Options and downloads**. The
 primary action is **Copy bootstrap prompt**, with the short prompt visible and
 **Let my agent choose** selected by default. No settings need to be filled in
-before copying. The optional model picker searches the full catalog. An
+before copying. The optional model picker searches the full catalogue. An
 unconfigured choice is included as a setup requirement, never misrepresented as
 a working route. Client and gateway overrides are optional; credentials are not
 exported.
@@ -68,11 +68,11 @@ use the organisation's actual endpoint platform and supported client versions.
 The request/setup selectors share GatewayModelPicker rather than independently
 building configured-only lists. CatalogModelSelector already supplies synced
 provider IDs to outgoing-model editors and wildcard fields. Provider aliases
-(Bedrock, Gemini and Vertex) use the same catalog identity when matching routes.
+(Bedrock, Gemini and Vertex) use the same catalogue identity when matching routes.
 Unconfigured selections block client recipes and virtual target saves, preventing
 a stale previous model from silently being used.
 
 Read-only configuration dumps describe deployed resources; log filters describe
 observed/configured traffic; API-key patterns refer to gateway request names.
-Those are intentionally scoped inventories, not provider model catalogs. Key
+Those are intentionally scoped inventories, not provider model catalogues. Key
 patterns and moderation model IDs also accept manual values without truncation.

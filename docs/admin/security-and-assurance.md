@@ -41,9 +41,9 @@ Magpie Gateway provides a technical enforcement, inspection, and audit layer for
 | **Workstation → Gateway Ingress** | TLS 1.2+ mandatory; corporate WAF / Front Door / internal VNet; Defender for Endpoint indicators block shadow direct LLM endpoints |
 | **User Browser → Portal UI (`/ui/*`, `/api/magpie/*`)** | Entra ID OIDC with PKCE (`S256`), `nonce`, `state`, HttpOnly/SameSite/Secure session cookies, idle (30 min) and absolute (12 hr) session expiry, strict same-origin CSRF enforcement on all state-changing requests |
 | **Proxy (`agentgateway`) → Portal Guardrails (`/guardrails/*`, `/mcp/check`)** | Loopback-only (`127.0.0.1:8088`) inside the pod/Container App; constant-time `x-magpie-webhook-token` verification; routes return `404` on external ingress |
-| **Portal → Proxy Admin API (`127.0.0.1:15000`)** | Explicit route and HTTP-method allowlist (`native.rs`); per-field config diff checked against granular `EditGateway*` permissions; cookies and auth headers stripped before forwarding |
+| **Portal → Proxy Admin API (`127.0.0.1:15000`)** | Explicit route and HTTP-method allowlist (`native.rs`); per-field config diff checked against granular `EditGateway*` permissions; denied listener-address or permission changes are audited as `gateway-config` `deny` events without logging payloads; cookies and auth headers stripped before forwarding |
 | **Entra Provisioning → SCIM 2.0 (`/scim/v2/*`)** | Constant-time Bearer token authentication (stored in SQLite runtime settings or Key Vault); persisted to SQLite; deactivation immediately revokes portal sessions |
-| **Portal → Microsoft Sentinel / Azure OpenAI** | Passwordless Azure User-Assigned Managed Identity (IMDS) or Entra client credentials; least-privilege RBAC (`Monitoring Metrics Publisher` on DCR only; `Cognitive Services OpenAI User` on target Foundry account only) |
+| **Portal → Microsoft Sentinel / Azure OpenAI** | Passwordless Azure User-Assigned Managed Identity (Azure Container Apps `IDENTITY_ENDPOINT` with `AZURE_CLIENT_ID` fallback, or VM/AKS IMDS) or Entra client credentials; least-privilege RBAC (`Monitoring Metrics Publisher` on DCR only; `Cognitive Services OpenAI User` on target Foundry account only) |
 
 ---
 

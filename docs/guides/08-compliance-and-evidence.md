@@ -83,5 +83,5 @@ cargo run --manifest-path magpie/Cargo.toml --bin magpie-evidence -- \
 
 ## Verification
 
-- Open **Operate → Decision audit** and confirm an `audit` event logged `Exported signed assurance bundle (...)` with your identity and reporting window.
+- Open **Operate → Decision audit** and confirm `audit` events logged your exports (`Exported signed assurance bundle (...)`, `Exported audit log CSV`, `Exported AI use-case register CSV`, or `Exported policy bundle JSON`) with your identity and reporting window.
 - Confirm the exported JSON bundle contains **no API keys, provider credentials, client secrets, or raw exact-value DLP exceptions** (only `exceptionCount`).

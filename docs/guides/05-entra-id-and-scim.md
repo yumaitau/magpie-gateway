@@ -69,7 +69,7 @@ Magpie Gateway integrates natively with **Microsoft Entra ID** for OpenID Connec
 1. After Entra's initial sync cycle completes, refresh **Workspace → Identity & Entra**.
 2. Locate your group under **Synced Entra groups** (for example `SG-AI-Pilot-Engineers`).
 3. Choose the target **Map role** (for example `Viewer` or `Admin`) and **Cohort mode** (`Follow organisation`, `Trial (log-only)`, or `Enforcing`).
-4. Select **Bind group**. The group is now linked by its stable Entra object ID and immediately appears in **Control Centre → Group rollout cohorts**.
+4. Select **Bind group**. The group is now linked by its stable Entra object ID and immediately appears in **Control Centre → Group rollout cohorts**. Returning to **Identity & Entra** preserves each already-mapped group's role and cohort mode (showing **Update mapping**), and distinct Entra groups with similar display names receive unique Magpie group IDs without overwriting one another.
 
 ## Verification
 
